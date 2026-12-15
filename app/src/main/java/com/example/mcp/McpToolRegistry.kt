@@ -1,0 +1,970 @@
+package com.example.mcp
+
+import android.content.Context
+import com.example.data.ProjectEntity
+import com.example.data.ProjectRepository
+import com.example.dsl.CompiledTimeline
+import com.example.dsl.DslCompiler
+import com.example.dsl.LlmPromptSpec
+import com.example.dsl.OpPayload
+import com.example.dsl.StarterTemplate
+import com.example.dsl.TimelineOp
+import com.example.encoder.EncoderProfileSelector
+import com.example.encoder.ExportCodec
+import com.example.encoder.ExportForegroundService
+import com.example.encoder.ExportJobRequest
+import com.example.encoder.ExportResolution
+import com.example.encoder.ExportStateBus
+import com.example.encoder.ExportStatus
+import com.example.svg.BundledIconCatalog
+import com.example.svg.SvgAssetRepository
+import java.util.Locale
+import kotlin.math.roundToInt
+
+interface McpBackend {
+    suspend fun listProjects(): List<ProjectEntity>
+    suspend fun getProject(id: String): ProjectEntity?
+    suspend fun createProject(title: String, script: String): ProjectEntity
+    suspend fun updateProjectScript(projectId: String, newScript: String, newTitle: String? = null): ProjectEntity?
+    suspend fun duplicateProject(projectId: String): ProjectEntity?
+    suspend fun renameProject(projectId: String, newTitle: String): ProjectEntity?
+    suspend fun deleteProject(projectId: String): Boolean
+    suspend fun listProjectAssets(projectId: String): Map<String, List<String>>
+    suspend fun renderScreenshot(
+        projectId: String,
+        scriptSource: String,
+        timeMs: Long?,
+        sceneId: String?,
+        sceneProgress: Float?,
+        width: Int?,
+        height: Int?,
+        showOpBounds: Boolean,
+        format: String
+    ): ScreenshotRenderResult
+    suspend fun startExport(
+        projectId: String,
+        resolution: String,
+        fps: Int,
+        includeAudio: Boolean,
+        sceneIndex: Int?
+    ): Map<String, Any?>
+    fun getExportStatus(): Map<String, Any?>
+}
+
+class AndroidMcpBackend(
+    private val context: Context,
+    private val projectRepo: ProjectRepository,
+    private val svgRepo: SvgAssetRepository,
+    private val screenshotRenderer: ScreenshotRenderer
+) : McpBackend {
+    override suspend fun listProjects(): List<ProjectEntity> {
+        projectRepo.ensureSeeded()
+        return projectRepo.getAllProjectsOnce()
+    }
+
+    override suspend fun getProject(id: String): ProjectEntity? = projectRepo.getProject(id)
+
+    override suspend fun createProject(title: String, script: String): ProjectEntity =
+        projectRepo.createCustomProject(title, script)
+
+    override suspend fun updateProjectScript(
+        projectId: String,
+        newScript: String,
+        newTitle: String?
+    ): ProjectEntity? = projectRepo.updateScriptFromAgent(projectId, newScript, newTitle)
+
+    override suspend fun duplicateProject(projectId: String): ProjectEntity? {
+        val src = projectRepo.getProject(projectId) ?: return null
+        return projectRepo.duplicateProject(src)
+    }
+
+    override suspend fun renameProject(projectId: String, newTitle: String): ProjectEntity? {
+        val src = projectRepo.getProject(projectId) ?: return null
+        projectRepo.renameProject(src, newTitle)
+        return projectRepo.getProject(projectId)
+    }
+
+    override suspend fun deleteProject(projectId: String): Boolean {
+        projectRepo.getProject(projectId) ?: return false
+        projectRepo.deleteProject(projectId)
+        return true
+    }
+
+    override suspend fun listProjectAssets(projectId: String): Map<String, List<String>> = mapOf(
+        "svgs" to svgRepo.listProjectSvgs(projectId),
+        "images" to projectRepo.listProjectImages(projectId),
+        "audio" to projectRepo.listProjectAudio(projectId)
+    )
+
+    override suspend fun renderScreenshot(
+        projectId: String,
+        scriptSource: String,
+        timeMs: Long?,
+        sceneId: String?,
+        sceneProgress: Float?,
+        width: Int?,
+        height: Int?,
+        showOpBounds: Boolean,
+        format: String
+    ): ScreenshotRenderResult = screenshotRenderer.renderFrame(
+        projectId = projectId,
+        scriptSource = scriptSource,
+        timeMs = timeMs,
+        sceneId = sceneId,
+        sceneProgress = sceneProgress,
+        requestedWidth = width,
+        requestedHeight = height,
+        showOpBounds = showOpBounds,
+        format = format
+    )
+
+    override suspend fun startExport(
+        projectId: String,
+        resolution: String,
+        fps: Int,
+        includeAudio: Boolean,
+        sceneIndex: Int?
+    ): Map<String, Any?> {
+        val project = projectRepo.getProject(projectId)
+            ?: return McpJson.obj("started" to false, "error" to "Project '$projectId' not found")
+        val compiled = DslCompiler.compile(project.scriptContent)
+        val resEnum = when (resolution.lowercase(Locale.US)) {
+            "720", "720p", "hd" -> ExportResolution.HD_720
+            "4k", "2160", "2160p", "uhd" -> ExportResolution.UHD_4K
+            else -> ExportResolution.FHD_1080
+        }
+        val preset = EncoderProfileSelector.probePreset(
+            res = resEnum,
+            fps = fps.coerceIn(24, 60),
+            codec = ExportCodec.AVC,
+            logicalWidth = compiled.logicalWidth,
+            logicalHeight = compiled.logicalHeight
+        )
+        if (!preset.supported) {
+            return McpJson.obj("started" to false, "error" to (preset.supportNote ?: "Unsupported preset on this device"))
+        }
+        val validSceneIdx = sceneIndex?.takeIf { it in compiled.scenes.indices }
+        ExportForegroundService.startExport(
+            context = context,
+            request = ExportJobRequest(
+                projectId = project.id,
+                projectTitle = project.title,
+                scriptSource = project.scriptContent,
+                preset = preset.copy(includeAudio = includeAudio, sceneIndexOnly = validSceneIdx)
+            )
+        )
+        return McpJson.obj(
+            "started" to true,
+            "projectId" to project.id,
+            "resolution" to preset.resolution.label,
+            "fps" to preset.fps,
+            "sceneIndex" to validSceneIdx
+        )
+    }
+
+    override fun getExportStatus(): Map<String, Any?> = when (val st = ExportStateBus.state.value) {
+        is ExportStatus.Idle -> McpJson.obj("status" to "idle")
+        is ExportStatus.Running -> McpJson.obj(
+            "status" to "running",
+            "phase" to st.phase,
+            "progress" to st.progress,
+            "currentFrame" to st.currentFrame,
+            "totalFrames" to st.totalFrames
+        )
+        is ExportStatus.Completed -> McpJson.obj(
+            "status" to "completed",
+            "displayName" to st.displayName,
+            "mediaUri" to st.mediaUri.toString(),
+            "totalFrames" to st.totalFrames,
+            "elapsedMs" to st.elapsedMs
+        )
+        is ExportStatus.Failed -> McpJson.obj("status" to "failed", "message" to st.message)
+    }
+}
+
+class McpToolRegistry(private val backend: McpBackend) {
+
+    suspend fun handleJsonRpc(rawBody: String): String? {
+        val req = McpJson.parseObject(rawBody)
+            ?: return jsonRpcError(null, -32700, "Parse error: expected JSON object")
+        val id = req["id"]
+        val method = req.str("method")
+            ?: return jsonRpcError(id, -32600, "Invalid Request: missing 'method'")
+        val params = req.objVal("params") ?: emptyMap()
+
+        if (method == "notifications/initialized" || method == "notifications/cancelled") {
+            return if (id != null) jsonRpcResult(id, emptyMap<String, Any?>()) else null
+        }
+
+        return try {
+            val result: Any = when (method) {
+                "initialize" -> McpJson.obj(
+                    "protocolVersion" to "2024-11-05",
+                    "capabilities" to McpJson.obj(
+                        "tools" to McpJson.obj("listChanged" to false),
+                        "resources" to McpJson.obj("listChanged" to false)
+                    ),
+                    "serverInfo" to McpJson.obj(
+                        "name" to "ScribeForge MCP",
+                        "version" to "1.0.0"
+                    ),
+                    "instructions" to "ScribeForge creates animated whiteboard & infographic explainer videos using .sf scripts. Use get_dsl_spec and list_icons first, create_project or add_scene/add_element/set_script to build videos, and render_screenshot/render_storyboard to visually inspect frames at any timestamp."
+                )
+                "ping" -> emptyMap<String, Any?>()
+                "tools/list" -> McpJson.obj("tools" to toolDefinitions())
+                "tools/call" -> {
+                    val name = params.str("name")
+                        ?: return jsonRpcError(id, -32602, "Missing tool 'name'")
+                    val args = params.objVal("arguments") ?: emptyMap()
+                    McpStateBus.update {
+                        it.copy(requestCount = it.requestCount + 1, lastToolCall = name)
+                    }
+                    dispatchTool(name, args)
+                }
+                "resources/list" -> McpJson.obj(
+                    "resources" to listOf(
+                        resourceDesc("scribeforge://dsl-spec", "ScribeForge DSL Spec", "Compact .sf syntax, headers, SFX, transitions, and chart types", "text/markdown"),
+                        resourceDesc("scribeforge://icons", "Bundled Vector Icons", "All built-in drawable vector icons by category", "application/json"),
+                        resourceDesc("scribeforge://templates", "Starter Video Templates", "Ready-to-use explainer templates", "application/json"),
+                        resourceDesc("scribeforge://projects", "Projects Index", "Current studio projects summary", "application/json")
+                    )
+                )
+                "resources/read" -> {
+                    val uri = params.str("uri") ?: return jsonRpcError(id, -32602, "Missing resource 'uri'")
+                    readResource(uri)
+                }
+                else -> return jsonRpcError(id, -32601, "Method not found: $method")
+            }
+            if (id == null) null else jsonRpcResult(id, result)
+        } catch (e: Exception) {
+            if (id == null) null else jsonRpcError(id, -32603, e.message ?: "Internal server error")
+        }
+    }
+
+    private suspend fun readResource(uri: String): Map<String, Any?> {
+        val (mime, text) = when (uri) {
+            "scribeforge://dsl-spec" -> "text/markdown" to LlmPromptSpec.buildCompactSpec(BundledIconCatalog.iconNames, emptyList())
+            "scribeforge://icons" -> "application/json" to McpJson.stringify(
+                BundledIconCatalog.icons.map { McpJson.obj("name" to it.name, "category" to it.category) }
+            )
+            "scribeforge://templates" -> "application/json" to McpJson.stringify(
+                LlmPromptSpec.starterTemplates.map { templateToJson(it, includeScript = true) }
+            )
+            "scribeforge://projects" -> "application/json" to McpJson.stringify(
+                backend.listProjects().map { projectSummaryJson(it) }
+            )
+            else -> throw IllegalArgumentException("Unknown resource URI: $uri")
+        }
+        return McpJson.obj(
+            "contents" to listOf(
+                McpJson.obj("uri" to uri, "mimeType" to mime, "text" to text)
+            )
+        )
+    }
+
+    private suspend fun dispatchTool(name: String, args: Map<String, Any?>): Map<String, Any?> {
+        return when (name) {
+            "get_dsl_spec" -> textToolResult(
+                McpJson.obj(
+                    "spec" to LlmPromptSpec.buildCompactSpec(BundledIconCatalog.iconNames, emptyList()),
+                    "themes" to listOf("whiteboard_modern", "warm_paper", "dark_slate"),
+                    "fonts" to listOf("sans", "serif", "mono", "hand", "condensed"),
+                    "hands" to listOf("marker", "stylus", "none"),
+                    "charts" to listOf("bar", "hbar", "donut", "pie", "line", "area", "table"),
+                    "textStyles" to listOf("write", "type", "pop", "highlight", "fade"),
+                    "transitions" to listOf("wipe_left", "wipe_right", "push_left", "push_right", "fade", "zoom_out", "none"),
+                    "sfx" to listOf("whoosh", "pop", "chime", "tick", "scribble", "swipe", "erase", "none"),
+                    "easings" to listOf("linear", "cubic_out", "cubic_in_out", "back_out", "spring")
+                )
+            )
+
+            "list_icons" -> {
+                val category = args.str("category")
+                val query = args.str("query")
+                val filtered = BundledIconCatalog.icons.filter { icon ->
+                    (category == null || icon.category.equals(category, ignoreCase = true)) &&
+                        (query == null || icon.name.contains(query, true) || icon.category.contains(query, true))
+                }
+                textToolResult(
+                    McpJson.obj(
+                        "categories" to BundledIconCatalog.categories,
+                        "count" to filtered.size,
+                        "icons" to filtered.map { McpJson.obj("name" to it.name, "category" to it.category) }
+                    )
+                )
+            }
+
+            "list_templates" -> {
+                val includeScript = args.boolVal("includeScript") ?: true
+                textToolResult(
+                    McpJson.obj(
+                        "templates" to LlmPromptSpec.starterTemplates.map { templateToJson(it, includeScript) }
+                    )
+                )
+            }
+
+            "list_projects" -> {
+                val projects = backend.listProjects()
+                textToolResult(
+                    McpJson.obj(
+                        "count" to projects.size,
+                        "projects" to projects.map { projectSummaryJson(it) }
+                    )
+                )
+            }
+
+            "get_project" -> {
+                val pid = args.str("projectId") ?: return toolError("Missing 'projectId'")
+                val project = backend.getProject(pid) ?: return toolError("Project '$pid' not found")
+                val compiled = DslCompiler.compile(project.scriptContent)
+                textToolResult(compiledProjectDetailJson(project, compiled, includeScript = true))
+            }
+
+            "create_project" -> {
+                val title = args.str("title") ?: "AI Explainer Video"
+                val templateId = args.str("templateId")
+                val rawScript = args.rawStr("script")?.takeIf { it.isNotBlank() }
+                val script = when {
+                    rawScript != null -> rawScript
+                    templateId != null -> LlmPromptSpec.starterTemplates.firstOrNull { it.id == templateId }?.script
+                        ?: return toolError("Template '$templateId' not found")
+                    else -> McpScriptHelper.buildDefaultScript(
+                        aspectRatio = args.str("aspectRatio") ?: "16:9",
+                        fps = args.intVal("fps") ?: 30,
+                        theme = args.str("theme") ?: "whiteboard_modern",
+                        hand = args.str("hand") ?: "marker",
+                        font = args.str("font") ?: "sans",
+                        sceneId = args.str("sceneId") ?: "intro",
+                        bg = args.str("bg")
+                    )
+                }
+                val created = backend.createProject(title, script)
+                val compiled = DslCompiler.compile(created.scriptContent)
+                textToolResult(compiledProjectDetailJson(created, compiled, includeScript = true))
+            }
+
+            "duplicate_project" -> {
+                val pid = args.str("projectId") ?: return toolError("Missing 'projectId'")
+                val copy = backend.duplicateProject(pid) ?: return toolError("Project '$pid' not found")
+                textToolResult(projectSummaryJson(copy))
+            }
+
+            "rename_project" -> {
+                val pid = args.str("projectId") ?: return toolError("Missing 'projectId'")
+                val newTitle = args.str("title") ?: return toolError("Missing 'title'")
+                val updated = backend.renameProject(pid, newTitle) ?: return toolError("Project '$pid' not found")
+                textToolResult(projectSummaryJson(updated))
+            }
+
+            "delete_project" -> {
+                val pid = args.str("projectId") ?: return toolError("Missing 'projectId'")
+                val deleted = backend.deleteProject(pid)
+                if (!deleted) return toolError("Project '$pid' not found")
+                textToolResult(McpJson.obj("deleted" to true, "projectId" to pid))
+            }
+
+            "validate_script" -> {
+                val script = args.rawStr("script") ?: return toolError("Missing 'script'")
+                val compiled = DslCompiler.compile(script)
+                textToolResult(
+                    McpJson.obj(
+                        "valid" to compiled.diagnostics.none { it.severity.name == "ERROR" },
+                        "logicalWidth" to compiled.logicalWidth,
+                        "logicalHeight" to compiled.logicalHeight,
+                        "fps" to compiled.fps,
+                        "totalDurationMs" to compiled.totalDurationNs / 1_000_000L,
+                        "sceneCount" to compiled.scenes.size,
+                        "opCount" to compiled.ops.size,
+                        "diagnostics" to compiled.diagnostics.map { diagToJson(it) }
+                    )
+                )
+            }
+
+            "set_script" -> {
+                val pid = args.str("projectId") ?: return toolError("Missing 'projectId'")
+                val script = args.rawStr("script") ?: return toolError("Missing 'script'")
+                val newTitle = args.str("title")
+                val updated = backend.updateProjectScript(pid, script, newTitle)
+                    ?: return toolError("Project '$pid' not found")
+                val compiled = DslCompiler.compile(updated.scriptContent)
+                textToolResult(compiledProjectDetailJson(updated, compiled, includeScript = false))
+            }
+
+            "patch_script_lines" -> {
+                val pid = args.str("projectId") ?: return toolError("Missing 'projectId'")
+                val project = backend.getProject(pid) ?: return toolError("Project '$pid' not found")
+                val patched = McpScriptHelper.patchLines(
+                    script = project.scriptContent,
+                    search = args.rawStr("search"),
+                    replace = args.rawStr("replace"),
+                    startLine = args.intVal("startLine"),
+                    endLine = args.intVal("endLine"),
+                    newText = args.rawStr("newText")
+                ).getOrElse { return toolError(it.message ?: "Patch failed") }
+                val updated = backend.updateProjectScript(pid, patched) ?: return toolError("Update failed")
+                val compiled = DslCompiler.compile(updated.scriptContent)
+                textToolResult(compiledProjectDetailJson(updated, compiled, includeScript = false))
+            }
+
+            "update_project_settings" -> {
+                val pid = args.str("projectId") ?: return toolError("Missing 'projectId'")
+                val project = backend.getProject(pid) ?: return toolError("Project '$pid' not found")
+                val (w, h) = when (args.str("aspectRatio")) {
+                    "16:9" -> 1920 to 1080
+                    "9:16" -> 1080 to 1920
+                    "1:1" -> 1080 to 1080
+                    else -> args.intVal("width") to args.intVal("height")
+                }
+                val updatedScript = McpScriptHelper.updateSettings(
+                    script = project.scriptContent,
+                    width = w,
+                    height = h,
+                    fps = args.intVal("fps"),
+                    theme = args.str("theme"),
+                    hand = args.str("hand"),
+                    font = args.str("font")
+                )
+                val updated = backend.updateProjectScript(pid, updatedScript, args.str("title"))
+                    ?: return toolError("Update failed")
+                val compiled = DslCompiler.compile(updated.scriptContent)
+                textToolResult(compiledProjectDetailJson(updated, compiled, includeScript = false))
+            }
+
+            "list_scenes" -> {
+                val pid = args.str("projectId") ?: return toolError("Missing 'projectId'")
+                val project = backend.getProject(pid) ?: return toolError("Project '$pid' not found")
+                val compiled = DslCompiler.compile(project.scriptContent)
+                textToolResult(
+                    McpJson.obj(
+                        "projectId" to pid,
+                        "totalDurationMs" to compiled.totalDurationNs / 1_000_000L,
+                        "scenes" to compiled.scenes.map { sc ->
+                            McpJson.obj(
+                                "index" to sc.index,
+                                "id" to sc.id,
+                                "startMs" to sc.startNs / 1_000_000L,
+                                "endMs" to sc.endNs / 1_000_000L,
+                                "durationMs" to (sc.endNs - sc.startNs) / 1_000_000L,
+                                "bgColor" to String.format("#%06X", sc.bgColorArgb and 0xFFFFFF),
+                                "transition" to sc.transitionKind.dslName,
+                                "music" to sc.musicPath,
+                                "ops" to compiled.opsForScene(sc.index).map { opToJson(it) }
+                            )
+                        }
+                    )
+                )
+            }
+
+            "add_scene" -> {
+                val pid = args.str("projectId") ?: return toolError("Missing 'projectId'")
+                val project = backend.getProject(pid) ?: return toolError("Project '$pid' not found")
+                val sceneId = args.str("sceneId") ?: "scene_${project.sceneCount + 1}"
+                val stmts = args.listVal("statements")?.mapNotNull { it?.toString() } ?: emptyList()
+                val updatedScript = McpScriptHelper.addScene(
+                    script = project.scriptContent,
+                    sceneId = sceneId,
+                    bg = args.str("bg"),
+                    music = args.str("music"),
+                    statements = stmts,
+                    transition = args.str("transition"),
+                    insertAtIndex = args.intVal("insertAtIndex")
+                )
+                val updated = backend.updateProjectScript(pid, updatedScript) ?: return toolError("Save failed")
+                val compiled = DslCompiler.compile(updated.scriptContent)
+                textToolResult(compiledProjectDetailJson(updated, compiled, includeScript = false))
+            }
+
+            "update_scene" -> {
+                val pid = args.str("projectId") ?: return toolError("Missing 'projectId'")
+                val project = backend.getProject(pid) ?: return toolError("Project '$pid' not found")
+                val selector = args.str("sceneId") ?: args.intVal("sceneIndex")?.toString()
+                    ?: return toolError("Provide 'sceneId' or 'sceneIndex'")
+                val stmts = args.listVal("statements")?.mapNotNull { it?.toString() }
+                val updatedScript = McpScriptHelper.updateScene(
+                    script = project.scriptContent,
+                    sceneSelector = selector,
+                    newBg = args.str("bg"),
+                    newMusic = args.rawStr("music"),
+                    replaceStatements = stmts,
+                    deleteScene = args.boolVal("delete") ?: false
+                ).getOrElse { return toolError(it.message ?: "Scene update failed") }
+                val updated = backend.updateProjectScript(pid, updatedScript) ?: return toolError("Save failed")
+                val compiled = DslCompiler.compile(updated.scriptContent)
+                textToolResult(compiledProjectDetailJson(updated, compiled, includeScript = false))
+            }
+
+            "reorder_scenes" -> {
+                val pid = args.str("projectId") ?: return toolError("Missing 'projectId'")
+                val project = backend.getProject(pid) ?: return toolError("Project '$pid' not found")
+                val order = args.listVal("sceneOrder")?.mapNotNull { it?.toString() }
+                    ?: return toolError("Missing 'sceneOrder' array of scene IDs")
+                val updatedScript = McpScriptHelper.reorderScenes(project.scriptContent, order)
+                    .getOrElse { return toolError(it.message ?: "Reorder failed") }
+                val updated = backend.updateProjectScript(pid, updatedScript) ?: return toolError("Save failed")
+                val compiled = DslCompiler.compile(updated.scriptContent)
+                textToolResult(compiledProjectDetailJson(updated, compiled, includeScript = false))
+            }
+
+            "add_element" -> {
+                val pid = args.str("projectId") ?: return toolError("Missing 'projectId'")
+                val project = backend.getProject(pid) ?: return toolError("Project '$pid' not found")
+                val statement = args.str("dslLine") ?: McpScriptHelper.buildElementStatement(args)
+                    .getOrElse { return toolError(it.message ?: "Invalid element arguments") }
+                val sceneSelector = args.str("sceneId") ?: args.intVal("sceneIndex")?.toString()
+                val updatedScript = McpScriptHelper.appendStatementToScene(
+                    script = project.scriptContent,
+                    sceneSelector = sceneSelector,
+                    statementDsl = statement,
+                    beforeTransition = args.boolVal("beforeTransition") ?: true
+                ).getOrElse { return toolError(it.message ?: "Failed inserting element") }
+                val updated = backend.updateProjectScript(pid, updatedScript) ?: return toolError("Save failed")
+                val compiled = DslCompiler.compile(updated.scriptContent)
+                textToolResult(
+                    McpJson.obj(
+                        "insertedDsl" to statement,
+                        "project" to compiledProjectDetailJson(updated, compiled, includeScript = false)
+                    )
+                )
+            }
+
+            "update_element" -> {
+                val pid = args.str("projectId") ?: return toolError("Missing 'projectId'")
+                val opId = args.str("opId") ?: return toolError("Missing 'opId'")
+                val project = backend.getProject(pid) ?: return toolError("Project '$pid' not found")
+                val preCompiled = DslCompiler.compile(project.scriptContent)
+                val targetOp = preCompiled.ops.firstOrNull { it.opId.equals(opId, ignoreCase = true) }
+                    ?: return toolError("Element '$opId' not found in project")
+                val patched = McpScriptHelper.updateElementById(project.scriptContent, targetOp, args)
+                val updated = backend.updateProjectScript(pid, patched) ?: return toolError("Save failed")
+                val compiled = DslCompiler.compile(updated.scriptContent)
+                textToolResult(compiledProjectDetailJson(updated, compiled, includeScript = false))
+            }
+
+            "delete_element" -> {
+                val pid = args.str("projectId") ?: return toolError("Missing 'projectId'")
+                val opId = args.str("opId") ?: return toolError("Missing 'opId'")
+                val project = backend.getProject(pid) ?: return toolError("Project '$pid' not found")
+                val preCompiled = DslCompiler.compile(project.scriptContent)
+                val targetOp = preCompiled.ops.firstOrNull { it.opId.equals(opId, ignoreCase = true) }
+                    ?: return toolError("Element '$opId' not found in project")
+                val patched = DslCompiler.deleteStatementInScript(project.scriptContent, targetOp)
+                val updated = backend.updateProjectScript(pid, patched) ?: return toolError("Save failed")
+                val compiled = DslCompiler.compile(updated.scriptContent)
+                textToolResult(compiledProjectDetailJson(updated, compiled, includeScript = false))
+            }
+
+            "list_project_assets" -> {
+                val pid = args.str("projectId") ?: return toolError("Missing 'projectId'")
+                backend.getProject(pid) ?: return toolError("Project '$pid' not found")
+                val assets = backend.listProjectAssets(pid)
+                textToolResult(McpJson.obj("projectId" to pid, "assets" to assets, "bundledIconsCount" to BundledIconCatalog.icons.size))
+            }
+
+            "render_screenshot" -> {
+                val pid = args.str("projectId") ?: return toolError("Missing 'projectId'")
+                val project = backend.getProject(pid) ?: return toolError("Project '$pid' not found")
+                val timeMs = args.longVal("timeMs") ?: args.floatVal("timeSec")?.let { (it * 1000f).toLong() }
+                val result = backend.renderScreenshot(
+                    projectId = pid,
+                    scriptSource = project.scriptContent,
+                    timeMs = timeMs,
+                    sceneId = args.str("sceneId"),
+                    sceneProgress = args.floatVal("sceneProgress"),
+                    width = args.intVal("width"),
+                    height = args.intVal("height"),
+                    showOpBounds = args.boolVal("showOpBounds") ?: false,
+                    format = args.str("format") ?: "png"
+                )
+                McpJson.obj(
+                    "content" to listOf(
+                        McpJson.obj(
+                            "type" to "image",
+                            "data" to result.base64Data,
+                            "mimeType" to result.mimeType
+                        ),
+                        McpJson.obj(
+                            "type" to "text",
+                            "text" to McpJson.stringify(
+                                McpJson.obj(
+                                    "projectId" to pid,
+                                    "timeMs" to result.timeMs,
+                                    "totalDurationMs" to result.totalDurationMs,
+                                    "activeSceneId" to result.activeSceneId,
+                                    "activeSceneIndex" to result.activeSceneIndex,
+                                    "imageSize" to "${result.widthPx}x${result.heightPx}",
+                                    "visibleOps" to result.visibleOps
+                                )
+                            )
+                        )
+                    )
+                )
+            }
+
+            "render_storyboard" -> {
+                val pid = args.str("projectId") ?: return toolError("Missing 'projectId'")
+                val project = backend.getProject(pid) ?: return toolError("Project '$pid' not found")
+                val compiled = DslCompiler.compile(project.scriptContent)
+                val explicitTimes = args.listVal("timestampsSec")
+                    ?.mapNotNull { (it as? Number)?.toFloat() }
+                    ?.take(8)
+                    ?.map { (it * 1000f).toLong().coerceAtLeast(0L) }
+                val sampleTimesMs = if (!explicitTimes.isNullOrEmpty()) {
+                    explicitTimes
+                } else {
+                    val count = (args.intVal("frameCount") ?: compiled.scenes.size.coerceIn(2, 6)).coerceIn(1, 8)
+                    val totalMs = (compiled.totalDurationNs / 1_000_000L).coerceAtLeast(100L)
+                    (0 until count).map { idx ->
+                        val frac = if (count == 1) 0.8f else (idx + 0.8f) / count.toFloat()
+                        (totalMs * frac).toLong().coerceIn(0L, totalMs - 10L)
+                    }
+                }
+                val showBounds = args.boolVal("showOpBounds") ?: false
+                val reqW = args.intVal("width") ?: 640
+                val content = mutableListOf<Map<String, Any?>>()
+                val summary = mutableListOf<Map<String, Any?>>()
+                for (tMs in sampleTimesMs) {
+                    val shot = backend.renderScreenshot(
+                        projectId = pid,
+                        scriptSource = project.scriptContent,
+                        timeMs = tMs,
+                        sceneId = null,
+                        sceneProgress = null,
+                        width = reqW,
+                        height = null,
+                        showOpBounds = showBounds,
+                        format = args.str("format") ?: "jpeg"
+                    )
+                    content.add(McpJson.obj("type" to "image", "data" to shot.base64Data, "mimeType" to shot.mimeType))
+                    summary.add(
+                        McpJson.obj(
+                            "timeMs" to shot.timeMs,
+                            "sceneId" to shot.activeSceneId,
+                            "visibleOpCount" to shot.visibleOps.size
+                        )
+                    )
+                }
+                content.add(
+                    McpJson.obj(
+                        "type" to "text",
+                        "text" to McpJson.stringify(McpJson.obj("projectId" to pid, "frames" to summary))
+                    )
+                )
+                McpJson.obj("content" to content)
+            }
+
+            "export_project_video" -> {
+                val pid = args.str("projectId") ?: return toolError("Missing 'projectId'")
+                val res = args.str("resolution") ?: "1080p"
+                val fps = args.intVal("fps") ?: 30
+                val includeAudio = args.boolVal("includeAudio") ?: true
+                val sceneIdx = args.intVal("sceneIndex")
+                textToolResult(backend.startExport(pid, res, fps, includeAudio, sceneIdx))
+            }
+
+            "get_export_status" -> textToolResult(backend.getExportStatus())
+
+            else -> toolError("Unknown tool: '$name'")
+        }
+    }
+
+    private fun textToolResult(payload: Any): Map<String, Any?> = McpJson.obj(
+        "content" to listOf(
+            McpJson.obj("type" to "text", "text" to McpJson.stringify(payload))
+        )
+    )
+
+    private fun toolError(message: String): Map<String, Any?> = McpJson.obj(
+        "isError" to true,
+        "content" to listOf(
+            McpJson.obj("type" to "text", "text" to McpJson.stringify(McpJson.obj("error" to message)))
+        )
+    )
+
+    private fun projectSummaryJson(p: ProjectEntity): Map<String, Any?> = McpJson.obj(
+        "id" to p.id,
+        "title" to p.title,
+        "aspectRatio" to p.aspectRatio,
+        "fps" to p.fps,
+        "durationMs" to p.durationMs,
+        "sceneCount" to p.sceneCount,
+        "updatedAt" to p.updatedAt
+    )
+
+    private fun compiledProjectDetailJson(
+        p: ProjectEntity,
+        c: CompiledTimeline,
+        includeScript: Boolean
+    ): Map<String, Any?> {
+        val map = LinkedHashMap<String, Any?>()
+        map["id"] = p.id
+        map["title"] = p.title
+        map["logicalWidth"] = c.logicalWidth
+        map["logicalHeight"] = c.logicalHeight
+        map["fps"] = c.fps
+        map["theme"] = c.themeName
+        map["font"] = c.fontName
+        map["totalDurationMs"] = c.totalDurationNs / 1_000_000L
+        map["scenes"] = c.scenes.map { sc ->
+            McpJson.obj(
+                "index" to sc.index,
+                "id" to sc.id,
+                "startMs" to sc.startNs / 1_000_000L,
+                "endMs" to sc.endNs / 1_000_000L,
+                "transition" to sc.transitionKind.dslName,
+                "music" to sc.musicPath
+            )
+        }
+        map["ops"] = c.ops.map { opToJson(it) }
+        map["diagnostics"] = c.diagnostics.map { diagToJson(it) }
+        if (includeScript) map["script"] = p.scriptContent
+        return map
+    }
+
+    private fun opToJson(op: TimelineOp): Map<String, Any?> = McpJson.obj(
+        "opId" to op.opId,
+        "sceneIndex" to op.sceneIndex,
+        "line" to op.line,
+        "startMs" to op.startNs / 1_000_000L,
+        "endMs" to op.endNs / 1_000_000L,
+        "cx" to op.bounds.cx.roundToInt(),
+        "cy" to op.bounds.cy.roundToInt(),
+        "width" to op.bounds.width.roundToInt(),
+        "height" to op.bounds.height.roundToInt(),
+        "kind" to when (val pl = op.payload) {
+            is OpPayload.DrawSvg -> "draw_svg"
+            is OpPayload.DrawImage -> "draw_image"
+            is OpPayload.Chart -> "chart_${pl.kind.dslName}"
+            is OpPayload.Counter -> "counter"
+            is OpPayload.Text -> "text"
+            is OpPayload.Callout -> "callout"
+            is OpPayload.Connect -> "connect"
+            is OpPayload.Erase -> "erase"
+            is OpPayload.Camera -> "camera"
+            else -> "other"
+        }
+    )
+
+    private fun diagToJson(d: com.example.dsl.Diagnostic): Map<String, Any?> = McpJson.obj(
+        "line" to d.line,
+        "severity" to d.severity.name,
+        "message" to d.message,
+        "hint" to d.hint
+    )
+
+    private fun templateToJson(t: StarterTemplate, includeScript: Boolean): Map<String, Any?> {
+        val m = LinkedHashMap<String, Any?>()
+        m["id"] = t.id
+        m["title"] = t.title
+        m["subtitle"] = t.subtitle
+        m["aspectRatio"] = t.aspectRatio
+        if (includeScript) m["script"] = t.script
+        return m
+    }
+
+    private fun resourceDesc(uri: String, name: String, desc: String, mime: String) = McpJson.obj(
+        "uri" to uri, "name" to name, "description" to desc, "mimeType" to mime
+    )
+
+    private fun jsonRpcResult(id: Any?, result: Any): String = McpJson.stringify(
+        McpJson.obj("jsonrpc" to "2.0", "id" to id, "result" to result)
+    )
+
+    private fun jsonRpcError(id: Any?, code: Int, message: String): String = McpJson.stringify(
+        McpJson.obj("jsonrpc" to "2.0", "id" to id, "error" to McpJson.obj("code" to code, "message" to message))
+    )
+
+    private fun toolDefinitions(): List<Map<String, Any?>> = listOf(
+        toolDef("get_dsl_spec", "Get the compact ScribeForge .sf script specification, themes, fonts, charts, SFX, and transitions.", emptyMap()),
+        toolDef("list_icons", "List bundled vector icons available for draw icon:<name>.", mapOf(
+            "category" to prop("string", "Optional category filter"),
+            "query" to prop("string", "Optional keyword filter")
+        )),
+        toolDef("list_templates", "List starter whiteboard & infographic templates.", mapOf(
+            "includeScript" to prop("boolean", "Include full DSL script (default true)")
+        )),
+        toolDef("list_projects", "List all ScribeForge video projects stored on the device.", emptyMap()),
+        toolDef("get_project", "Get a project's full script, compiled scenes, elements with #opId & coordinates, and diagnostics.", mapOf(
+            "projectId" to prop("string", "Project ID")
+        ), listOf("projectId")),
+        toolDef("create_project", "Create a new explainer video project from scratch, from a starter template, or with a full .sf script.", mapOf(
+            "title" to prop("string", "Project title"),
+            "script" to prop("string", "Optional full .sf DSL script"),
+            "templateId" to prop("string", "Optional starter template ID"),
+            "aspectRatio" to prop("string", "16:9, 9:16, 1:1, or 4:5 (default 16:9)"),
+            "theme" to prop("string", "whiteboard_modern | warm_paper | dark_slate"),
+            "font" to prop("string", "sans | serif | mono | hand | condensed"),
+            "hand" to prop("string", "marker | stylus | none"),
+            "fps" to prop("integer", "Frame rate 15..60 (default 30)"),
+            "sceneId" to prop("string", "Initial scene ID (default intro)"),
+            "bg" to prop("string", "Initial background hex color")
+        ), listOf("title")),
+        toolDef("duplicate_project", "Duplicate an existing project and its assets.", mapOf("projectId" to prop("string", "Source project ID")), listOf("projectId")),
+        toolDef("rename_project", "Rename an existing project.", mapOf(
+            "projectId" to prop("string", "Project ID"),
+            "title" to prop("string", "New project title")
+        ), listOf("projectId", "title")),
+        toolDef("delete_project", "Delete a project by ID.", mapOf("projectId" to prop("string", "Project ID")), listOf("projectId")),
+        toolDef("validate_script", "Dry-run compile a .sf script without saving, returning scenes, duration, and diagnostics.", mapOf(
+            "script" to prop("string", "Full .sf DSL source")
+        ), listOf("script")),
+        toolDef("set_script", "Replace a project's full .sf script, recompile immediately, and sync live to the Studio canvas.", mapOf(
+            "projectId" to prop("string", "Project ID"),
+            "script" to prop("string", "Complete .sf script"),
+            "title" to prop("string", "Optional updated project title")
+        ), listOf("projectId", "script")),
+        toolDef("patch_script_lines", "Make a targeted edit to a project's script via search/replace or line numbers.", mapOf(
+            "projectId" to prop("string", "Project ID"),
+            "search" to prop("string", "Exact substring to replace"),
+            "replace" to prop("string", "Replacement text"),
+            "startLine" to prop("integer", "1-based start line"),
+            "endLine" to prop("integer", "1-based end line"),
+            "newText" to prop("string", "Replacement lines")
+        ), listOf("projectId")),
+        toolDef("update_project_settings", "Update global @canvas, @fps, @theme, @hand, or @font headers on a project.", mapOf(
+            "projectId" to prop("string", "Project ID"),
+            "aspectRatio" to prop("string", "16:9, 9:16, or 1:1"),
+            "width" to prop("integer", "Custom logical canvas width"),
+            "height" to prop("integer", "Custom logical canvas height"),
+            "fps" to prop("integer", "Frames per second"),
+            "theme" to prop("string", "whiteboard_modern | warm_paper | dark_slate"),
+            "hand" to prop("string", "marker | stylus | none"),
+            "font" to prop("string", "sans | serif | mono | hand | condensed"),
+            "title" to prop("string", "Optional new title")
+        ), listOf("projectId")),
+        toolDef("list_scenes", "List all scenes in a project with start/end times, transitions, music, and elements.", mapOf(
+            "projectId" to prop("string", "Project ID")
+        ), listOf("projectId")),
+        toolDef("add_scene", "Append or insert a new @scene with optional DSL statements and end transition.", mapOf(
+            "projectId" to prop("string", "Project ID"),
+            "sceneId" to prop("string", "Unique scene identifier"),
+            "bg" to prop("string", "Background hex color e.g. #FAFAFA"),
+            "music" to prop("string", "Optional imported audio filename"),
+            "statements" to prop("array", "Optional array of DSL command lines inside the scene"),
+            "transition" to prop("string", "wipe_left | wipe_right | push_left | push_right | fade | zoom_out | none"),
+            "insertAtIndex" to prop("integer", "Optional 0-based insertion index")
+        ), listOf("projectId", "sceneId")),
+        toolDef("update_scene", "Modify a scene's background, music, statements, or delete the scene.", mapOf(
+            "projectId" to prop("string", "Project ID"),
+            "sceneId" to prop("string", "Scene ID"),
+            "sceneIndex" to prop("integer", "Alternative 0-based scene index"),
+            "bg" to prop("string", "New background hex color"),
+            "music" to prop("string", "New music filename or 'none' to remove"),
+            "statements" to prop("array", "Replace scene body statements"),
+            "delete" to prop("boolean", "Set true to delete this scene")
+        ), listOf("projectId")),
+        toolDef("reorder_scenes", "Reorder scenes in a project by passing an ordered array of scene IDs.", mapOf(
+            "projectId" to prop("string", "Project ID"),
+            "sceneOrder" to prop("array", "Ordered list of scene IDs")
+        ), listOf("projectId", "sceneOrder")),
+        toolDef("add_element", "Add any animated element (text, draw_icon, draw_svg, draw_image, draw_shape, chart, counter, callout, connect, camera, erase, sfx, wait, transition) to a scene cleanly.", mapOf(
+            "projectId" to prop("string", "Project ID"),
+            "sceneId" to prop("string", "Target scene ID (defaults to last scene)"),
+            "sceneIndex" to prop("integer", "Alternative 0-based scene index"),
+            "kind" to prop("string", "text | draw_icon | draw_svg | draw_image | draw_shape | chart | counter | callout | connect | camera | erase | sfx | wait | transition"),
+            "dslLine" to prop("string", "Optional raw DSL statement instead of structured fields"),
+            "id" to prop("string", "Optional #id tag for callout/connect/camera/update"),
+            "timing" to prop("string", "Optional timing prefix e.g. +0.3s or @1.5s"),
+            "x" to prop("number", "Logical canvas X coordinate"),
+            "y" to prop("number", "Logical canvas Y coordinate"),
+            "text" to prop("string", "Text or callout content"),
+            "icon" to prop("string", "Bundled icon name for draw_icon"),
+            "label" to prop("string", "Caption below icon/counter/image"),
+            "chartKind" to prop("string", "bar | hbar | donut | pie | line | area | table"),
+            "entries" to prop("string", "Chart entries e.g. 'Q1:20, Q2:50, Q3:90' or array of {label,value}"),
+            "title" to prop("string", "Chart title"),
+            "from" to prop("number", "Counter start value"),
+            "to" to prop("number", "Counter end value"),
+            "prefix" to prop("string", "Counter prefix e.g. '$'"),
+            "suffix" to prop("string", "Counter suffix e.g. '%'"),
+            "target" to prop("string", "Target #id or bars.item[2] for callout/camera/erase"),
+            "fromTarget" to prop("string", "Start #id for connect"),
+            "toTarget" to prop("string", "End #id for connect"),
+            "dashed" to prop("boolean", "Dashed line for connect"),
+            "color" to prop("string", "Primary hex color"),
+            "accent" to prop("string", "Accent hex color"),
+            "scale" to prop("number", "Scale multiplier (0.2..5.0)"),
+            "size" to prop("integer", "Font size in logical px"),
+            "width" to prop("integer", "Width for chart/text"),
+            "height" to prop("integer", "Height for chart"),
+            "style" to prop("string", "Animation style (write|type|pop|highlight|fade) or connector/transition style"),
+            "hand" to prop("string", "marker | stylus | none"),
+            "sfx" to prop("string", "whoosh | pop | chime | tick | scribble | swipe | erase | none"),
+            "ease" to prop("string", "linear | cubic_out | cubic_in_out | back_out | spring"),
+            "zoom" to prop("number", "Camera zoom factor (0.4..4.0)"),
+            "durationSec" to prop("number", "Animation duration in seconds")
+        ), listOf("projectId", "kind")),
+        toolDef("update_element", "Edit properties (x, y, text, scale, size, color, durationSec, hand, style, ease, sfx) of an existing element by opId.", mapOf(
+            "projectId" to prop("string", "Project ID"),
+            "opId" to prop("string", "Element #id from get_project or render_screenshot"),
+            "x" to prop("number", "New X coordinate"),
+            "y" to prop("number", "New Y coordinate"),
+            "text" to prop("string", "Updated quoted text/label"),
+            "scale" to prop("number", "New scale"),
+            "size" to prop("integer", "New font size"),
+            "color" to prop("string", "New hex color"),
+            "accent" to prop("string", "New accent hex color"),
+            "durationSec" to prop("number", "New duration in seconds"),
+            "hand" to prop("string", "marker | stylus | none"),
+            "style" to prop("string", "New text/connector style"),
+            "ease" to prop("string", "New easing curve"),
+            "sfx" to prop("string", "New SFX kind")
+        ), listOf("projectId", "opId")),
+        toolDef("delete_element", "Remove an element by opId from a project script.", mapOf(
+            "projectId" to prop("string", "Project ID"),
+            "opId" to prop("string", "Element #id")
+        ), listOf("projectId", "opId")),
+        toolDef("list_project_assets", "List imported custom SVGs, photos, and audio tracks in a project.", mapOf(
+            "projectId" to prop("string", "Project ID")
+        ), listOf("projectId")),
+        toolDef("render_screenshot", "Render and return a PNG/JPEG screenshot image of the video canvas at ANY timestamp (timeMs, timeSec, or sceneId + sceneProgress), optionally with labeled #opId bounding boxes.", mapOf(
+            "projectId" to prop("string", "Project ID"),
+            "timeMs" to prop("integer", "Exact timeline timestamp in milliseconds"),
+            "timeSec" to prop("number", "Alternative timeline timestamp in seconds"),
+            "sceneId" to prop("string", "Alternative scene ID to inspect"),
+            "sceneProgress" to prop("number", "Fraction 0.0..1.0 within sceneId (default 0.85)"),
+            "width" to prop("integer", "Output image width px (160..1920, default 960)"),
+            "height" to prop("integer", "Output image height px (optional, preserves aspect ratio)"),
+            "showOpBounds" to prop("boolean", "Overlay dashed bounding boxes and #opId coordinates"),
+            "format" to prop("string", "png (default) or jpeg")
+        ), listOf("projectId")),
+        toolDef("render_storyboard", "Render a multi-frame storyboard sequence across the timeline (or at explicit timestampsSec) to inspect the entire explainer video in one call.", mapOf(
+            "projectId" to prop("string", "Project ID"),
+            "frameCount" to prop("integer", "Number of keyframes to sample across the video (1..8)"),
+            "timestampsSec" to prop("array", "Optional explicit list of timestamps in seconds (max 8)"),
+            "width" to prop("integer", "Frame width px (default 640)"),
+            "showOpBounds" to prop("boolean", "Overlay #opId bounding boxes"),
+            "format" to prop("string", "jpeg (default) or png")
+        ), listOf("projectId")),
+        toolDef("export_project_video", "Start hardware MP4 video export with 48kHz stereo SFX & music for a project.", mapOf(
+            "projectId" to prop("string", "Project ID"),
+            "resolution" to prop("string", "720p, 1080p (default), or 4k"),
+            "fps" to prop("integer", "24..60 (default 30)"),
+            "includeAudio" to prop("boolean", "Include SFX & music (default true)"),
+            "sceneIndex" to prop("integer", "Optional single scene index to export")
+        ), listOf("projectId")),
+        toolDef("get_export_status", "Check current MP4 video export progress or completion output.", emptyMap())
+    )
+
+    private fun toolDef(
+        name: String,
+        description: String,
+        properties: Map<String, Map<String, Any?>>,
+        required: List<String> = emptyList()
+    ): Map<String, Any?> = McpJson.obj(
+        "name" to name,
+        "description" to description,
+        "inputSchema" to McpJson.obj(
+            "type" to "object",
+            "properties" to properties,
+            "required" to required
+        )
+    )
+
+    private fun prop(type: String, description: String): Map<String, Any?> {
+        val m = LinkedHashMap<String, Any?>()
+        m["type"] = type
+        m["description"] = description
+        if (type == "array") m["items"] = McpJson.obj("type" to "string")
+        return m
+    }
+}

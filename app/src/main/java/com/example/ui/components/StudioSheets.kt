@@ -28,11 +28,14 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.FileOpen
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.Button
@@ -45,6 +48,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -214,14 +218,20 @@ private fun stripMarkdownCodeFence(raw: String): String {
 @Composable
 fun AssetManagerSheet(
     importedSvgs: List<String>,
+    importedImages: List<String> = emptyList(),
+    importedAudio: List<String> = emptyList(),
     previewedSvg: BakedSvg?,
     previewedName: String?,
     onPreviewAsset: (AssetRef, String) -> Unit,
     onClearPreview: () -> Unit,
     onPickCustomSvg: () -> Unit,
+    onPickPhoto: () -> Unit = {},
+    onPickAudio: () -> Unit = {},
     onInsertAsset: (AssetRef, SvgFillMode) -> Unit,
+    onApplyMusicToScene: (String) -> Unit = {},
     onDismiss: () -> Unit
 ) {
+    var activeTab by remember { mutableIntStateOf(0) } // 0: Icons/SVG, 1: Photos, 2: Music
     var search by remember { mutableStateOf("") }
     var selectedCategory by remember { mutableStateOf("All") }
     var selectedFillMode by remember { mutableStateOf(SvgFillMode.AUTO) }
@@ -251,100 +261,237 @@ fun AssetManagerSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("SVG & Icon Library", style = MaterialTheme.typography.titleMedium)
-                Button(
-                    onClick = onPickCustomSvg,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    modifier = Modifier.testTag("import_svg_button")
-                ) {
-                    Icon(Icons.Filled.UploadFile, null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Import SVG")
-                }
-            }
-
-            // Live 1.5-second animated stroke preview when an asset is tapped or imported
-            if (previewedSvg != null && previewedName != null) {
-                SvgLiveStrokePreviewCard(
-                    bakedSvg = previewedSvg,
-                    assetName = previewedName,
-                    fillMode = selectedFillMode,
-                    onFillModeChange = { selectedFillMode = it },
-                    onInsert = {
-                        val ref = if (previewedName.endsWith(".svg", true)) {
-                            AssetRef.SvgFile(previewedName)
-                        } else {
-                            AssetRef.Icon(previewedName)
-                        }
-                        onInsertAsset(ref, selectedFillMode)
-                        onDismiss()
-                    },
-                    onClose = onClearPreview
-                )
-            }
-
-            if (importedSvgs.isNotEmpty()) {
-                Text("PROJECT CUSTOM SVGS", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    importedSvgs.forEach { fileName ->
-                        FilterChip(
-                            selected = previewedName == fileName,
-                            onClick = { onPreviewAsset(AssetRef.SvgFile(fileName), fileName) },
-                            label = { Text(fileName, maxLines = 1) }
-                        )
+                Text("Media & Asset Library", style = MaterialTheme.typography.titleMedium)
+                when (activeTab) {
+                    0 -> Button(
+                        onClick = onPickCustomSvg,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("import_svg_button")
+                    ) {
+                        Icon(Icons.Filled.UploadFile, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Import SVG")
+                    }
+                    1 -> Button(
+                        onClick = onPickPhoto,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("import_photo_button")
+                    ) {
+                        Icon(Icons.Filled.Image, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Pick Photo")
+                    }
+                    2 -> Button(
+                        onClick = onPickAudio,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("import_audio_button")
+                    ) {
+                        Icon(Icons.Filled.AudioFile, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Import Audio")
                     }
                 }
             }
 
-            OutlinedTextField(
-                value = search,
-                onValueChange = { search = it },
-                placeholder = { Text("Search ${BundledIconCatalog.icons.size} bundled vector icons...") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth().testTag("icon_search_input")
-            )
-
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                categories.forEach { cat ->
-                    FilterChip(
-                        selected = selectedCategory == cat,
-                        onClick = { selectedCategory = cat },
-                        label = { Text(cat, style = MaterialTheme.typography.labelMedium) }
-                    )
-                }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = activeTab == 0,
+                    onClick = { activeTab = 0 },
+                    label = { Text("Icons & SVG") },
+                    modifier = Modifier.testTag("tab_icons_svg")
+                )
+                FilterChip(
+                    selected = activeTab == 1,
+                    onClick = { activeTab = 1 },
+                    label = { Text("Photos (${importedImages.size})") },
+                    modifier = Modifier.testTag("tab_photos")
+                )
+                FilterChip(
+                    selected = activeTab == 2,
+                    onClick = { activeTab = 2 },
+                    label = { Text("Music (${importedAudio.size})") },
+                    modifier = Modifier.testTag("tab_music")
+                )
             }
 
-            LazyVerticalGrid(
-                columns = GridCells.Adaptive(minSize = 88.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 260.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                items(filteredIcons, key = { it.name }) { icon ->
-                    Surface(
-                        shape = MaterialTheme.shapes.small,
-                        color = if (previewedName == icon.name) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier
-                            .clip(MaterialTheme.shapes.small)
-                            .clickable { onPreviewAsset(AssetRef.Icon(icon.name), icon.name) }
-                            .testTag("icon_item_${icon.name}")
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
+            when (activeTab) {
+                0 -> {
+                    // Live 1.5-second animated stroke preview when an asset is tapped or imported
+                    if (previewedSvg != null && previewedName != null) {
+                        SvgLiveStrokePreviewCard(
+                            bakedSvg = previewedSvg,
+                            assetName = previewedName,
+                            fillMode = selectedFillMode,
+                            onFillModeChange = { selectedFillMode = it },
+                            onInsert = {
+                                val ref = if (previewedName.endsWith(".svg", true)) {
+                                    AssetRef.SvgFile(previewedName)
+                                } else {
+                                    AssetRef.Icon(previewedName)
+                                }
+                                onInsertAsset(ref, selectedFillMode)
+                                onDismiss()
+                            },
+                            onClose = onClearPreview
+                        )
+                    }
+
+                    if (importedSvgs.isNotEmpty()) {
+                        Text("PROJECT CUSTOM SVGS", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text(icon.name, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(icon.category, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            importedSvgs.forEach { fileName ->
+                                FilterChip(
+                                    selected = previewedName == fileName,
+                                    onClick = { onPreviewAsset(AssetRef.SvgFile(fileName), fileName) },
+                                    label = { Text(fileName, maxLines = 1) }
+                                )
+                            }
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = search,
+                        onValueChange = { search = it },
+                        placeholder = { Text("Search ${BundledIconCatalog.icons.size} bundled vector icons...") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("icon_search_input")
+                    )
+
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        categories.forEach { cat ->
+                            FilterChip(
+                                selected = selectedCategory == cat,
+                                onClick = { selectedCategory = cat },
+                                label = { Text(cat, style = MaterialTheme.typography.labelMedium) }
+                            )
+                        }
+                    }
+
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(minSize = 88.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 260.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(filteredIcons, key = { it.name }) { icon ->
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                color = if (previewedName == icon.name) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier
+                                    .clip(MaterialTheme.shapes.small)
+                                    .clickable { onPreviewAsset(AssetRef.Icon(icon.name), icon.name) }
+                                    .testTag("icon_item_${icon.name}")
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(icon.name, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(icon.category, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
+                }
+                1 -> {
+                    Text(
+                        "Import PNG/JPG photos safely via system Photo Picker and insert them with animated reveal.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (importedImages.isEmpty()) {
+                        OutlinedButton(onClick = onPickPhoto, modifier = Modifier.fillMaxWidth()) {
+                            Icon(Icons.Filled.Image, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Choose Photo from Gallery")
+                        }
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(importedImages) { imgName ->
+                                Surface(
+                                    shape = MaterialTheme.shapes.small,
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.weight(1f)) {
+                                            Icon(Icons.Filled.Image, null, tint = MaterialTheme.colorScheme.primary)
+                                            Text(imgName, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                        Button(
+                                            onClick = {
+                                                onInsertAsset(AssetRef.Image(imgName), SvgFillMode.AUTO)
+                                                onDismiss()
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                                        ) { Text("Insert") }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                2 -> {
+                    Text(
+                        "Import background music tracks (MP3/M4A/WAV) to underscore scenes alongside procedural SFX.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (importedAudio.isEmpty()) {
+                        OutlinedButton(onClick = onPickAudio, modifier = Modifier.fillMaxWidth()) {
+                            Icon(Icons.Filled.MusicNote, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Choose Music File")
+                        }
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(importedAudio) { trackName ->
+                                Surface(
+                                    shape = MaterialTheme.shapes.small,
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.weight(1f)) {
+                                            Icon(Icons.Filled.MusicNote, null, tint = MaterialTheme.colorScheme.primary)
+                                            Text(trackName, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                        Button(
+                                            onClick = {
+                                                onApplyMusicToScene(trackName)
+                                                onDismiss()
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                        ) { Text("Set Scene Music") }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -468,7 +615,7 @@ fun CommandBuilderSheet(
     var text2 by remember(kind) {
         mutableStateOf(
             when (kind) {
-                CommandInsertKind.SCENE -> "Explain this step clearly."
+                CommandInsertKind.SCENE -> "#FAFAFA"
                 CommandInsertKind.COUNTER -> "Active Users"
                 CommandInsertKind.CALLOUT -> "bars.item[2]"
                 else -> ""
@@ -495,11 +642,11 @@ fun CommandBuilderSheet(
             when (kind) {
                 CommandInsertKind.SCENE -> {
                     OutlinedTextField(value = text1, onValueChange = { text1 = it }, label = { Text("Scene ID") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = text2, onValueChange = { text2 = it }, label = { Text("Voiceover narration (optional)") }, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = text2, onValueChange = { text2 = it }, label = { Text("Background Hex (e.g. #FAFAFA or #0F172A)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     Button(
                         onClick = {
-                            val voicePart = if (text2.isNotBlank()) " | voice:\"$text2\"" else ""
-                            onInsert("@scene ${text1.ifBlank { "next_scene" }} | bg:#FAFAFA$voicePart\n  wait 0.5s", true)
+                            val bg = text2.trim().ifBlank { "#FAFAFA" }
+                            onInsert("@scene ${text1.ifBlank { "next_scene" }} | bg:$bg\n  sfx whoosh\n  wait 0.5s", true)
                             onDismiss()
                         },
                         modifier = Modifier.fillMaxWidth()
@@ -590,10 +737,11 @@ fun ExportSheet(
     presets: List<ExportPresetConfig>,
     compiled: CompiledTimeline,
     defaultCursor: CursorStyle,
+    activeSceneIndex: Int = 0,
     exportStatus: ExportStatus,
     onCursorChange: (CursorStyle) -> Unit,
     onCanvasSizeChange: (Int, Int) -> Unit,
-    onStartExport: (ExportPresetConfig, Boolean) -> Unit,
+    onStartExport: (ExportPresetConfig, Boolean, Int, Boolean) -> Unit,
     onCancelExport: () -> Unit,
     onResetExport: () -> Unit,
     onDismiss: () -> Unit
@@ -603,7 +751,12 @@ fun ExportSheet(
         val defaultIdx = presets.indexOfFirst { it.supported && it.resolution.name == "FHD_1080" && it.fps == 30 }
         mutableIntStateOf(if (defaultIdx >= 0) defaultIdx else 0)
     }
-    var includeVoiceover by remember { mutableStateOf(true) }
+    var includeAudio by remember { mutableStateOf(true) }
+    var currentSceneOnly by remember { mutableStateOf(false) }
+    val selectedPreset = presets.getOrNull(selectedIdx)
+    var customBitrateMbps by remember(selectedIdx, presets) {
+        mutableFloatStateOf(((selectedPreset?.bitrateBps ?: 12_000_000) / 1_000_000).toFloat())
+    }
 
     ModalBottomSheet(
         onDismissRequest = {
@@ -614,6 +767,7 @@ fun ExportSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -723,16 +877,57 @@ fun ExportSheet(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column {
-                            Text("Synthesize TTS Voiceover", style = MaterialTheme.typography.titleSmall)
-                            Text("48 kHz stereo AAC track from @scene voice", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Include SFX & Music", style = MaterialTheme.typography.titleSmall)
+                            Text("48 kHz stereo procedural SFX & scene music", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        Switch(checked = includeVoiceover, onCheckedChange = { includeVoiceover = it })
+                        Switch(
+                            checked = includeAudio,
+                            onCheckedChange = { includeAudio = it },
+                            modifier = Modifier.testTag("include_audio_switch")
+                        )
+                    }
+
+                    if (compiled.scenes.size > 1) {
+                        val activeScene = compiled.scenes.getOrNull(activeSceneIndex)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Export Current Scene Only", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    text = "Render only S${activeSceneIndex + 1} · ${activeScene?.id ?: "scene"}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = currentSceneOnly,
+                                onCheckedChange = { currentSceneOnly = it },
+                                modifier = Modifier.testTag("export_single_scene_switch")
+                            )
+                        }
+                    }
+
+                    // Bitrate tuning slider
+                    Column {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("VIDEO BITRATE", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("${customBitrateMbps.roundToInt()} Mbps", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                        }
+                        Slider(
+                            value = customBitrateMbps,
+                            onValueChange = { customBitrateMbps = it },
+                            valueRange = 4f..48f,
+                            modifier = Modifier.fillMaxWidth().testTag("export_bitrate_slider")
+                        )
                     }
 
                     Text("DEVICE-VERIFIED PRESETS", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     LazyColumn(
-                        modifier = Modifier.heightIn(max = 210.dp),
+                        modifier = Modifier.heightIn(max = 190.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         items(presets.indices.toList()) { idx ->
@@ -759,7 +954,7 @@ fun ExportSheet(
                                             color = if (p.supported) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                         Text(
-                                            text = p.supportNote ?: "${p.targetWidth}×${p.targetHeight} · ${p.bitrateBps / 1_000_000} Mbps",
+                                            text = p.supportNote ?: "${p.targetWidth}×${p.targetHeight}",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -772,15 +967,18 @@ fun ExportSheet(
                         }
                     }
 
-                    val activePreset = presets.getOrNull(selectedIdx)
                     Button(
-                        onClick = { activePreset?.let { onStartExport(it, includeVoiceover) } },
-                        enabled = activePreset != null && activePreset.supported,
+                        onClick = {
+                            selectedPreset?.let {
+                                onStartExport(it, includeAudio, customBitrateMbps.roundToInt(), currentSceneOnly)
+                            }
+                        },
+                        enabled = selectedPreset != null && selectedPreset.supported,
                         modifier = Modifier.fillMaxWidth().testTag("start_export_button")
                     ) {
                         Icon(Icons.Filled.Movie, null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Render & Save to Gallery")
+                        Text(if (currentSceneOnly && compiled.scenes.size > 1) "Render Scene & Save" else "Render & Save to Gallery")
                     }
                 }
             }

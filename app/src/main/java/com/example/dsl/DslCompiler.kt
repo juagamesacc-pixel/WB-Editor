@@ -28,6 +28,7 @@ object DslCompiler {
 
         val scenesIr = mutableListOf<SceneIR>()
         val ops = mutableListOf<TimelineOp>()
+        val sfxEvents = mutableListOf<SfxEvent>()
         val anchors = mutableMapOf<String, AnchorBounds>()
 
         var timelineCursorNs = 0L
@@ -77,8 +78,19 @@ object DslCompiler {
                     is CommandAst.Transition -> {
                         transitionKind = cmd.kind
                         transitionDurationNs = cmd.durationNs
+                        if (cmd.kind != TransitionKind.NONE && cmd.sfx != SfxKind.NONE) {
+                            val chosenSfx = if (cmd.sfx == SfxKind.AUTO) SfxKind.WHOOSH else cmd.sfx
+                            val sceneEndGuess = sceneStartNs + max(sceneLocalCursorNs, localStart + cmd.durationNs)
+                            val transStart = (sceneEndGuess - cmd.durationNs).coerceAtLeast(sceneStartNs)
+                            sfxEvents.add(SfxEvent(transStart, chosenSfx, cmd.durationNs.coerceIn(180_000_000L, 650_000_000L), gain = 0.65f))
+                        }
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + cmd.durationNs)
+                    }
+                    is CommandAst.Sfx -> {
+                        if (cmd.kind != SfxKind.NONE) {
+                            sfxEvents.add(SfxEvent(absStart, cmd.kind, 380_000_000L, gain = 0.85f))
+                        }
                     }
                     is CommandAst.LayoutBlock -> {
                         val gap = cmd.props["gap"]?.toFloatOrNull() ?: 48f
@@ -134,6 +146,28 @@ object DslCompiler {
                         val natural = cmd.props["order"]?.equals("natural", ignoreCase = true) ?: true
                         val fillMode = SvgFillMode.fromDsl(cmd.props["outline"])
                         val easing = EasingType.fromDsl(cmd.props["ease"])
+                        val sfxProp = SfxKind.fromDsl(cmd.props["sfx"])
+
+                        val payload: OpPayload = if (cmd.asset is AssetRef.Image) {
+                            OpPayload.DrawImage(
+                                path = cmd.asset.path,
+                                label = cmd.label,
+                                scale = scale,
+                                cornerRadius = cmd.props["radius"]?.toFloatOrNull()?.coerceIn(0f, 80f) ?: 18f,
+                                hand = hand
+                            )
+                        } else {
+                            OpPayload.DrawSvg(
+                                asset = cmd.asset,
+                                label = cmd.label,
+                                colorArgb = color,
+                                strokeWidth = strokeW,
+                                scale = scale,
+                                hand = hand,
+                                naturalOrder = natural,
+                                fillMode = fillMode
+                            )
+                        }
 
                         ops.add(
                             TimelineOp(
@@ -148,18 +182,17 @@ object DslCompiler {
                                 sourceSpan = stmt.lineSpan,
                                 positionSpan = cmd.position?.span ?: cmd.atKeywordSpan,
                                 hasExplicitPosition = cmd.position != null,
-                                payload = OpPayload.DrawSvg(
-                                    asset = cmd.asset,
-                                    label = cmd.label,
-                                    colorArgb = color,
-                                    strokeWidth = strokeW,
-                                    scale = scale,
-                                    hand = hand,
-                                    naturalOrder = natural,
-                                    fillMode = fillMode
-                                )
+                                payload = payload
                             )
                         )
+                        val drawSfx = when (sfxProp) {
+                            SfxKind.AUTO -> if (cmd.asset is AssetRef.Image) SfxKind.POP else SfxKind.SCRIBBLE
+                            else -> sfxProp
+                        }
+                        if (drawSfx != SfxKind.NONE) {
+                            val sfxDur = if (drawSfx == SfxKind.SCRIBBLE) dur else 300_000_000L
+                            sfxEvents.add(SfxEvent(absStart, drawSfx, sfxDur, gain = if (drawSfx == SfxKind.SCRIBBLE) 0.34f else 0.55f))
+                        }
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
                     }
@@ -184,6 +217,7 @@ object DslCompiler {
                         val accent = parseColorOrDefault(cmd.props["accent"], theme.secondaryArgb)
                         val hand = cmd.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: sceneHand
                         val easing = EasingType.fromDsl(cmd.props["ease"])
+                        val sfxProp = SfxKind.fromDsl(cmd.props["sfx"])
 
                         ops.add(
                             TimelineOp(
@@ -209,6 +243,10 @@ object DslCompiler {
                                 )
                             )
                         )
+                        val chartSfx = if (sfxProp == SfxKind.AUTO) SfxKind.SCRIBBLE else sfxProp
+                        if (chartSfx != SfxKind.NONE) {
+                            sfxEvents.add(SfxEvent(absStart, chartSfx, dur, gain = 0.36f))
+                        }
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
                     }
@@ -231,6 +269,7 @@ object DslCompiler {
                             ?: if (cmd.toValue % 1f != 0f || cmd.fromValue % 1f != 0f) 1 else 0
                         val prefix = cmd.props["prefix"] ?: ""
                         val suffix = cmd.props["suffix"] ?: ""
+                        val sfxProp = SfxKind.fromDsl(cmd.props["sfx"])
 
                         ops.add(
                             TimelineOp(
@@ -257,6 +296,13 @@ object DslCompiler {
                                 )
                             )
                         )
+                        val counterSfx = if (sfxProp == SfxKind.AUTO) SfxKind.TICK else sfxProp
+                        if (counterSfx != SfxKind.NONE) {
+                            sfxEvents.add(SfxEvent(absStart, counterSfx, (dur - 120_000_000L).coerceAtLeast(150_000_000L), gain = 0.40f))
+                            if (sfxProp == SfxKind.AUTO) {
+                                sfxEvents.add(SfxEvent((absStart + dur - 120_000_000L).coerceAtLeast(absStart), SfxKind.CHIME, 320_000_000L, gain = 0.50f))
+                            }
+                        }
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
                     }
@@ -279,6 +325,8 @@ object DslCompiler {
                         val highlight = parseColorOrDefault(cmd.props["bg"], 0x66FFE066)
                         val style = TextAnimStyle.fromDsl(cmd.props["style"])
                         val alignCenter = cmd.props["align"]?.lowercase() != "left"
+                        val hand = cmd.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: sceneHand
+                        val sfxProp = SfxKind.fromDsl(cmd.props["sfx"])
 
                         ops.add(
                             TimelineOp(
@@ -300,10 +348,25 @@ object DslCompiler {
                                     fontSize = fontSize,
                                     style = style,
                                     alignCenter = alignCenter,
-                                    maxWidth = maxW
+                                    maxWidth = maxW,
+                                    hand = hand
                                 )
                             )
                         )
+                        val textSfx = when (sfxProp) {
+                            SfxKind.AUTO -> when (style) {
+                                TextAnimStyle.POP -> SfxKind.POP
+                                TextAnimStyle.HIGHLIGHT -> SfxKind.SWIPE
+                                TextAnimStyle.WRITE -> SfxKind.SCRIBBLE
+                                TextAnimStyle.TYPE -> SfxKind.TICK
+                                TextAnimStyle.FADE -> SfxKind.NONE
+                            }
+                            else -> sfxProp
+                        }
+                        if (textSfx != SfxKind.NONE) {
+                            val sfxDur = if (textSfx == SfxKind.SCRIBBLE || textSfx == SfxKind.TICK) dur else 280_000_000L
+                            sfxEvents.add(SfxEvent(absStart, textSfx, sfxDur, gain = if (textSfx == SfxKind.SCRIBBLE) 0.30f else 0.55f))
+                        }
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
                     }
@@ -321,6 +384,7 @@ object DslCompiler {
                         val dur = cmd.durationNs.coerceAtLeast(150_000_000L)
                         val color = parseColorOrDefault(cmd.props["color"], theme.secondaryArgb)
                         val hand = cmd.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: sceneHand
+                        val sfxProp = SfxKind.fromDsl(cmd.props["sfx"])
 
                         ops.add(
                             TimelineOp(
@@ -346,6 +410,10 @@ object DslCompiler {
                                 )
                             )
                         )
+                        val calloutSfx = if (sfxProp == SfxKind.AUTO) SfxKind.WHOOSH else sfxProp
+                        if (calloutSfx != SfxKind.NONE) {
+                            sfxEvents.add(SfxEvent(absStart, calloutSfx, dur.coerceAtMost(420_000_000L), gain = 0.58f))
+                        }
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
                     }
@@ -359,6 +427,7 @@ object DslCompiler {
                         val curved = cmd.props["style"]?.lowercase() != "straight"
                         val dashed = cmd.props["dashed"]?.equals("true", ignoreCase = true) ?: false
                         val hand = cmd.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: sceneHand
+                        val sfxProp = SfxKind.fromDsl(cmd.props["sfx"])
 
                         ops.add(
                             TimelineOp(
@@ -385,6 +454,10 @@ object DslCompiler {
                                 )
                             )
                         )
+                        val connSfx = if (sfxProp == SfxKind.AUTO) SfxKind.WHOOSH else sfxProp
+                        if (connSfx != SfxKind.NONE) {
+                            sfxEvents.add(SfxEvent(absStart, connSfx, dur.coerceAtMost(420_000_000L), gain = 0.50f))
+                        }
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
                     }
@@ -410,6 +483,7 @@ object DslCompiler {
                                 )
                             )
                         )
+                        sfxEvents.add(SfxEvent(absStart, SfxKind.ERASE, dur, gain = 0.55f))
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
                     }
@@ -443,6 +517,7 @@ object DslCompiler {
                                 )
                             )
                         )
+                        sfxEvents.add(SfxEvent(absStart, SfxKind.WHOOSH, dur.coerceAtMost(450_000_000L), gain = 0.34f))
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
                     }
@@ -483,16 +558,19 @@ object DslCompiler {
         }
 
         val sortedOps = ops.sortedWith(compareBy<TimelineOp> { it.startNs }.thenBy { it.zIndex })
+        val sortedSfx = sfxEvents.sortedBy { it.timeNs }
         return CompiledTimeline(
             logicalWidth = logicalW,
             logicalHeight = logicalH,
             fps = ast.fps,
             themeName = ast.themeName,
+            fontName = ast.fontName,
             totalDurationNs = maxOf(timelineCursorNs, 1_000_000_000L),
             scenes = scenesIr,
             ops = sortedOps,
             diagnostics = diagnostics,
-            hasEstimatedVoice = hasEstimatedVoice
+            hasEstimatedVoice = hasEstimatedVoice,
+            sfxEvents = sortedSfx
         )
     }
 
@@ -517,6 +595,47 @@ object DslCompiler {
             return script.substring(0, lineSpan.endOffset) + " at ($ix, $iy)" + script.substring(lineSpan.endOffset)
         }
         return script
+    }
+
+    /** Replaces or appends a `prop:value` attribute on the statement's line. */
+    fun patchPropertyInScript(script: String, op: TimelineOp, propName: String, propValue: String): String {
+        val span = op.sourceSpan
+        if (span.startOffset !in 0..script.length || span.endOffset !in span.startOffset..script.length) return script
+        val lineText = script.substring(span.startOffset, span.endOffset)
+        val regex = Regex("\\b${Regex.escape(propName)}:(?:\"[^\"]*\"|\\([^)]*\\)|\\S+)", RegexOption.IGNORE_CASE)
+        val updatedLine = if (regex.containsMatchIn(lineText)) {
+            regex.replaceFirst(lineText, "$propName:$propValue")
+        } else {
+            "$lineText $propName:$propValue"
+        }
+        return script.substring(0, span.startOffset) + updatedLine + script.substring(span.endOffset)
+    }
+
+    /** Replaces or appends `in <dur>s` on the statement's line. */
+    fun patchDurationInScript(script: String, op: TimelineOp, durationSec: Float): String {
+        val span = op.sourceSpan
+        if (span.startOffset !in 0..script.length || span.endOffset !in span.startOffset..script.length) return script
+        val lineText = script.substring(span.startOffset, span.endOffset)
+        val formatted = String.format(java.util.Locale.US, "%.1fs", durationSec.coerceIn(0.2f, 10f))
+        val regex = Regex("\\bin\\s+\\d+(?:\\.\\d+)?(?:ms|s)\\b", RegexOption.IGNORE_CASE)
+        val updatedLine = if (regex.containsMatchIn(lineText)) {
+            regex.replaceFirst(lineText, "in $formatted")
+        } else {
+            "$lineText in $formatted"
+        }
+        return script.substring(0, span.startOffset) + updatedLine + script.substring(span.endOffset)
+    }
+
+    /** Deletes the statement line corresponding to the selected op. */
+    fun deleteStatementInScript(script: String, op: TimelineOp): String {
+        val span = op.sourceSpan
+        if (span.startOffset !in 0..script.length || span.endOffset !in span.startOffset..script.length) return script
+        var start = span.startOffset
+        while (start > 0 && script[start - 1] == ' ') start--
+        var end = span.endOffset
+        if (end < script.length && script[end] == '\n') end++
+        else if (start > 0 && script[start - 1] == '\n') start--
+        return script.substring(0, start) + script.substring(end)
     }
 
     private fun resolveTargetAnchor(

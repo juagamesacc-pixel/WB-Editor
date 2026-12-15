@@ -3,6 +3,7 @@ package com.example.encoder
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
@@ -24,9 +25,10 @@ import android.os.Environment
 import android.os.PowerManager
 import android.provider.MediaStore
 import android.view.Surface
+import com.example.audio.AudioMixBuilder
 import com.example.audio.AudioPrePassEngine
-import com.example.audio.TtsVoiceCache
 import com.example.dsl.DslCompiler
+import com.example.dsl.OpPayload
 import com.example.render.BakedTimeline
 import com.example.render.DeterministicFrameRenderer
 import com.example.render.Viewport
@@ -67,38 +69,58 @@ class EglVideoExporter(
         onProgress: (phase: String, currentFrame: Int, totalFrames: Int) -> Unit
     ): ExportResult = withContext(Dispatchers.Default) {
         val startTimeWall = System.currentTimeMillis()
-        val voiceCacheDir = File(context.filesDir, "projects/$projectId/voice_cache")
-        val voiceCache = TtsVoiceCache(voiceCacheDir)
+        val imageMap = mutableMapOf<String, Bitmap>()
 
         try {
-            // 1. Pre-compile & Audio TTS Pre-Pass (recompiles once with exact WAV durations)
-            onProgress("Preparing voiceover & layout...", 0, 1)
-            val initialCompiled = DslCompiler.compile(scriptSource, voiceDurationProvider = voiceCache)
-            if (preset.includeVoiceover && initialCompiled.scenes.any { !it.voiceText.isNullOrBlank() }) {
-                audioEngine.synthesizeSceneVoices(initialCompiled, voiceCache)
-            }
-            val finalCompiled = DslCompiler.compile(scriptSource, voiceDurationProvider = voiceCache)
+            // 1. Compile DSL & pre-bake referenced SVGs + raster photos off the hot loop
+            onProgress("Preparing timeline & assets...", 0, 1)
+            val compiled = DslCompiler.compile(scriptSource)
 
-            // Pre-bake all referenced SVGs off the hot loop
             val svgMap = mutableMapOf<String, com.example.svg.BakedSvg>()
-            for (op in finalCompiled.ops) {
-                val p = op.payload
-                if (p is com.example.dsl.OpPayload.DrawSvg) {
-                    val key = "${p.asset}:${p.naturalOrder}"
-                    if (!svgMap.containsKey(key)) {
-                        svgMap[key] = svgRepo.getOrBake(p.asset, p.naturalOrder, projectId)
+            val assetsDir = File(context.filesDir, "projects/$projectId/assets")
+            for (op in compiled.ops) {
+                when (val p = op.payload) {
+                    is OpPayload.DrawSvg -> {
+                        val key = "${p.asset}:${p.naturalOrder}"
+                        if (!svgMap.containsKey(key)) {
+                            svgMap[key] = svgRepo.getOrBake(p.asset, p.naturalOrder, projectId)
+                        }
                     }
+                    is OpPayload.DrawImage -> {
+                        if (!imageMap.containsKey(p.path)) {
+                            val candidate = File(assetsDir, p.path.substringAfterLast('/'))
+                            val file = if (candidate.exists()) candidate else File(assetsDir, p.path)
+                            decodeSampledBitmap(file, 1920)?.let { bmp ->
+                                imageMap[p.path] = bmp
+                            }
+                        }
+                    }
+                    else -> Unit
                 }
             }
-            val bakedTimeline = BakedTimeline(finalCompiled, svgMap)
+            val bakedTimeline = BakedTimeline(compiled, svgMap, imageMap)
 
-            // 2. Encode streaming 48kHz Stereo AAC audio track if voiceover exists
+            // Resolve export range (full project or single scene)
+            val targetScene = preset.sceneIndexOnly?.let { compiled.scenes.getOrNull(it) }
+            val windowStartNs = targetScene?.startNs ?: 0L
+            val windowEndNs = targetScene?.endNs ?: compiled.totalDurationNs
+            val windowDurationNs = (windowEndNs - windowStartNs).coerceAtLeast(100_000_000L)
+
+            // 2. Mix procedural SFX + scene music into streaming 48kHz Stereo AAC
             val tmpDir = File(context.cacheDir, "exports").apply { mkdirs() }
             val aacTmp = File(tmpDir, "audio_${projectId}.m4a")
-            val hasAudio = preset.includeVoiceover && finalCompiled.scenes.any { !it.voiceText.isNullOrBlank() }
-            val audioEncoded = if (hasAudio) {
-                onProgress("Mixing 48kHz audio track...", 0, 1)
-                audioEngine.encodeMixedAacTrack(finalCompiled, voiceCache, aacTmp)
+            aacTmp.delete()
+            val audioClips = AudioMixBuilder.buildClips(
+                context = context,
+                projectId = projectId,
+                timeline = compiled,
+                includeAudio = preset.includeAudio,
+                sceneWindowStartNs = windowStartNs,
+                sceneWindowEndNs = windowEndNs
+            )
+            val audioEncoded = if (audioClips.isNotEmpty()) {
+                onProgress("Mixing SFX & audio track...", 0, 1)
+                audioEngine.encodeMixedAacTrack(audioClips, windowDurationNs, aacTmp)
             } else false
 
             // 3. Video Encode via Dedicated EGL Surface + eglPresentationTimeANDROID
@@ -108,13 +130,14 @@ class EglVideoExporter(
             finalTmp.delete()
 
             val fps = preset.fps.coerceIn(24, 60)
-            val totalFrames = ((finalCompiled.totalDurationNs * fps) / 1_000_000_000L)
+            val totalFrames = ((windowDurationNs * fps) / 1_000_000_000L)
                 .toInt()
                 .coerceAtLeast(fps)
 
             val videoOk = encodeVideoTrackEgl(
                 bakedTimeline = bakedTimeline,
                 preset = preset,
+                windowStartNs = windowStartNs,
                 totalFrames = totalFrames,
                 outFile = videoTmp,
                 cancelFlag = cancelFlag,
@@ -162,7 +185,8 @@ class EglVideoExporter(
 
             // 6. Atomic MediaStore Publish (IS_PENDING = 1 -> 0)
             val safeName = projectTitle.replace(Regex("[^A-Za-z0-9_\\- ]"), "").trim().ifEmpty { "ScribeForge" }
-            val fileName = "${safeName}_${System.currentTimeMillis()}.mp4"
+            val sceneTag = if (targetScene != null) "_${targetScene.id}" else ""
+            val fileName = "${safeName}${sceneTag}_${System.currentTimeMillis()}.mp4"
             val publishedUri = publishToMediaStore(muxTarget, fileName)
 
             videoTmp.delete()
@@ -173,19 +197,34 @@ class EglVideoExporter(
                 success = publishedUri != null,
                 mediaUri = publishedUri,
                 displayName = fileName,
-                durationMs = finalCompiled.totalDurationNs / 1_000_000L,
+                durationMs = windowDurationNs / 1_000_000L,
                 totalFrames = totalFrames,
                 elapsedMs = System.currentTimeMillis() - startTimeWall,
                 errorMessage = if (publishedUri == null) "Failed saving video to Gallery" else null
             )
         } catch (e: Exception) {
             ExportResult(success = false, errorMessage = e.message ?: "Export error")
+        } finally {
+            imageMap.values.forEach { if (!it.isRecycled) it.recycle() }
         }
+    }
+
+    private fun decodeSampledBitmap(file: File, maxDim: Int): Bitmap? {
+        if (!file.exists() || !file.isFile) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        var sample = 1
+        while (bounds.outWidth / sample > maxDim || bounds.outHeight / sample > maxDim) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        return BitmapFactory.decodeFile(file.absolutePath, opts)
     }
 
     private fun encodeVideoTrackEgl(
         bakedTimeline: BakedTimeline,
         preset: ExportPresetConfig,
+        windowStartNs: Long,
         totalFrames: Int,
         outFile: File,
         cancelFlag: AtomicBoolean,
@@ -269,7 +308,8 @@ class EglVideoExporter(
                 if (cancelFlag.get()) break
 
                 val ptsNs = (frameIdx.toLong() * 1_000_000_000L) / fps.toLong()
-                renderer.render(bitmapCanvas, bakedTimeline, ptsNs, viewport, selectedOpId = null)
+                val renderTimeNs = windowStartNs + ptsNs
+                renderer.render(bitmapCanvas, bakedTimeline, renderTimeNs, viewport, selectedOpId = null)
 
                 eglHelper.drawBitmapAndSwap(frameBitmap, ptsNs)
                 drainEncoder(endOfStream = false)

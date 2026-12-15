@@ -120,4 +120,48 @@ class DslCompilerTest {
             assertTrue("Template ${tpl.id} should have ops", compiled.ops.isNotEmpty())
         }
     }
+
+    @Test
+    fun `font directive, sfx events, image asset, and push_right compile cleanly`() {
+        val script = """
+            @canvas 1920x1080
+            @font hand
+            @scene intro | bg:#FAFAFA
+              #id:pic draw img:"photo.png" at (50%, 50%) scale:1.2 in 1.0s sfx:pop
+              sfx whoosh
+              transition push_right in 0.5s sfx:whoosh
+        """.trimIndent()
+
+        val timeline = DslCompiler.compile(script)
+        assertEquals("hand", timeline.fontName)
+        assertTrue(timeline.diagnostics.none { it.severity == DiagnosticSeverity.ERROR })
+        val picOp = timeline.ops.first { it.opId == "pic" }
+        assertTrue(picOp.payload is OpPayload.DrawImage)
+        assertEquals(TransitionKind.PUSH_RIGHT, timeline.scenes.first().transitionKind)
+        assertTrue(timeline.sfxEvents.any { it.kind == SfxKind.POP })
+        assertTrue(timeline.sfxEvents.any { it.kind == SfxKind.WHOOSH })
+    }
+
+    @Test
+    fun `inspector script patching helpers mutate property, duration, and delete line`() {
+        val script = """
+            @canvas 1920x1080
+            @scene s1
+              #id:hero draw icon:rocket at (400, 500) scale:1.0 in 1.0s
+              text "Keep" at (960, 200) in 0.8s
+        """.trimIndent()
+
+        val compiled = DslCompiler.compile(script)
+        val hero = compiled.ops.first { it.opId == "hero" }
+
+        val scaled = DslCompiler.patchPropertyInScript(script, hero, "scale", "1.60")
+        assertTrue(scaled.contains("scale:1.60"))
+
+        val durUpdated = DslCompiler.patchDurationInScript(scaled, hero, 2.2f)
+        assertTrue(durUpdated.contains("in 2.2s"))
+
+        val deleted = DslCompiler.deleteStatementInScript(durUpdated, hero)
+        assertTrue(!deleted.contains("#id:hero"))
+        assertTrue(deleted.contains("text \"Keep\""))
+    }
 }

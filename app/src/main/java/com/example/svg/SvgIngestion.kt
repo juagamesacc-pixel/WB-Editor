@@ -240,6 +240,7 @@ class SvgAssetRepository(private val appAssetsDirProvider: () -> File) {
             is AssetRef.Icon -> "icon:${asset.name}:$naturalOrder"
             is AssetRef.Shape -> "shape:${asset.name}:$naturalOrder"
             is AssetRef.SvgFile -> "svg:${projectId ?: "global"}:${asset.path}:$naturalOrder"
+            is AssetRef.Image -> "img:${projectId ?: "global"}:${asset.path}"
         }
         cache.get(key)?.let { return it }
 
@@ -247,6 +248,12 @@ class SvgAssetRepository(private val appAssetsDirProvider: () -> File) {
             is AssetRef.Icon -> bakeBundledIcon(key, asset.name, naturalOrder)
             is AssetRef.Shape -> bakeShape(key, asset.name)
             is AssetRef.SvgFile -> bakeExternalSvg(key, asset.path, projectId, naturalOrder)
+            is AssetRef.Image -> BakedSvg(
+                key = key,
+                kind = SvgDrawKind.RASTER_WIPE,
+                contours = emptyList(),
+                totalLength = 0f
+            )
         }
         cache.put(key, baked)
         return baked

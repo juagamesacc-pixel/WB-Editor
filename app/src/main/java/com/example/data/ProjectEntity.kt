@@ -1,6 +1,8 @@
 package com.example.data
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.room.Dao
 import androidx.room.Database
@@ -17,6 +19,9 @@ import com.example.dsl.LlmPromptSpec
 import com.example.dsl.StarterTemplate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
@@ -38,6 +43,9 @@ data class ProjectEntity(
 interface ProjectDao {
     @Query("SELECT * FROM projects ORDER BY updatedAt DESC")
     fun observeAll(): Flow<List<ProjectEntity>>
+
+    @Query("SELECT * FROM projects ORDER BY updatedAt DESC")
+    suspend fun getAllOnce(): List<ProjectEntity>
 
     @Query("SELECT * FROM projects WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): ProjectEntity?
@@ -69,6 +77,13 @@ class ProjectRepository(
     private val dao: ProjectDao
 ) {
     val allProjects: Flow<List<ProjectEntity>> = dao.observeAll()
+
+    private val _projectUpdates = MutableSharedFlow<String>(extraBufferCapacity = 32)
+    val projectUpdates: SharedFlow<String> = _projectUpdates.asSharedFlow()
+
+    suspend fun getAllProjectsOnce(): List<ProjectEntity> = withContext(Dispatchers.IO) {
+        dao.getAllOnce()
+    }
 
     suspend fun ensureSeeded() = withContext(Dispatchers.IO) {
         if (dao.count() == 0) {
@@ -112,8 +127,62 @@ class ProjectRepository(
                 updatedAt = System.currentTimeMillis()
             )
             dao.upsert(entity)
+            _projectUpdates.tryEmit(entity.id)
             entity
         }
+
+    suspend fun createCustomProject(
+        title: String,
+        script: String
+    ): ProjectEntity = withContext(Dispatchers.IO) {
+        val id = UUID.randomUUID().toString().take(12)
+        val compiled = DslCompiler.compile(script)
+        val aspect = when {
+            compiled.logicalWidth == compiled.logicalHeight -> "1:1"
+            compiled.logicalHeight > compiled.logicalWidth -> "9:16"
+            else -> "16:9"
+        }
+        val entity = ProjectEntity(
+            id = id,
+            title = title.trim().ifEmpty { "AI Explainer" },
+            scriptContent = script,
+            aspectRatio = aspect,
+            fps = compiled.fps,
+            defaultCursor = CursorStyle.MARKER.dslName,
+            durationMs = compiled.totalDurationNs / 1_000_000L,
+            sceneCount = compiled.scenes.size,
+            updatedAt = System.currentTimeMillis()
+        )
+        dao.upsert(entity)
+        _projectUpdates.tryEmit(entity.id)
+        entity
+    }
+
+    suspend fun updateScriptFromAgent(
+        projectId: String,
+        newScript: String,
+        newTitle: String? = null
+    ): ProjectEntity? = withContext(Dispatchers.IO) {
+        val existing = dao.getById(projectId) ?: return@withContext null
+        val compiled = DslCompiler.compile(newScript)
+        val aspect = when {
+            compiled.logicalWidth == compiled.logicalHeight -> "1:1"
+            compiled.logicalHeight > compiled.logicalWidth -> "9:16"
+            else -> "16:9"
+        }
+        val updated = existing.copy(
+            title = newTitle?.trim()?.takeIf { it.isNotEmpty() } ?: existing.title,
+            scriptContent = newScript,
+            aspectRatio = aspect,
+            fps = compiled.fps,
+            durationMs = compiled.totalDurationNs / 1_000_000L,
+            sceneCount = compiled.scenes.size,
+            updatedAt = System.currentTimeMillis()
+        )
+        dao.upsert(updated)
+        _projectUpdates.tryEmit(updated.id)
+        updated
+    }
 
     suspend fun saveScript(
         projectId: String,
@@ -138,6 +207,7 @@ class ProjectRepository(
                 updatedAt = System.currentTimeMillis()
             )
         )
+        _projectUpdates.tryEmit(projectId)
     }
 
     suspend fun duplicateProject(source: ProjectEntity): ProjectEntity = withContext(Dispatchers.IO) {
@@ -153,16 +223,19 @@ class ProjectRepository(
             srcAssets.copyRecursively(dstAssets, overwrite = true)
         }
         dao.upsert(copy)
+        _projectUpdates.tryEmit(copy.id)
         copy
     }
 
     suspend fun renameProject(project: ProjectEntity, newTitle: String) = withContext(Dispatchers.IO) {
         dao.upsert(project.copy(title = newTitle.trim().ifEmpty { project.title }, updatedAt = System.currentTimeMillis()))
+        _projectUpdates.tryEmit(project.id)
     }
 
     suspend fun deleteProject(id: String) = withContext(Dispatchers.IO) {
         dao.deleteById(id)
         File(context.filesDir, "projects/$id").deleteRecursively()
+        _projectUpdates.tryEmit(id)
     }
 
     suspend fun importSvgFromUri(projectId: String, uri: Uri, suggestedName: String): Result<String> =
@@ -185,4 +258,74 @@ class ProjectRepository(
                 Result.failure(e)
             }
         }
+
+    suspend fun importImageFromUri(projectId: String, uri: Uri, suggestedName: String): Result<String> =
+        withContext(Dispatchers.IO) {
+            try {
+                val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                context.contentResolver.openInputStream(uri)?.use {
+                    BitmapFactory.decodeStream(it, null, boundsOpts)
+                }
+                if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) {
+                    return@withContext Result.failure(IllegalArgumentException("Unsupported image file"))
+                }
+                var sample = 1
+                while (boundsOpts.outWidth / sample > 1920 || boundsOpts.outHeight / sample > 1920) {
+                    sample *= 2
+                }
+                val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+                val bmp = context.contentResolver.openInputStream(uri)?.use {
+                    BitmapFactory.decodeStream(it, null, decodeOpts)
+                } ?: return@withContext Result.failure(IllegalStateException("Could not decode image"))
+
+                val base = suggestedName
+                    .replace(Regex("[^A-Za-z0-9_.-]"), "_")
+                    .substringBeforeLast('.')
+                    .ifBlank { "photo_${System.currentTimeMillis() % 10000}" }
+                val cleanName = "$base.png"
+                val assetsDir = File(context.filesDir, "projects/$projectId/assets").apply { mkdirs() }
+                val targetFile = File(assetsDir, cleanName)
+                targetFile.outputStream().use { out ->
+                    bmp.compress(Bitmap.CompressFormat.PNG, 95, out)
+                }
+                bmp.recycle()
+                Result.success(cleanName)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    suspend fun importAudioFromUri(projectId: String, uri: Uri, suggestedName: String): Result<String> =
+        withContext(Dispatchers.IO) {
+            try {
+                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: return@withContext Result.failure(IllegalStateException("Could not read audio file"))
+                if (bytes.size > 30 * 1024 * 1024) {
+                    return@withContext Result.failure(IllegalArgumentException("Audio track exceeds 30 MB limit"))
+                }
+                val cleanName = suggestedName.replace(Regex("[^A-Za-z0-9_.-]"), "_")
+                val assetsDir = File(context.filesDir, "projects/$projectId/assets").apply { mkdirs() }
+                val targetFile = File(assetsDir, cleanName)
+                targetFile.writeBytes(bytes)
+                Result.success(cleanName)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    suspend fun listProjectImages(projectId: String): List<String> = withContext(Dispatchers.IO) {
+        val dir = File(context.filesDir, "projects/$projectId/assets")
+        if (!dir.exists()) return@withContext emptyList()
+        dir.listFiles { f ->
+            f.isFile && f.extension.lowercase() in setOf("png", "jpg", "jpeg", "webp")
+        }?.map { it.name }?.sorted() ?: emptyList()
+    }
+
+    suspend fun listProjectAudio(projectId: String): List<String> = withContext(Dispatchers.IO) {
+        val dir = File(context.filesDir, "projects/$projectId/assets")
+        if (!dir.exists()) return@withContext emptyList()
+        dir.listFiles { f ->
+            f.isFile && f.extension.lowercase() in setOf("mp3", "m4a", "wav", "aac", "ogg")
+        }?.map { it.name }?.sorted() ?: emptyList()
+    }
 }

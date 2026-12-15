@@ -18,6 +18,8 @@ class ProjectsViewModel(application: Application) : AndroidViewModel(application
     val projects: StateFlow<List<ProjectEntity>> = repo.allProjects
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val mcpState = com.example.mcp.McpStateBus.state
+
     val templates: List<StarterTemplate> = LlmPromptSpec.starterTemplates
 
     init {

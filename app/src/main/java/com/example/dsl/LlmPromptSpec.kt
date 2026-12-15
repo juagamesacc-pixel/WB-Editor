@@ -27,25 +27,28 @@ Headers:
 @fps 30
 @theme whiteboard_modern   # whiteboard_modern | warm_paper | dark_slate
 @hand marker               # marker | stylus | none
+@font sans                 # sans | serif | mono | hand | condensed
 
 Scene & Commands:
-@scene intro | bg:#FAFAFA | voice:"Short narration line."
+@scene intro | bg:#FAFAFA | music:"track.mp3"
   #id:hero draw icon:rocket "Launch" at (380, 540) scale:1.3 in 1.2s color:#3B5BDB
-  +0.3s #id:bars chart bar [Q1:20, Q2:48, Q3:85] at (1220, 540) size:(760, 460) in 1.4s
+  +0.3s #id:bars chart bar [Q1:20, Q2:48, Q3:85] title:"Growth" at (1220, 540) size:(760, 460) in 1.4s
   callout "4.2x!" to bars.item[2] color:#E03131 in 0.6s
-  connect hero to bars color:#475569 in 0.6s
+  connect hero to bars color:#475569 dashed:true in 0.6s
   counter 0 to 85 "Growth" at (420, 820) suffix:"%" in 1.1s
-  text "Headline" at (960, 140) size:64 style:pop in 0.8s
+  text "Headline" at (960, 140) size:64 style:write in 0.8s
   row gap:40 margin:140
     draw icon:server "API"
     draw icon:database "Data"
   camera zoom:1.25 to bars.item[2] in 0.8s ease:cubic_out
+  sfx chime
   wait 0.5s
-  transition wipe_left in 0.5s
+  transition push_left in 0.5s   # wipe_left | wipe_right | push_left | push_right | fade | zoom_out
 
 Charts: bar, hbar, donut, pie, line, area, table
+SFX: whoosh, pop, chime, tick, scribble, swipe, erase, none
 Icons: $iconList
-Imported SVGs (use svg:"name"): $customList
+Imported SVGs/Images (svg:"name" or img:"name"): $customList
 Output ONLY the raw script inside a code block.
 """.trimIndent()
     }

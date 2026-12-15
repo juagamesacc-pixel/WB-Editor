@@ -243,5 +243,31 @@ class HandCursorDrawer {
         canvas.restore()
     }
 
+    fun drawEraser(
+        canvas: Canvas,
+        centerX: Float,
+        centerY: Float,
+        sweepProgress: Float,
+        scaleFactor: Float = 1.0f
+    ) {
+        val oscY = sin(sweepProgress * 22.0).toFloat() * 26f
+        canvas.save()
+        canvas.translate(centerX, centerY + oscY)
+        canvas.scale(scaleFactor, scaleFactor)
+        canvas.rotate(-14f)
+
+        // Drop shadow
+        canvas.drawRoundRect(-46f + 6f, -24f + 8f, 46f + 6f, 24f + 8f, 10f, 10f, shadowPaint)
+        // Dark felt pad base
+        canvas.drawRoundRect(-46f, -24f, 46f, 24f, 10f, 10f, stylusBodyPaint)
+        // Warm wood/slate top grip block
+        markerBodyPaint.color = 0xFFE2E8F0.toInt()
+        canvas.drawRoundRect(-42f, -20f, 42f, 10f, 8f, 8f, markerBodyPaint)
+        canvas.drawRoundRect(-46f, -24f, 46f, 24f, 10f, 10f, markerOutlinePaint)
+        markerBodyPaint.color = 0xFFF8FAFC.toInt()
+
+        canvas.restore()
+    }
+
     private fun makeOpaque(color: Int): Int = Color.rgb(Color.red(color), Color.green(color), Color.blue(color))
 }

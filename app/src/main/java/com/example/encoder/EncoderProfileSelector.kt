@@ -19,7 +19,8 @@ data class ExportPresetConfig(
     val resolution: ExportResolution,
     val fps: Int,
     val codec: ExportCodec,
-    val includeVoiceover: Boolean = true,
+    val includeAudio: Boolean = true,
+    val sceneIndexOnly: Int? = null,
     val targetWidth: Int,
     val targetHeight: Int,
     val codecName: String?,
@@ -59,14 +60,17 @@ object EncoderProfileSelector {
         codec: ExportCodec,
         logicalWidth: Int,
         logicalHeight: Int,
-        includeVoiceover: Boolean = true
+        includeAudio: Boolean = true,
+        customBitrateMbps: Int? = null,
+        sceneIndexOnly: Int? = null
     ): ExportPresetConfig {
         val (reqW, reqH) = resolveDimensions(res, logicalWidth, logicalHeight)
-        val bitrate = when (res) {
+        val defaultBitrate = when (res) {
             ExportResolution.HD_720 -> if (fps >= 60) 9_000_000 else 6_000_000
             ExportResolution.FHD_1080 -> if (fps >= 60) 18_000_000 else 12_000_000
             ExportResolution.UHD_4K -> if (codec == ExportCodec.HEVC) 34_000_000 else 46_000_000
         }
+        val bitrate = customBitrateMbps?.let { (it * 1_000_000).coerceIn(2_000_000, 60_000_000) } ?: defaultBitrate
 
         val encoders = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { info ->
             info.isEncoder && info.supportedTypes.any { it.equals(codec.mimeType, ignoreCase = true) }
@@ -81,7 +85,8 @@ object EncoderProfileSelector {
                     resolution = res,
                     fps = fps,
                     codec = codec,
-                    includeVoiceover = includeVoiceover,
+                    includeAudio = includeAudio,
+                    sceneIndexOnly = sceneIndexOnly,
                     targetWidth = reqW,
                     targetHeight = reqH,
                     codecName = info.name,
@@ -104,7 +109,8 @@ object EncoderProfileSelector {
                     resolution = res,
                     fps = fps,
                     codec = codec,
-                    includeVoiceover = includeVoiceover,
+                    includeAudio = includeAudio,
+                    sceneIndexOnly = sceneIndexOnly,
                     targetWidth = adjW,
                     targetHeight = adjH,
                     codecName = info.name,
@@ -120,7 +126,8 @@ object EncoderProfileSelector {
             resolution = res,
             fps = fps,
             codec = codec,
-            includeVoiceover = includeVoiceover,
+            includeAudio = includeAudio,
+            sceneIndexOnly = sceneIndexOnly,
             targetWidth = reqW,
             targetHeight = reqH,
             codecName = null,

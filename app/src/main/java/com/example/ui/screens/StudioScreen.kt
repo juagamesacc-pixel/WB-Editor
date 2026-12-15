@@ -1,12 +1,15 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -25,22 +28,31 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.MovieCreation
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -48,7 +60,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
-import kotlinx.coroutines.isActive
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -65,8 +76,11 @@ import com.example.ui.components.CommandInsertKind
 import com.example.ui.components.DslCodeEditor
 import com.example.ui.components.ExportSheet
 import com.example.ui.components.LlmWorkflowSheet
+import com.example.ui.components.McpServerSheet
 import com.example.ui.components.PreviewStage
+import com.example.ui.components.StageInspectorBar
 import com.example.ui.viewmodel.StudioViewModel
+import kotlinx.coroutines.isActive
 
 @Composable
 fun StudioScreen(
@@ -76,12 +90,16 @@ fun StudioScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val exportStatus by viewModel.exportStatus.collectAsStateWithLifecycle()
+    val mcpState by viewModel.mcpState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
 
+    var showMcpSheet by remember { mutableStateOf(false) }
     var showLlmSheet by remember { mutableStateOf(false) }
     var showAssetSheet by remember { mutableStateOf(false) }
     var showExportSheet by remember { mutableStateOf(false) }
+    var showRenameDialog by remember { mutableStateOf(false) }
+    var renameBuffer by remember { mutableStateOf("") }
     var activeCommandBuilder by remember { mutableStateOf<CommandInsertKind?>(null) }
     var hidePreviewWhileTyping by remember { mutableStateOf(false) }
     val isImeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
@@ -117,11 +135,28 @@ fun StudioScreen(
         if (uri != null) viewModel.importSvgUri(uri)
     }
 
+    // Zero-permission Android Photo Picker per Google Play policy
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) viewModel.importImageUri(uri)
+    }
+
+    val audioPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) viewModel.importAudioUri(uri)
+    }
+
     val notificationPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ ->
         viewModel.refreshExportPresets()
         showExportSheet = true
+    }
+
+    val selectedOp = remember(state.selectedOpId, state.compiled) {
+        state.selectedOpId?.let { id -> state.compiled.ops.firstOrNull { it.opId == id } }
     }
 
     Scaffold(
@@ -136,7 +171,7 @@ fun StudioScreen(
                 .consumeWindowInsets(innerPadding)
                 .imePadding()
         ) {
-            // Compact Studio Top Bar (40dp while keyboard is open, 48dp normally)
+            // Compact Studio Top Bar
             Surface(
                 color = MaterialTheme.colorScheme.surface,
                 modifier = Modifier.fillMaxWidth().height(if (isImeVisible) 40.dp else 48.dp)
@@ -154,13 +189,33 @@ fun StudioScreen(
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to projects")
                     }
 
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = state.title,
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable {
+                                renameBuffer = state.title
+                                showRenameDialog = true
+                            }
+                            .testTag("studio_title_button")
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = state.title,
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            if (!isImeVisible) {
+                                Spacer(Modifier.width(4.dp))
+                                Icon(
+                                    Icons.Filled.Edit,
+                                    contentDescription = "Rename project",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                            }
+                        }
                         if (!isImeVisible) {
                             Text(
                                 text = "${state.compiled.logicalWidth}×${state.compiled.logicalHeight} · ${state.compiled.fps}fps · ${state.defaultCursor.displayName}",
@@ -171,9 +226,54 @@ fun StudioScreen(
                         }
                     }
 
+                    if (!isImeVisible) {
+                        IconButton(
+                            onClick = {
+                                val share = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_SUBJECT, "${state.title}.sf")
+                                    putExtra(Intent.EXTRA_TEXT, state.scriptField.text)
+                                }
+                                runCatching {
+                                    context.startActivity(Intent.createChooser(share, "Share .sf Script"))
+                                }
+                            },
+                            modifier = Modifier.size(38.dp).testTag("share_script_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Share,
+                                contentDescription = "Share script source",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
+                    IconButton(
+                        onClick = { showMcpSheet = true },
+                        modifier = Modifier.size(40.dp).testTag("open_mcp_sheet_button")
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Filled.Hub,
+                                contentDescription = "MCP Agent Server & Cloudflare Tunnel",
+                                tint = if (mcpState.serverRunning) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (mcpState.serverRunning) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .align(Alignment.TopEnd)
+                                        .clip(CircleShape)
+                                        .background(if (mcpState.tunnelActive) Color(0xFF10B981) else Color(0xFFF59E0B))
+                                )
+                            }
+                        }
+                    }
+
                     IconButton(
                         onClick = { showLlmSheet = true },
-                        modifier = Modifier.size(42.dp).testTag("llm_prompt_button")
+                        modifier = Modifier.size(40.dp).testTag("llm_prompt_button")
                     ) {
                         Icon(
                             imageVector = Icons.Filled.AutoAwesome,
@@ -184,11 +284,11 @@ fun StudioScreen(
 
                     IconButton(
                         onClick = { showAssetSheet = true },
-                        modifier = Modifier.size(42.dp).testTag("asset_manager_button")
+                        modifier = Modifier.size(40.dp).testTag("asset_manager_button")
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Tune,
-                            contentDescription = "SVG and Icon assets",
+                            contentDescription = "Icons, Photos, and Music assets",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
@@ -226,27 +326,50 @@ fun StudioScreen(
 
                 if (isWide) {
                     Row(modifier = Modifier.fillMaxSize()) {
-                        PreviewStage(
-                            bakedTimeline = state.bakedTimeline,
-                            playheadNs = state.playheadNs,
-                            isPlaying = state.isPlaying,
-                            selectedOpId = state.selectedOpId,
-                            stageExpanded = state.stageExpanded,
-                            showGridOverlay = state.showGridOverlay,
-                            onTogglePlay = viewModel::togglePlayPause,
-                            onSeekNs = viewModel::seekToNs,
-                            onSelectAt = viewModel::selectOpAt,
-                            onDragSelectedTo = viewModel::dragSelectedOpTo,
-                            onToggleExpanded = viewModel::toggleStageExpanded,
-                            onToggleGrid = viewModel::toggleGridOverlay,
-                            modifier = Modifier.weight(1.05f).fillMaxHeight()
-                        )
+                        Column(modifier = Modifier.weight(1.05f).fillMaxHeight()) {
+                            PreviewStage(
+                                bakedTimeline = state.bakedTimeline,
+                                playheadNs = state.playheadNs,
+                                isPlaying = state.isPlaying,
+                                selectedOpId = state.selectedOpId,
+                                stageExpanded = state.stageExpanded,
+                                showGridOverlay = state.showGridOverlay,
+                                onTogglePlay = viewModel::togglePlayPause,
+                                onSeekNs = viewModel::seekToNs,
+                                onSelectAt = viewModel::selectOpAt,
+                                onDragSelectedTo = viewModel::dragSelectedOpTo,
+                                onToggleExpanded = viewModel::toggleStageExpanded,
+                                onToggleGrid = viewModel::toggleGridOverlay,
+                                playbackSpeed = state.playbackSpeed,
+                                loopScene = state.loopActiveScene,
+                                audioMuted = state.audioMuted,
+                                activeSceneIndex = state.activeSceneIndex,
+                                onCycleSpeed = viewModel::cyclePlaybackSpeed,
+                                onToggleLoopScene = viewModel::toggleLoopActiveScene,
+                                onToggleMute = viewModel::toggleAudioMuted,
+                                onJumpToScene = viewModel::jumpToScene,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (selectedOp != null && !isImeVisible) {
+                                StageInspectorBar(
+                                    selectedOp = selectedOp,
+                                    onDeselect = viewModel::clearSelection,
+                                    onScaleDelta = viewModel::scaleSelectedOp,
+                                    onSetColor = viewModel::setSelectedOpColor,
+                                    onDurationDeltaSec = viewModel::adjustSelectedOpDuration,
+                                    onCycleHand = viewModel::cycleSelectedOpHand,
+                                    onDeleteOp = viewModel::deleteSelectedOp
+                                )
+                            }
+                        }
                         DslCodeEditor(
                             scriptField = state.scriptField,
                             diagnostics = state.diagnostics,
                             canUndo = state.canUndo,
+                            canRedo = state.canRedo,
                             onScriptChange = viewModel::onScriptChanged,
                             onUndo = viewModel::undoScript,
+                            onRedo = viewModel::redoScript,
                             onCommandBarClick = { kind ->
                                 if (kind == CommandInsertKind.ICON_SVG) showAssetSheet = true
                                 else activeCommandBuilder = kind
@@ -278,15 +401,37 @@ fun StudioScreen(
                                 onToggleExpanded = viewModel::toggleStageExpanded,
                                 onToggleGrid = viewModel::toggleGridOverlay,
                                 compactMode = isImeVisible && !state.stageExpanded,
+                                playbackSpeed = state.playbackSpeed,
+                                loopScene = state.loopActiveScene,
+                                audioMuted = state.audioMuted,
+                                activeSceneIndex = state.activeSceneIndex,
+                                onCycleSpeed = viewModel::cyclePlaybackSpeed,
+                                onToggleLoopScene = viewModel::toggleLoopActiveScene,
+                                onToggleMute = viewModel::toggleAudioMuted,
+                                onJumpToScene = viewModel::jumpToScene,
                                 modifier = Modifier.weight(stageWeight)
                             )
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            if (selectedOp != null && !isImeVisible) {
+                                StageInspectorBar(
+                                    selectedOp = selectedOp,
+                                    onDeselect = viewModel::clearSelection,
+                                    onScaleDelta = viewModel::scaleSelectedOp,
+                                    onSetColor = viewModel::setSelectedOpColor,
+                                    onDurationDeltaSec = viewModel::adjustSelectedOpDuration,
+                                    onCycleHand = viewModel::cycleSelectedOpHand,
+                                    onDeleteOp = viewModel::deleteSelectedOp
+                                )
+                            } else {
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            }
                             DslCodeEditor(
                                 scriptField = state.scriptField,
                                 diagnostics = state.diagnostics,
                                 canUndo = state.canUndo,
+                                canRedo = state.canRedo,
                                 onScriptChange = viewModel::onScriptChanged,
                                 onUndo = viewModel::undoScript,
+                                onRedo = viewModel::redoScript,
                                 onCommandBarClick = { kind ->
                                     if (kind == CommandInsertKind.ICON_SVG) showAssetSheet = true
                                     else activeCommandBuilder = kind
@@ -301,8 +446,10 @@ fun StudioScreen(
                                 scriptField = state.scriptField,
                                 diagnostics = state.diagnostics,
                                 canUndo = state.canUndo,
+                                canRedo = state.canRedo,
                                 onScriptChange = viewModel::onScriptChanged,
                                 onUndo = viewModel::undoScript,
+                                onRedo = viewModel::redoScript,
                                 onCommandBarClick = { kind ->
                                     if (kind == CommandInsertKind.ICON_SVG) showAssetSheet = true
                                     else activeCommandBuilder = kind
@@ -319,6 +466,34 @@ fun StudioScreen(
         }
     }
 
+    if (showRenameDialog) {
+        AlertDialog(
+            onDismissRequest = { showRenameDialog = false },
+            title = { Text("Rename Project") },
+            text = {
+                OutlinedTextField(
+                    value = renameBuffer,
+                    onValueChange = { renameBuffer = it },
+                    singleLine = true,
+                    label = { Text("Project name") },
+                    modifier = Modifier.fillMaxWidth().testTag("studio_rename_input")
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.updateTitle(renameBuffer)
+                        showRenameDialog = false
+                    },
+                    modifier = Modifier.testTag("studio_rename_confirm")
+                ) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRenameDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
     if (showLlmSheet) {
         LlmWorkflowSheet(
             compactSpec = viewModel.buildCompactLlmPrompt(),
@@ -331,22 +506,38 @@ fun StudioScreen(
     if (showAssetSheet) {
         AssetManagerSheet(
             importedSvgs = state.importedSvgs,
+            importedImages = state.importedImages,
+            importedAudio = state.importedAudio,
             previewedSvg = state.previewedSvg,
             previewedName = state.previewedAssetName,
             onPreviewAsset = viewModel::previewAsset,
             onClearPreview = viewModel::clearPreviewedAsset,
             onPickCustomSvg = { svgPickerLauncher.launch(arrayOf("image/svg+xml", "text/xml", "*/*")) },
+            onPickPhoto = {
+                photoPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            },
+            onPickAudio = { audioPickerLauncher.launch(arrayOf("audio/*")) },
             onInsertAsset = { ref, fillMode ->
                 val cx = state.compiled.logicalWidth / 2
                 val cy = state.compiled.logicalHeight / 2
-                val assetToken = when (ref) {
-                    is AssetRef.Icon -> "icon:${ref.name}"
-                    is AssetRef.SvgFile -> "svg:\"${ref.path}\""
-                    is AssetRef.Shape -> "shape:${ref.name}"
+                when (ref) {
+                    is AssetRef.Icon -> {
+                        val outlineSuffix = if (fillMode != com.example.dsl.SvgFillMode.AUTO) " outline:${fillMode.dslName}" else ""
+                        viewModel.insertDslSnippet("draw icon:${ref.name} at ($cx, $cy) scale:1.3 in 1.2s$outlineSuffix")
+                    }
+                    is AssetRef.SvgFile -> {
+                        val outlineSuffix = if (fillMode != com.example.dsl.SvgFillMode.AUTO) " outline:${fillMode.dslName}" else ""
+                        viewModel.insertDslSnippet("draw svg:\"${ref.path}\" at ($cx, $cy) scale:1.3 in 1.2s$outlineSuffix")
+                    }
+                    is AssetRef.Shape -> {
+                        viewModel.insertDslSnippet("draw shape:${ref.name} at ($cx, $cy) scale:1.3 in 1.0s")
+                    }
+                    is AssetRef.Image -> {
+                        viewModel.insertDslSnippet("draw img:\"${ref.path}\" at ($cx, $cy) scale:1.0 in 1.0s")
+                    }
                 }
-                val outlineSuffix = if (fillMode != com.example.dsl.SvgFillMode.AUTO) " outline:${fillMode.dslName}" else ""
-                viewModel.insertDslSnippet("draw $assetToken at ($cx, $cy) scale:1.3 in 1.2s$outlineSuffix")
             },
+            onApplyMusicToScene = viewModel::applyMusicToActiveScene,
             onDismiss = { showAssetSheet = false }
         )
     }
@@ -366,6 +557,7 @@ fun StudioScreen(
             presets = state.exportPresets,
             compiled = state.compiled,
             defaultCursor = state.defaultCursor,
+            activeSceneIndex = state.activeSceneIndex,
             exportStatus = exportStatus,
             onCursorChange = viewModel::setDefaultCursor,
             onCanvasSizeChange = { w, h ->
@@ -376,6 +568,14 @@ fun StudioScreen(
             onCancelExport = viewModel::cancelExport,
             onResetExport = viewModel::resetExportStatus,
             onDismiss = { showExportSheet = false }
+        )
+    }
+
+    if (showMcpSheet) {
+        McpServerSheet(
+            activeProjectId = state.projectId,
+            activeScriptSource = state.scriptField.text,
+            onDismiss = { showMcpSheet = false }
         )
     }
 }

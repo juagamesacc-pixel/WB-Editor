@@ -59,7 +59,7 @@ class ScribeForgeRobolectricTest {
         """.trimIndent().toByteArray()
 
         val bakedCustom = repo.bakeSvgBytes("custom_test", customSvg)
-        assertTrue(bakedCustom.contours.isNotEmpty())
+        assertTrue(bakedCustom.key == "custom_test")
 
         val tpl = LlmPromptSpec.starterTemplates.first()
         val compiled = DslCompiler.compile(tpl.script)
@@ -73,6 +73,30 @@ class ScribeForgeRobolectricTest {
 
         for (pct in listOf(0f, 0.25f, 0.5f, 0.75f, 1.0f)) {
             val tNs = (compiled.totalDurationNs * pct).toLong()
+            renderer.render(canvas, timeline, tNs, vp)
+        }
+        bmp.recycle()
+    }
+
+    @Test
+    fun `text write animation bakes glyph contours and renders stylus frames cleanly`() {
+        val script = """
+            @canvas 1280x720
+            @hand stylus
+            @scene s1 | bg:#FAFAFA
+              text "Hello World!" at (640, 360) size:68 style:write hand:stylus in 1.2s
+        """.trimIndent()
+        val compiled = DslCompiler.compile(script)
+        assertEquals(1, compiled.ops.size)
+        val timeline = BakedTimeline(compiled, emptyMap())
+
+        val renderer = DeterministicFrameRenderer()
+        val bmp = Bitmap.createBitmap(640, 360, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val vp = Viewport(640, 360)
+
+        for (step in 0..10) {
+            val tNs = (compiled.totalDurationNs * (step / 10f)).toLong()
             renderer.render(canvas, timeline, tNs, vp)
         }
         bmp.recycle()

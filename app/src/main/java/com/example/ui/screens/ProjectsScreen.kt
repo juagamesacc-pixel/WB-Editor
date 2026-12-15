@@ -25,12 +25,14 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MovieCreation
 import androidx.compose.material.icons.filled.PlayArrow
@@ -46,6 +48,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -60,6 +63,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -67,6 +71,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.ProjectEntity
 import com.example.dsl.StarterTemplate
+import com.example.ui.components.McpServerSheet
 import com.example.ui.viewmodel.ProjectsViewModel
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -78,9 +83,11 @@ fun ProjectsScreen(
     onOpenProject: (String) -> Unit
 ) {
     val projects by viewModel.projects.collectAsStateWithLifecycle()
+    val mcpState by viewModel.mcpState.collectAsStateWithLifecycle()
     val templates = viewModel.templates
     var renameTarget by remember { mutableStateOf<ProjectEntity?>(null) }
     var renameText by remember { mutableStateOf("") }
+    var showMcpSheet by remember { mutableStateOf(false) }
 
     Scaffold(
         contentWindowInsets = WindowInsets.safeDrawing,
@@ -102,6 +109,9 @@ fun ProjectsScreen(
             ) {
                 item(span = { GridItemSpan(columns) }) {
                     CompactStudioHeader(
+                        mcpRunning = mcpState.serverRunning,
+                        tunnelActive = mcpState.tunnelActive,
+                        onOpenMcp = { showMcpSheet = true },
                         onNewBlank = {
                             val blank = templates.last()
                             viewModel.createFromTemplate(blank, onOpenProject)
@@ -208,10 +218,23 @@ fun ProjectsScreen(
             }
         )
     }
+
+    if (showMcpSheet) {
+        McpServerSheet(
+            activeProjectId = null,
+            activeScriptSource = null,
+            onDismiss = { showMcpSheet = false }
+        )
+    }
 }
 
 @Composable
-private fun CompactStudioHeader(onNewBlank: () -> Unit) {
+private fun CompactStudioHeader(
+    mcpRunning: Boolean,
+    tunnelActive: Boolean,
+    onOpenMcp: () -> Unit,
+    onNewBlank: () -> Unit
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -257,16 +280,51 @@ private fun CompactStudioHeader(onNewBlank: () -> Unit) {
             }
         }
 
-        Button(
-            onClick = onNewBlank,
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-            shape = MaterialTheme.shapes.small,
-            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
-            modifier = Modifier.testTag("new_project_button")
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(4.dp))
-            Text("New", style = MaterialTheme.typography.labelMedium)
+            OutlinedButton(
+                onClick = onOpenMcp,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp),
+                shape = MaterialTheme.shapes.small,
+                modifier = Modifier.testTag("open_mcp_from_projects_button")
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Filled.Hub,
+                        contentDescription = "MCP Server",
+                        tint = if (mcpRunning) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    if (mcpRunning) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .align(Alignment.TopEnd)
+                                .clip(CircleShape)
+                                .background(if (tunnelActive) Color(0xFF10B981) else Color(0xFFF59E0B))
+                        )
+                    }
+                }
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = if (tunnelActive) "Tunnel" else if (mcpRunning) "MCP On" else "MCP",
+                    style = MaterialTheme.typography.labelMedium
+                )
+            }
+
+            Button(
+                onClick = onNewBlank,
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                shape = MaterialTheme.shapes.small,
+                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                modifier = Modifier.testTag("new_project_button")
+            ) {
+                Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("New", style = MaterialTheme.typography.labelMedium)
+            }
         }
     }
 }

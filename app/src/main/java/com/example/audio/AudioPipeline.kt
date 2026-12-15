@@ -162,7 +162,8 @@ object WavReader {
 
 data class SceneAudioClip(
     val startSample48k: Long,
-    val pcm48kStereo: ShortArray
+    val pcm48kStereo: ShortArray,
+    val gain: Float = 1.0f
 )
 
 class AudioPrePassEngine(private val context: Context) {
@@ -242,18 +243,28 @@ class AudioPrePassEngine(private val context: Context) {
         timeline: CompiledTimeline,
         voiceCache: TtsVoiceCache,
         outAacFile: File
-    ): Boolean = withContext(Dispatchers.Default) {
-        val clips = timeline.scenes.mapNotNull { scene ->
+    ): Boolean = encodeMixedAacTrack(
+        clips = timeline.scenes.mapNotNull { scene ->
             val text = scene.voiceText?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
             val wav = voiceCache.wavFileFor(VoiceKey(scene.id, text))
             if (!wav.exists() || wav.length() <= 44L) return@mapNotNull null
             val pcm = WavReader.readAs48kStereoPcm(wav)
             if (pcm.isEmpty()) return@mapNotNull null
             val startSample = (scene.startNs * 48_000L) / 1_000_000_000L
-            SceneAudioClip(startSample, pcm)
-        }
+            SceneAudioClip(startSample, pcm, 1.0f)
+        },
+        totalDurationNs = timeline.totalDurationNs,
+        outAacFile = outAacFile
+    )
 
-        val totalSamples = ((timeline.totalDurationNs * 48_000L) / 1_000_000_000L).coerceAtLeast(4800L)
+    suspend fun encodeMixedAacTrack(
+        clips: List<SceneAudioClip>,
+        totalDurationNs: Long,
+        outAacFile: File
+    ): Boolean = withContext(Dispatchers.Default) {
+        if (clips.isEmpty()) return@withContext false
+
+        val totalSamples = ((totalDurationNs * 48_000L) / 1_000_000_000L).coerceAtLeast(4800L)
         val sampleRate = 48_000
         val channels = 2
 
@@ -295,7 +306,7 @@ class AudioPrePassEngine(private val context: Context) {
                             inputDone = true
                         } else {
                             val framesToWrite = min(chunkFrames.toLong(), totalSamples - currentSample).toInt()
-                            mixChunkInto(mixShorts, framesToWrite, currentSample, clips)
+                            AudioMixBuilder.mixChunk(mixShorts, framesToWrite, currentSample, clips)
                             val bb = ByteBuffer.wrap(byteBuf).order(ByteOrder.LITTLE_ENDIAN)
                             bb.clear()
                             for (i in 0 until framesToWrite * channels) {
@@ -340,32 +351,6 @@ class AudioPrePassEngine(private val context: Context) {
             try { codec.release() } catch (_: Exception) {}
             try { if (muxerStarted) muxer.stop() } catch (_: Exception) {}
             try { muxer.release() } catch (_: Exception) {}
-        }
-    }
-
-    private fun mixChunkInto(
-        dest: ShortArray,
-        frames: Int,
-        startSample: Long,
-        clips: List<SceneAudioClip>
-    ) {
-        dest.fill(0)
-        if (clips.isEmpty()) return
-        for (i in 0 until frames) {
-            val s = startSample + i
-            var sumL = 0
-            var sumR = 0
-            for (clip in clips) {
-                val relFrame = s - clip.startSample48k
-                val totalClipFrames = clip.pcm48kStereo.size / 2
-                if (relFrame in 0 until totalClipFrames) {
-                    val idx = relFrame.toInt() * 2
-                    sumL += clip.pcm48kStereo[idx]
-                    sumR += clip.pcm48kStereo[idx + 1]
-                }
-            }
-            dest[i * 2] = sumL.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
-            dest[i * 2 + 1] = sumR.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
         }
     }
 }

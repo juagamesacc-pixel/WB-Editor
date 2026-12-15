@@ -83,11 +83,38 @@ enum class TransitionKind(val dslName: String) {
     WIPE_LEFT("wipe_left"),
     WIPE_RIGHT("wipe_right"),
     PUSH_LEFT("push_left"),
+    PUSH_RIGHT("push_right"),
     ZOOM_OUT("zoom_out");
 
     companion object {
         fun fromDsl(value: String?): TransitionKind =
             entries.find { it.dslName.equals(value, ignoreCase = true) } ?: WIPE_LEFT
+    }
+}
+
+enum class SfxKind(val dslName: String) {
+    AUTO("auto"),
+    NONE("none"),
+    WHOOSH("whoosh"),
+    POP("pop"),
+    CHIME("chime"),
+    TICK("tick"),
+    SCRIBBLE("scribble"),
+    SWIPE("swipe"),
+    ERASE("erase");
+
+    companion object {
+        fun fromDsl(value: String?): SfxKind = when (value?.lowercase()) {
+            "none", "off", "mute" -> NONE
+            "whoosh", "slide" -> WHOOSH
+            "pop", "blip" -> POP
+            "chime", "ding", "bell" -> CHIME
+            "tick", "click" -> TICK
+            "scribble", "draw", "write", "pen" -> SCRIBBLE
+            "swipe", "highlight" -> SWIPE
+            "erase", "wipe" -> ERASE
+            else -> AUTO
+        }
     }
 }
 
@@ -156,6 +183,7 @@ sealed interface AssetRef {
     data class Icon(val name: String) : AssetRef
     data class SvgFile(val path: String) : AssetRef
     data class Shape(val name: String) : AssetRef
+    data class Image(val path: String) : AssetRef
 }
 
 sealed interface TimingPrefix {
@@ -265,7 +293,12 @@ sealed interface CommandAst {
 
     data class Transition(
         val kind: TransitionKind,
-        val durationNs: Long
+        val durationNs: Long,
+        val sfx: SfxKind = SfxKind.AUTO
+    ) : CommandAst
+
+    data class Sfx(
+        val kind: SfxKind
     ) : CommandAst
 
     data class LayoutBlock(
@@ -390,7 +423,8 @@ sealed interface OpPayload {
         val fontSize: Float,
         val style: TextAnimStyle,
         val alignCenter: Boolean,
-        val maxWidth: Float
+        val maxWidth: Float,
+        val hand: CursorStyle = CursorStyle.MARKER
     ) : OpPayload
 
     data class Callout(
@@ -419,6 +453,14 @@ sealed interface OpPayload {
         val eraseAll: Boolean
     ) : OpPayload
 
+    data class DrawImage(
+        val path: String,
+        val label: String?,
+        val scale: Float,
+        val cornerRadius: Float,
+        val hand: CursorStyle
+    ) : OpPayload
+
     data class Camera(
         val targetZoom: Float,
         val targetPanX: Float,
@@ -426,16 +468,25 @@ sealed interface OpPayload {
     ) : OpPayload
 }
 
+data class SfxEvent(
+    val timeNs: Long,
+    val kind: SfxKind,
+    val durationNs: Long,
+    val gain: Float = 0.75f
+)
+
 data class CompiledTimeline(
     val logicalWidth: Int,
     val logicalHeight: Int,
     val fps: Int,
     val themeName: String,
+    val fontName: String = "sans",
     val totalDurationNs: Long,
     val scenes: List<SceneIR>,
     val ops: List<TimelineOp>,
     val diagnostics: List<Diagnostic>,
-    val hasEstimatedVoice: Boolean
+    val hasEstimatedVoice: Boolean,
+    val sfxEvents: List<SfxEvent> = emptyList()
 ) {
     fun opsForScene(sceneIndex: Int): List<TimelineOp> =
         ops.filter { it.sceneIndex == sceneIndex }

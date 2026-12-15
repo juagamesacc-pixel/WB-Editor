@@ -20,6 +20,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.BarChart
@@ -51,6 +52,7 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -79,8 +81,10 @@ fun DslCodeEditor(
     scriptField: TextFieldValue,
     diagnostics: List<Diagnostic>,
     canUndo: Boolean,
+    canRedo: Boolean = false,
     onScriptChange: (TextFieldValue) -> Unit,
     onUndo: () -> Unit,
+    onRedo: () -> Unit = {},
     onCommandBarClick: (CommandInsertKind) -> Unit,
     isImeVisible: Boolean = false,
     previewCollapsed: Boolean = false,
@@ -108,12 +112,18 @@ fun DslCodeEditor(
             .fillMaxSize()
             .background(syntaxColors.editorBg)
     ) {
-        // Inline non-blocking diagnostic banner if present
+        // Inline non-blocking diagnostic banner (tap to jump to error line)
         if (firstDiag != null) {
             val isErr = firstDiag.severity == DiagnosticSeverity.ERROR
             Surface(
                 color = if (isErr) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.secondaryContainer,
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable {
+                        val targetOffset = lineStartOffset(scriptField.text, firstDiag.line)
+                        onScriptChange(scriptField.copy(selection = TextRange(targetOffset)))
+                    }
+                    .testTag("diagnostic_jump_banner")
             ) {
                 Row(
                     modifier = Modifier.padding(
@@ -137,6 +147,11 @@ fun DslCodeEditor(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = "Jump",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
                     )
                 }
             }
@@ -180,7 +195,9 @@ fun DslCodeEditor(
             ) {
                 BasicTextField(
                     value = scriptField,
-                    onValueChange = onScriptChange,
+                    onValueChange = { next ->
+                        onScriptChange(applyAutoIndentIfNewline(scriptField, next))
+                    },
                     textStyle = TextStyle(
                         fontFamily = MonoFontFamily,
                         fontSize = 12.5.sp,
@@ -198,6 +215,44 @@ fun DslCodeEditor(
                         .fillMaxWidth()
                         .testTag("dsl_code_editor")
                 )
+            }
+        }
+
+        // Context-aware inline DSL autocomplete strip while typing
+        if (isImeVisible) {
+            val suggestions = remember(scriptField.text, scriptField.selection.start) {
+                computeDslSuggestions(scriptField.text, scriptField.selection.start)
+            }
+            if (suggestions.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(30.dp)
+                        .background(syntaxColors.gutterBg)
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    suggestions.forEach { (label, insertText) ->
+                        Surface(
+                            shape = MaterialTheme.shapes.extraSmall,
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier
+                                .clickable {
+                                    onScriptChange(insertSuggestionAtCursor(scriptField, insertText))
+                                }
+                                .testTag("autocomplete_${label.replace(":", "").replace(" ", "_")}")
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -259,6 +314,19 @@ fun DslCodeEditor(
                     )
                 }
 
+                IconButton(
+                    onClick = onRedo,
+                    enabled = canRedo,
+                    modifier = Modifier.size(if (isImeVisible) 30.dp else 34.dp).testTag("redo_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.Redo,
+                        contentDescription = "Redo edit",
+                        tint = if (canRedo) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
                 CommandChip("Scene", Icons.Outlined.Movie) { onCommandBarClick(CommandInsertKind.SCENE) }
                 CommandChip("Icon/SVG", Icons.Filled.Image) { onCommandBarClick(CommandInsertKind.ICON_SVG) }
                 CommandChip("Chart", Icons.Filled.BarChart) { onCommandBarClick(CommandInsertKind.CHART) }
@@ -303,7 +371,7 @@ private class DslSyntaxTransformation(
 ) : VisualTransformation {
 
     private val directiveRegex = Regex("@(?:canvas|fps|theme|hand|font|version|scene)\\b")
-    private val commandRegex = Regex("\\b(?:draw|chart|counter|text|callout|connect|wait|erase|camera|transition|row|col|grid)\\b")
+    private val commandRegex = Regex("\\b(?:draw|chart|counter|text|callout|connect|wait|erase|camera|transition|sfx|row|col|grid)\\b")
     private val stringRegex = Regex("\"([^\"\\\\]|\\\\.)*\"")
     private val idRegex = Regex("#id:[A-Za-z0-9_\\-]+")
     private val numDurRegex = Regex("(?:\\+|-|@)?\\b\\d+(?:\\.\\d+)?(?:ms|s|%|x\\d+)?\\b")
@@ -354,3 +422,120 @@ private class DslSyntaxTransformation(
         return TransformedText(highlighted, OffsetMapping.Identity)
     }
 }
+
+private fun lineStartOffset(text: String, oneBasedLine: Int): Int {
+    if (oneBasedLine <= 1) return 0
+    var curLine = 1
+    for (i in text.indices) {
+        if (text[i] == '\n') {
+            curLine++
+            if (curLine == oneBasedLine) return (i + 1).coerceAtMost(text.length)
+        }
+    }
+    return text.length
+}
+
+private fun applyAutoIndentIfNewline(old: TextFieldValue, next: TextFieldValue): TextFieldValue {
+    if (next.text.length != old.text.length + 1) return next
+    val cursor = next.selection.start
+    if (cursor <= 0 || cursor > next.text.length) return next
+    if (next.text[cursor - 1] != '\n') return next
+
+    val prevBreak = next.text.lastIndexOf('\n', startIndex = (cursor - 2).coerceAtLeast(0))
+    val prevLine = next.text.substring(if (prevBreak < 0) 0 else prevBreak + 1, cursor - 1)
+    val leadingSpaces = prevLine.takeWhile { it == ' ' || it == '\t' }
+    val trimmed = prevLine.trim()
+    val extraIndent = if (
+        trimmed.startsWith("@scene") ||
+        trimmed.startsWith("row") ||
+        trimmed.startsWith("col") ||
+        trimmed.startsWith("grid")
+    ) {
+        if (leadingSpaces.isEmpty()) "  " else ""
+    } else ""
+    val indent = leadingSpaces + extraIndent
+    if (indent.isEmpty()) return next
+
+    val updated = next.text.substring(0, cursor) + indent + next.text.substring(cursor)
+    return TextFieldValue(updated, selection = TextRange(cursor + indent.length))
+}
+
+private fun computeDslSuggestions(text: String, cursor: Int): List<Pair<String, String>> {
+    val safeCursor = cursor.coerceIn(0, text.length)
+    val lineStart = text.lastIndexOf('\n', startIndex = (safeCursor - 1).coerceAtLeast(0)).let { if (it < 0) 0 else it + 1 }
+    val linePrefix = text.substring(lineStart, safeCursor)
+    val trimmed = linePrefix.trimStart()
+
+    return when {
+        trimmed.startsWith("@font") -> listOf(
+            "sans" to "sans",
+            "serif" to "serif",
+            "mono" to "mono",
+            "hand" to "hand",
+            "condensed" to "condensed"
+        )
+        trimmed.startsWith("@") -> listOf(
+            "@scene" to "@scene s1 | bg:#FAFAFA",
+            "@font" to "@font hand",
+            "@theme" to "@theme chalkboard",
+            "@hand" to "@hand stylus"
+        )
+        trimmed.startsWith("transition") -> listOf(
+            "push_left" to "push_left in 0.5s",
+            "push_right" to "push_right in 0.5s",
+            "wipe_left" to "wipe_left in 0.5s",
+            "zoom_out" to "zoom_out in 0.6s",
+            "sfx:whoosh" to "sfx:whoosh"
+        )
+        trimmed.startsWith("sfx") -> listOf(
+            "whoosh" to "whoosh",
+            "pop" to "pop",
+            "chime" to "chime",
+            "scribble" to "scribble",
+            "swipe" to "swipe",
+            "erase" to "erase"
+        )
+        trimmed.startsWith("text") -> listOf(
+            "style:write" to "style:write",
+            "style:highlight" to "style:highlight",
+            "style:pop" to "style:pop",
+            "hand:stylus" to "hand:stylus",
+            "color:#0F172A" to "color:#0F172A",
+            "in 1.2s" to "in 1.2s"
+        )
+        trimmed.startsWith("draw") || trimmed.startsWith("chart") || trimmed.startsWith("connect") -> listOf(
+            "at (50%, 50%)" to "at (50%, 50%)",
+            "scale:1.3" to "scale:1.3",
+            "color:#3B5BDB" to "color:#3B5BDB",
+            "hand:marker" to "hand:marker",
+            "sfx:pop" to "sfx:pop",
+            "dashed:true" to "dashed:true",
+            "in 1.0s" to "in 1.0s"
+        )
+        trimmed.isEmpty() -> listOf(
+            "draw icon:" to "draw icon:rocket at (50%, 50%) in 1.0s",
+            "text \"...\"" to "text \"Key Point\" at (50%, 25%) style:write in 1.2s",
+            "sfx whoosh" to "sfx whoosh",
+            "erase all" to "erase all in 0.6s",
+            "transition" to "transition push_left in 0.5s"
+        )
+        else -> listOf(
+            "at (50%, 50%)" to "at (50%, 50%)",
+            "in 1.0s" to "in 1.0s",
+            "color:#3B5BDB" to "color:#3B5BDB",
+            "sfx:pop" to "sfx:pop",
+            "ease:spring" to "ease:spring"
+        )
+    }
+}
+
+private fun insertSuggestionAtCursor(current: TextFieldValue, insert: String): TextFieldValue {
+    val text = current.text
+    val pos = current.selection.end.coerceIn(0, text.length)
+    val needsLeadingSpace = pos > 0 && !text[pos - 1].isWhitespace()
+    val payload = (if (needsLeadingSpace) " " else "") + insert + " "
+    val nextText = text.substring(0, pos) + payload + text.substring(pos)
+    return TextFieldValue(nextText, selection = TextRange((pos + payload.length).coerceAtMost(nextText.length)))
+}
+
+

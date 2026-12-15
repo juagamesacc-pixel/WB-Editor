@@ -11,3 +11,8 @@
 -keep class * extends androidx.room.RoomDatabase
 -keep @androidx.room.Entity class * { *; }
 -keep @androidx.room.Dao class * { *; }
+
+# Preserve MCP server, tools, and JSON models
+-keep class com.example.mcp.** { *; }
+-dontwarn com.example.mcp.**
+

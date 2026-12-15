@@ -221,12 +221,13 @@ class DslParser(
             "erase" -> parseErase(cmdTok)
             "camera" -> parseCamera(cmdTok)
             "transition" -> parseTransition(cmdTok)
+            "sfx" -> parseSfx(cmdTok)
             "grid", "row", "col" -> parseLayoutBlock(cmdName, cmdTok)
             else -> {
                 addError(
                     cmdTok,
                     "Unknown command '$cmdName'",
-                    "Try: draw, chart, counter, text, callout, connect, wait, erase, camera, row, col, grid"
+                    "Try: draw, chart, counter, text, callout, connect, wait, erase, camera, transition, sfx, row, col, grid"
                 )
                 skipToNewline()
                 null
@@ -301,6 +302,7 @@ class DslParser(
             "icon" -> AssetRef.Icon(target)
             "svg" -> AssetRef.SvgFile(target)
             "shape" -> AssetRef.Shape(target)
+            "img", "image", "photo" -> AssetRef.Image(target)
             else -> {
                 addWarning(first, "Unknown asset prefix '$key:', treating as icon")
                 AssetRef.Icon(target)
@@ -575,17 +577,35 @@ class DslParser(
             TransitionKind.WIPE_LEFT
         }
         var durationNs = 500_000_000L
+        var sfx = SfxKind.AUTO
         while (!isLineEnd()) {
             val t = peek()
-            if (t.kind == TokenKind.IDENT && t.lexeme.equals("in", ignoreCase = true)) {
-                advance()
-                durationNs = parseDurationOrDefault(durationNs)
-            } else {
-                advance()
+            when {
+                t.kind == TokenKind.IDENT && t.lexeme.equals("in", ignoreCase = true) -> {
+                    advance()
+                    durationNs = parseDurationOrDefault(durationNs)
+                }
+                t.kind == TokenKind.IDENT && t.lexeme.equals("sfx", ignoreCase = true) -> {
+                    advance()
+                    if (match(TokenKind.COLON) != null) {
+                        sfx = SfxKind.fromDsl(consumeValueToken())
+                    }
+                }
+                else -> advance()
             }
         }
         skipToNewline()
-        return CommandAst.Transition(kind, durationNs)
+        return CommandAst.Transition(kind, durationNs, sfx)
+    }
+
+    private fun parseSfx(cmdTok: Token): CommandAst.Sfx {
+        val name = consumeValueToken()
+        val kind = SfxKind.fromDsl(name)
+        if (name == null || kind == SfxKind.AUTO) {
+            addWarning(cmdTok, "Expected SFX name (whoosh, pop, chime, tick, scribble, swipe, erase)")
+        }
+        skipToNewline()
+        return CommandAst.Sfx(if (kind == SfxKind.AUTO) SfxKind.WHOOSH else kind)
     }
 
     private fun parseLayoutBlock(kindName: String, cmdTok: Token): CommandAst.LayoutBlock {

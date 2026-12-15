@@ -1,0 +1,763 @@
+package com.example.dsl
+
+class DslParser(
+    private val tokens: List<Token>,
+    initialDiagnostics: List<Diagnostic> = emptyList()
+) {
+    private var idx = 0
+    private val diagnostics = initialDiagnostics.toMutableList()
+
+    fun parse(): Pair<ScriptAst, List<Diagnostic>> {
+        var version = 1
+        var canvasW = 1920
+        var canvasH = 1080
+        var fps = 30
+        var themeName = "whiteboard_modern"
+        var defaultHand: CursorStyle? = null
+        var fontName = "sans"
+        val scenes = mutableListOf<SceneAst>()
+
+        while (!isAtEnd()) {
+            val tok = peek()
+            when (tok.kind) {
+                TokenKind.NEWLINE, TokenKind.INDENT, TokenKind.DEDENT -> advance()
+                TokenKind.AT_DIRECTIVE -> {
+                    when (tok.lexeme.lowercase()) {
+                        "@version" -> {
+                            advance()
+                            val n = match(TokenKind.NUMBER)?.lexeme?.toIntOrNull()
+                            if (n != null && n >= 1) version = n
+                            else addError(tok, "Expected integer version after @version", "Example: @version 1")
+                            skipToNewline()
+                        }
+                        "@canvas" -> {
+                            advance()
+                            val dim = match(TokenKind.SIZE_DIM)?.lexeme
+                            val parts = dim?.lowercase()?.split("x")
+                            if (parts != null && parts.size == 2) {
+                                val w = parts[0].toIntOrNull()
+                                val h = parts[1].toIntOrNull()
+                                if (w != null && h != null && w in 256..7680 && h in 256..4320) {
+                                    canvasW = w
+                                    canvasH = h
+                                } else {
+                                    addError(tok, "Invalid canvas dimensions '$dim'", "Use 1920x1080, 1080x1920, or 1080x1080")
+                                }
+                            } else {
+                                addError(tok, "Expected WxH after @canvas", "Example: @canvas 1920x1080")
+                            }
+                            skipToNewline()
+                        }
+                        "@fps" -> {
+                            advance()
+                            val f = match(TokenKind.NUMBER)?.lexeme?.toIntOrNull()
+                            if (f != null && f in listOf(24, 25, 30, 50, 60)) fps = f
+                            else addError(tok, "Expected 24, 30, or 60 after @fps", "Example: @fps 30")
+                            skipToNewline()
+                        }
+                        "@theme" -> {
+                            advance()
+                            val t = consumeValueToken()
+                            if (t != null) themeName = t
+                            else addError(tok, "Expected theme name after @theme", "Example: @theme whiteboard_modern")
+                            skipToNewline()
+                        }
+                        "@hand" -> {
+                            advance()
+                            val h = consumeValueToken()
+                            if (h != null) defaultHand = CursorStyle.fromDsl(h)
+                            else addError(tok, "Expected marker, stylus, or none after @hand")
+                            skipToNewline()
+                        }
+                        "@font" -> {
+                            advance()
+                            val f = consumeValueToken()
+                            if (f != null) fontName = f
+                            skipToNewline()
+                        }
+                        "@scene" -> scenes.add(parseScene())
+                        else -> {
+                            addError(tok, "Unknown directive '${tok.lexeme}'", "Supported: @canvas, @fps, @theme, @hand, @scene")
+                            skipToNewline()
+                        }
+                    }
+                }
+                else -> {
+                    // Recover cleanly: if user wrote commands without @scene, wrap into an implicit scene
+                    if (scenes.isEmpty()) {
+                        val implicitStatements = mutableListOf<StatementAst>()
+                        while (!isAtEnd() && peek().kind != TokenKind.AT_DIRECTIVE) {
+                            if (peek().kind == TokenKind.NEWLINE || peek().kind == TokenKind.INDENT || peek().kind == TokenKind.DEDENT) {
+                                advance()
+                            } else {
+                                parseStatement()?.let { implicitStatements.add(it) }
+                            }
+                        }
+                        if (implicitStatements.isNotEmpty()) {
+                            scenes.add(SceneAst(id = "scene_1", line = tok.line, props = emptyMap(), statements = implicitStatements))
+                        }
+                    } else {
+                        // Append orphan command to last scene with a gentle warning
+                        addWarning(tok, "Statement outside @scene indentation; attached to '${scenes.last().id}'")
+                        val parsed = parseStatement()
+                        if (parsed != null) {
+                            val last = scenes.removeAt(scenes.lastIndex)
+                            scenes.add(last.copy(statements = last.statements + parsed))
+                        } else if (!isAtEnd()) {
+                            advance()
+                        }
+                    }
+                }
+            }
+        }
+
+        return ScriptAst(
+            version = version,
+            canvasWidth = canvasW,
+            canvasHeight = canvasH,
+            fps = fps,
+            themeName = themeName,
+            defaultHand = defaultHand,
+            fontName = fontName,
+            scenes = scenes
+        ) to diagnostics
+    }
+
+    private fun parseScene(): SceneAst {
+        val directive = advance() // @scene
+        val sceneId = if (peek().kind == TokenKind.IDENT || peek().kind == TokenKind.NUMBER) {
+            advance().lexeme
+        } else {
+            addWarning(directive, "Missing scene name; defaulting to scene_${directive.line}")
+            "scene_${directive.line}"
+        }
+
+        val props = mutableMapOf<String, String>()
+        while (match(TokenKind.PIPE) != null) {
+            val keyTok = peek()
+            if (keyTok.kind == TokenKind.IDENT) {
+                advance()
+                if (match(TokenKind.COLON) != null) {
+                    val v = consumeValueToken()
+                    if (v != null) props[keyTok.lexeme.lowercase()] = v
+                    else addError(keyTok, "Missing value for scene property '${keyTok.lexeme}'")
+                } else {
+                    addError(keyTok, "Expected ':' after '${keyTok.lexeme}'", "Example: | bg:#FAFAFA")
+                }
+            } else {
+                break
+            }
+        }
+        skipToNewline()
+
+        val statements = mutableListOf<StatementAst>()
+        if (match(TokenKind.INDENT) != null) {
+            while (!isAtEnd() && peek().kind != TokenKind.DEDENT) {
+                if (peek().kind == TokenKind.NEWLINE) {
+                    advance()
+                    continue
+                }
+                if (peek().kind == TokenKind.AT_DIRECTIVE) break
+                parseStatement()?.let { statements.add(it) }
+            }
+            match(TokenKind.DEDENT)
+        }
+        return SceneAst(id = sceneId, line = directive.line, props = props, statements = statements)
+    }
+
+    private fun parseStatement(): StatementAst? {
+        while (peek().kind == TokenKind.NEWLINE) advance()
+        if (isAtEnd() || peek().kind == TokenKind.DEDENT || peek().kind == TokenKind.AT_DIRECTIVE) return null
+
+        val firstTok = peek()
+        val timing = when (firstTok.kind) {
+            TokenKind.ARROW -> {
+                advance()
+                TimingPrefix.Sequential
+            }
+            TokenKind.PLUS_TIME -> {
+                val t = advance()
+                val ns = DslLexer.parseDurationNs(t.lexeme)
+                if (ns != null) TimingPrefix.ParallelOffset(ns)
+                else {
+                    addError(t, "Invalid parallel offset '${t.lexeme}'", "Use +0.3s or +300ms")
+                    TimingPrefix.ParallelOffset(0L)
+                }
+            }
+            TokenKind.AT_TIME -> {
+                val t = advance()
+                val ns = DslLexer.parseDurationNs(t.lexeme)
+                if (ns != null) TimingPrefix.Absolute(ns)
+                else {
+                    addError(t, "Invalid timestamp '${t.lexeme}'", "Use @2.0s or @500ms")
+                    TimingPrefix.Absolute(0L)
+                }
+            }
+            else -> TimingPrefix.Sequential
+        }
+
+        val idTag = if (peek().kind == TokenKind.ID_TAG) {
+            advance().lexeme.removePrefix("#id:")
+        } else {
+            null
+        }
+
+        val cmdTok = peek()
+        if (cmdTok.kind != TokenKind.IDENT) {
+            addError(cmdTok, "Expected command after timing/tag, found '${cmdTok.lexeme}'")
+            skipToNewline()
+            return null
+        }
+
+        val cmdName = advance().lexeme.lowercase()
+        val command: CommandAst? = when (cmdName) {
+            "draw" -> parseDraw(cmdTok)
+            "chart" -> parseChart(cmdTok)
+            "counter" -> parseCounter(cmdTok)
+            "text" -> parseText(cmdTok)
+            "callout" -> parseCallout(cmdTok)
+            "connect" -> parseConnect(cmdTok)
+            "wait" -> parseWait(cmdTok)
+            "erase" -> parseErase(cmdTok)
+            "camera" -> parseCamera(cmdTok)
+            "transition" -> parseTransition(cmdTok)
+            "grid", "row", "col" -> parseLayoutBlock(cmdName, cmdTok)
+            else -> {
+                addError(
+                    cmdTok,
+                    "Unknown command '$cmdName'",
+                    "Try: draw, chart, counter, text, callout, connect, wait, erase, camera, row, col, grid"
+                )
+                skipToNewline()
+                null
+            }
+        }
+
+        val endOffset = previous().endOffset
+        return command?.let {
+            StatementAst(
+                line = firstTok.line,
+                lineSpan = SourceSpan(firstTok.line, firstTok.startOffset, endOffset),
+                timing = timing,
+                idTag = idTag,
+                command = it
+            )
+        }
+    }
+
+    private fun parseDraw(cmdTok: Token): CommandAst.Draw? {
+        val asset = parseAssetRef(cmdTok) ?: run {
+            skipToNewline()
+            return null
+        }
+        val label = if (peek().kind == TokenKind.STRING) advance().lexeme else null
+        var position: PointExpr? = null
+        var atSpan: SourceSpan? = null
+        var durationNs = 1_200_000_000L
+        val props = mutableMapOf<String, String>()
+
+        while (!isLineEnd()) {
+            val t = peek()
+            when {
+                t.kind == TokenKind.IDENT && t.lexeme.equals("at", ignoreCase = true) -> {
+                    val atTok = advance()
+                    val pt = parsePointOrSlot()
+                    if (pt != null) {
+                        position = pt
+                        atSpan = SourceSpan(atTok.line, atTok.startOffset, pt.span?.endOffset ?: atTok.endOffset)
+                    }
+                }
+                t.kind == TokenKind.IDENT && t.lexeme.equals("in", ignoreCase = true) -> {
+                    advance()
+                    durationNs = parseDurationOrDefault(durationNs)
+                }
+                else -> parsePropertyInto(props)
+            }
+        }
+        skipToNewline()
+        return CommandAst.Draw(asset, label, position, durationNs, props, atSpan)
+    }
+
+    private fun parseAssetRef(cmdTok: Token): AssetRef? {
+        val first = peek()
+        if (first.kind != TokenKind.IDENT) {
+            addError(cmdTok, "Expected asset after 'draw'", "Example: draw icon:rocket or draw svg:\"logo.svg\"")
+            return null
+        }
+        val key = advance().lexeme.lowercase()
+        if (match(TokenKind.COLON) == null) {
+            // Forgiving LLM fallback: `draw rocket` -> treat as `icon:rocket`
+            return AssetRef.Icon(key)
+        }
+        val valTok = peek()
+        val target = when (valTok.kind) {
+            TokenKind.STRING, TokenKind.IDENT, TokenKind.NUMBER -> advance().lexeme
+            else -> {
+                addError(valTok, "Expected asset name after '$key:'")
+                return null
+            }
+        }
+        return when (key) {
+            "icon" -> AssetRef.Icon(target)
+            "svg" -> AssetRef.SvgFile(target)
+            "shape" -> AssetRef.Shape(target)
+            else -> {
+                addWarning(first, "Unknown asset prefix '$key:', treating as icon")
+                AssetRef.Icon(target)
+            }
+        }
+    }
+
+    private fun parseChart(cmdTok: Token): CommandAst.Chart? {
+        val typeTok = peek()
+        if (typeTok.kind != TokenKind.IDENT) {
+            addError(cmdTok, "Expected chart type (bar, hbar, donut, pie, line, area, table)")
+            skipToNewline()
+            return null
+        }
+        advance()
+        val kind = ChartKind.fromDsl(typeTok.lexeme) ?: run {
+            addError(typeTok, "Unsupported chart type '${typeTok.lexeme}'", "Use bar, hbar, donut, pie, line, area, or table")
+            ChartKind.BAR
+        }
+
+        val entries = mutableListOf<ChartEntry>()
+        if (match(TokenKind.LBRACKET) != null) {
+            while (!isLineEnd() && peek().kind != TokenKind.RBRACKET) {
+                val labelTok = peek()
+                val label = when (labelTok.kind) {
+                    TokenKind.IDENT, TokenKind.STRING, TokenKind.NUMBER -> advance().lexeme
+                    else -> {
+                        advance()
+                        continue
+                    }
+                }
+                match(TokenKind.COLON)
+                val valTok = match(TokenKind.NUMBER)
+                val v = valTok?.lexeme?.toFloatOrNull() ?: 0f
+                entries.add(ChartEntry(label, v))
+                match(TokenKind.COMMA)
+            }
+            if (match(TokenKind.RBRACKET) == null) {
+                addError(peek(), "Missing ']' closing chart series")
+            }
+        } else {
+            addError(peek(), "Expected chart data series like [Q1:20, Q2:45, Q3:82]")
+        }
+
+        var position: PointExpr? = null
+        var atSpan: SourceSpan? = null
+        var durationNs = 1_400_000_000L
+        val props = mutableMapOf<String, String>()
+
+        while (!isLineEnd()) {
+            val t = peek()
+            when {
+                t.kind == TokenKind.IDENT && t.lexeme.equals("at", ignoreCase = true) -> {
+                    val atTok = advance()
+                    val pt = parsePointOrSlot()
+                    if (pt != null) {
+                        position = pt
+                        atSpan = SourceSpan(atTok.line, atTok.startOffset, pt.span?.endOffset ?: atTok.endOffset)
+                    }
+                }
+                t.kind == TokenKind.IDENT && t.lexeme.equals("in", ignoreCase = true) -> {
+                    advance()
+                    durationNs = parseDurationOrDefault(durationNs)
+                }
+                else -> parsePropertyInto(props)
+            }
+        }
+        skipToNewline()
+        return CommandAst.Chart(kind, entries, position, durationNs, props, atSpan)
+    }
+
+    private fun parseCounter(cmdTok: Token): CommandAst.Counter {
+        val fromVal = match(TokenKind.NUMBER)?.lexeme?.toFloatOrNull() ?: 0f
+        if (peek().kind == TokenKind.IDENT && peek().lexeme.equals("to", ignoreCase = true)) {
+            advance()
+        }
+        val toVal = match(TokenKind.NUMBER)?.lexeme?.toFloatOrNull() ?: run {
+            addError(cmdTok, "Expected target number in counter", "Example: counter 0 to 100 \"Users\" at (960, 540)")
+            100f
+        }
+        val label = if (peek().kind == TokenKind.STRING) advance().lexeme else null
+        var position: PointExpr? = null
+        var atSpan: SourceSpan? = null
+        var durationNs = 1_200_000_000L
+        val props = mutableMapOf<String, String>()
+
+        while (!isLineEnd()) {
+            val t = peek()
+            when {
+                t.kind == TokenKind.IDENT && t.lexeme.equals("at", ignoreCase = true) -> {
+                    val atTok = advance()
+                    val pt = parsePointOrSlot()
+                    if (pt != null) {
+                        position = pt
+                        atSpan = SourceSpan(atTok.line, atTok.startOffset, pt.span?.endOffset ?: atTok.endOffset)
+                    }
+                }
+                t.kind == TokenKind.IDENT && t.lexeme.equals("in", ignoreCase = true) -> {
+                    advance()
+                    durationNs = parseDurationOrDefault(durationNs)
+                }
+                else -> parsePropertyInto(props)
+            }
+        }
+        skipToNewline()
+        return CommandAst.Counter(fromVal, toVal, label, position, durationNs, props, atSpan)
+    }
+
+    private fun parseText(cmdTok: Token): CommandAst.Text {
+        val content = match(TokenKind.STRING)?.lexeme ?: run {
+            addError(cmdTok, "Expected quoted string after 'text'", "Example: text \"Key Insight\" at (960, 160)")
+            ""
+        }
+        var position: PointExpr? = null
+        var atSpan: SourceSpan? = null
+        var durationNs = 900_000_000L
+        val props = mutableMapOf<String, String>()
+
+        while (!isLineEnd()) {
+            val t = peek()
+            when {
+                t.kind == TokenKind.IDENT && t.lexeme.equals("at", ignoreCase = true) -> {
+                    val atTok = advance()
+                    val pt = parsePointOrSlot()
+                    if (pt != null) {
+                        position = pt
+                        atSpan = SourceSpan(atTok.line, atTok.startOffset, pt.span?.endOffset ?: atTok.endOffset)
+                    }
+                }
+                t.kind == TokenKind.IDENT && t.lexeme.equals("in", ignoreCase = true) -> {
+                    advance()
+                    durationNs = parseDurationOrDefault(durationNs)
+                }
+                else -> parsePropertyInto(props)
+            }
+        }
+        skipToNewline()
+        return CommandAst.Text(content, position, durationNs, props, atSpan)
+    }
+
+    private fun parseCallout(cmdTok: Token): CommandAst.Callout? {
+        val content = match(TokenKind.STRING)?.lexeme ?: run {
+            addError(cmdTok, "Expected callout text", "Example: callout \"4.1x Jump!\" to bars.item[2]")
+            ""
+        }
+        if (peek().kind == TokenKind.IDENT && peek().lexeme.equals("to", ignoreCase = true)) {
+            advance()
+        } else {
+            addError(peek(), "Expected 'to <target>' in callout")
+        }
+        val target = parseTargetRef() ?: TargetRef("")
+        var durationNs = 700_000_000L
+        val props = mutableMapOf<String, String>()
+        while (!isLineEnd()) {
+            val t = peek()
+            if (t.kind == TokenKind.IDENT && t.lexeme.equals("in", ignoreCase = true)) {
+                advance()
+                durationNs = parseDurationOrDefault(durationNs)
+            } else {
+                parsePropertyInto(props)
+            }
+        }
+        skipToNewline()
+        return CommandAst.Callout(content, target, durationNs, props)
+    }
+
+    private fun parseConnect(cmdTok: Token): CommandAst.Connect? {
+        val from = parseTargetRef() ?: run {
+            addError(cmdTok, "Expected source #id after 'connect'")
+            skipToNewline()
+            return null
+        }
+        if (peek().kind == TokenKind.IDENT && peek().lexeme.equals("to", ignoreCase = true)) {
+            advance()
+        } else {
+            addError(peek(), "Expected 'to <target>' in connect")
+        }
+        val to = parseTargetRef() ?: TargetRef("")
+        var durationNs = 700_000_000L
+        val props = mutableMapOf<String, String>()
+        while (!isLineEnd()) {
+            val t = peek()
+            if (t.kind == TokenKind.IDENT && t.lexeme.equals("in", ignoreCase = true)) {
+                advance()
+                durationNs = parseDurationOrDefault(durationNs)
+            } else {
+                parsePropertyInto(props)
+            }
+        }
+        skipToNewline()
+        return CommandAst.Connect(from, to, durationNs, props)
+    }
+
+    private fun parseWait(cmdTok: Token): CommandAst.Wait {
+        val dur = parseDurationOrDefault(500_000_000L)
+        if (dur <= 0L) addWarning(cmdTok, "Zero-duration wait has no effect")
+        skipToNewline()
+        return CommandAst.Wait(dur)
+    }
+
+    private fun parseErase(cmdTok: Token): CommandAst.Erase {
+        val tok = peek()
+        var eraseAll = false
+        var target: TargetRef? = null
+        if (tok.kind == TokenKind.IDENT && tok.lexeme.equals("all", ignoreCase = true)) {
+            advance()
+            eraseAll = true
+        } else {
+            target = parseTargetRef()
+            if (target == null) addError(cmdTok, "Expected element id or 'all' after erase")
+        }
+        var durationNs = 500_000_000L
+        while (!isLineEnd()) {
+            val t = peek()
+            if (t.kind == TokenKind.IDENT && t.lexeme.equals("in", ignoreCase = true)) {
+                advance()
+                durationNs = parseDurationOrDefault(durationNs)
+            } else {
+                advance()
+            }
+        }
+        skipToNewline()
+        return CommandAst.Erase(target, eraseAll, durationNs)
+    }
+
+    private fun parseCamera(cmdTok: Token): CommandAst.Camera {
+        var zoom: Float? = null
+        var pan: PointExpr? = null
+        var target: TargetRef? = null
+        var durationNs = 800_000_000L
+        var easing = EasingType.CUBIC_OUT
+
+        while (!isLineEnd()) {
+            val t = peek()
+            when {
+                t.kind == TokenKind.IDENT && t.lexeme.equals("to", ignoreCase = true) -> {
+                    advance()
+                    target = parseTargetRef()
+                }
+                t.kind == TokenKind.IDENT && t.lexeme.equals("in", ignoreCase = true) -> {
+                    advance()
+                    durationNs = parseDurationOrDefault(durationNs)
+                }
+                t.kind == TokenKind.IDENT -> {
+                    val key = advance().lexeme.lowercase()
+                    if (match(TokenKind.COLON) != null) {
+                        when (key) {
+                            "zoom" -> zoom = match(TokenKind.NUMBER)?.lexeme?.toFloatOrNull()
+                            "pan" -> pan = parsePointOrNull()
+                            "ease" -> easing = EasingType.fromDsl(consumeValueToken())
+                            else -> consumeValueToken()
+                        }
+                    }
+                }
+                else -> advance()
+            }
+        }
+        if (zoom == null && pan == null && target == null) {
+            addWarning(cmdTok, "Camera command needs zoom:, pan:, or 'to <target>'")
+        }
+        skipToNewline()
+        return CommandAst.Camera(zoom, pan, target, durationNs, easing)
+    }
+
+    private fun parseTransition(cmdTok: Token): CommandAst.Transition {
+        val kindTok = peek()
+        val kind = if (kindTok.kind == TokenKind.IDENT) {
+            advance()
+            TransitionKind.fromDsl(kindTok.lexeme)
+        } else {
+            addWarning(cmdTok, "Missing transition type; defaulting to wipe_left")
+            TransitionKind.WIPE_LEFT
+        }
+        var durationNs = 500_000_000L
+        while (!isLineEnd()) {
+            val t = peek()
+            if (t.kind == TokenKind.IDENT && t.lexeme.equals("in", ignoreCase = true)) {
+                advance()
+                durationNs = parseDurationOrDefault(durationNs)
+            } else {
+                advance()
+            }
+        }
+        skipToNewline()
+        return CommandAst.Transition(kind, durationNs)
+    }
+
+    private fun parseLayoutBlock(kindName: String, cmdTok: Token): CommandAst.LayoutBlock {
+        val kind = when (kindName) {
+            "grid" -> LayoutKind.GRID
+            "row" -> LayoutKind.ROW
+            else -> LayoutKind.COL
+        }
+        var rows = 1
+        var cols = 1
+        if (kind == LayoutKind.GRID) {
+            val dim = match(TokenKind.SIZE_DIM)?.lexeme
+            val parts = dim?.lowercase()?.split("x")
+            if (parts != null && parts.size == 2) {
+                rows = (parts[0].toIntOrNull() ?: 2).coerceIn(1, 6)
+                cols = (parts[1].toIntOrNull() ?: 2).coerceIn(1, 6)
+            } else {
+                addError(cmdTok, "Expected RxC after 'grid'", "Example: grid 2x2")
+                rows = 2; cols = 2
+            }
+        }
+        val props = mutableMapOf<String, String>()
+        while (!isLineEnd()) {
+            parsePropertyInto(props)
+        }
+        skipToNewline()
+
+        val items = mutableListOf<StatementAst>()
+        if (match(TokenKind.INDENT) != null) {
+            while (!isAtEnd() && peek().kind != TokenKind.DEDENT) {
+                if (peek().kind == TokenKind.NEWLINE) {
+                    advance()
+                    continue
+                }
+                if (peek().kind == TokenKind.AT_DIRECTIVE) break
+                parseStatement()?.let { items.add(it) }
+            }
+            match(TokenKind.DEDENT)
+        }
+        return CommandAst.LayoutBlock(kind, rows, cols, props, items)
+    }
+
+    private fun parseTargetRef(): TargetRef? {
+        val idTok = match(TokenKind.IDENT) ?: return null
+        var subField: String? = null
+        var index: Int? = null
+        if (match(TokenKind.DOT) != null) {
+            subField = match(TokenKind.IDENT)?.lexeme
+            if (match(TokenKind.LBRACKET) != null) {
+                index = match(TokenKind.NUMBER)?.lexeme?.toIntOrNull()
+                match(TokenKind.RBRACKET)
+            }
+        }
+        return TargetRef(idTok.lexeme, subField, index)
+    }
+
+    private fun parsePointOrSlot(): PointExpr? {
+        if (peek().kind == TokenKind.IDENT && peek().lexeme.equals("slot", ignoreCase = true)) {
+            advance()
+            val slotIdx = match(TokenKind.NUMBER)?.lexeme?.toFloatOrNull() ?: 0f
+            return PointExpr(CoordExpr(slotIdx, false), CoordExpr(-1f, false), null)
+        }
+        return parsePointOrNull()
+    }
+
+    private fun parsePointOrNull(): PointExpr? {
+        val lParen = match(TokenKind.LPAREN) ?: run {
+            addError(peek(), "Expected '(x, y)' coordinates")
+            return null
+        }
+        val x = parseCoordExpr() ?: CoordExpr(0f, false)
+        match(TokenKind.COMMA)
+        val y = parseCoordExpr() ?: CoordExpr(0f, false)
+        val rParen = match(TokenKind.RPAREN)
+        val endOffset = rParen?.endOffset ?: previous().endOffset
+        return PointExpr(x, y, SourceSpan(lParen.line, lParen.startOffset, endOffset))
+    }
+
+    private fun parseCoordExpr(): CoordExpr? {
+        val t = peek()
+        return when (t.kind) {
+            TokenKind.PERCENT -> {
+                advance()
+                CoordExpr(t.lexeme.removeSuffix("%").toFloatOrNull() ?: 50f, isPercent = true)
+            }
+            TokenKind.NUMBER -> {
+                advance()
+                CoordExpr(t.lexeme.toFloatOrNull() ?: 0f, isPercent = false)
+            }
+            else -> null
+        }
+    }
+
+    private fun parseDurationOrDefault(defaultNs: Long): Long {
+        val t = peek()
+        return when (t.kind) {
+            TokenKind.DURATION -> {
+                advance()
+                DslLexer.parseDurationNs(t.lexeme) ?: defaultNs
+            }
+            TokenKind.NUMBER -> {
+                advance()
+                val secs = t.lexeme.toDoubleOrNull() ?: return defaultNs
+                (secs * 1_000_000_000.0).toLong().coerceAtLeast(0L)
+            }
+            else -> defaultNs
+        }
+    }
+
+    private fun parsePropertyInto(props: MutableMap<String, String>) {
+        val keyTok = peek()
+        if (keyTok.kind != TokenKind.IDENT) {
+            advance()
+            return
+        }
+        advance()
+        if (match(TokenKind.COLON) == null) return
+        if (peek().kind == TokenKind.LPAREN) {
+            val pt = parsePointOrNull()
+            if (pt != null) {
+                val xs = if (pt.x.isPercent) "${pt.x.value}%" else "${pt.x.value}"
+                val ys = if (pt.y.isPercent) "${pt.y.value}%" else "${pt.y.value}"
+                props[keyTok.lexeme.lowercase()] = "$xs,$ys"
+            }
+        } else {
+            val v = consumeValueToken()
+            if (v != null) props[keyTok.lexeme.lowercase()] = v
+        }
+    }
+
+    private fun consumeValueToken(): String? {
+        val t = peek()
+        return when (t.kind) {
+            TokenKind.STRING, TokenKind.IDENT, TokenKind.NUMBER, TokenKind.COLOR,
+            TokenKind.DURATION, TokenKind.PERCENT, TokenKind.SIZE_DIM -> {
+                advance().lexeme
+            }
+            else -> null
+        }
+    }
+
+    private fun isLineEnd(): Boolean {
+        val k = peek().kind
+        return k == TokenKind.NEWLINE || k == TokenKind.DEDENT || k == TokenKind.EOF
+    }
+
+    private fun skipToNewline() {
+        while (!isAtEnd() && peek().kind != TokenKind.NEWLINE && peek().kind != TokenKind.DEDENT) {
+            advance()
+        }
+        if (peek().kind == TokenKind.NEWLINE) advance()
+    }
+
+    private fun addError(tok: Token, message: String, hint: String? = null) {
+        diagnostics.add(Diagnostic(tok.line, tok.colStart, tok.colEnd, message, hint, DiagnosticSeverity.ERROR))
+    }
+
+    private fun addWarning(tok: Token, message: String, hint: String? = null) {
+        diagnostics.add(Diagnostic(tok.line, tok.colStart, tok.colEnd, message, hint, DiagnosticSeverity.WARNING))
+    }
+
+    private fun match(kind: TokenKind): Token? {
+        if (peek().kind == kind) return advance()
+        return null
+    }
+
+    private fun peek(): Token = tokens.getOrElse(idx) { tokens.last() }
+    private fun previous(): Token = tokens.getOrElse((idx - 1).coerceAtLeast(0)) { tokens.first() }
+    private fun advance(): Token {
+        val t = peek()
+        if (!isAtEnd()) idx++
+        return t
+    }
+    private fun isAtEnd(): Boolean = peek().kind == TokenKind.EOF
+}

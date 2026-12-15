@@ -1,0 +1,674 @@
+package com.example.dsl
+
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+data class ThemeDefaults(
+    val bgArgb: Int,
+    val inkArgb: Int,
+    val accentArgb: Int,
+    val secondaryArgb: Int
+)
+
+object DslCompiler {
+
+    fun compile(
+        source: String,
+        defaultCursorOverride: CursorStyle? = null,
+        voiceDurationProvider: VoiceDurationProvider = DeterministicVoiceEstimator
+    ): CompiledTimeline {
+        val (tokens, lexDiagnostics) = DslLexer.tokenize(source)
+        val (ast, parseDiagnostics) = DslParser(tokens, lexDiagnostics).parse()
+        val diagnostics = parseDiagnostics.toMutableList()
+
+        val logicalW = ast.canvasWidth
+        val logicalH = ast.canvasHeight
+        val theme = resolveTheme(ast.themeName)
+        val scriptDefaultHand = ast.defaultHand ?: defaultCursorOverride ?: CursorStyle.MARKER
+
+        val scenesIr = mutableListOf<SceneIR>()
+        val ops = mutableListOf<TimelineOp>()
+        val anchors = mutableMapOf<String, AnchorBounds>()
+
+        var timelineCursorNs = 0L
+        var opCounter = 0
+        var hasEstimatedVoice = false
+
+        val sceneList = if (ast.scenes.isEmpty()) {
+            listOf(SceneAst(id = "scene_1", line = 1, props = emptyMap(), statements = emptyList()))
+        } else {
+            ast.scenes
+        }
+
+        sceneList.forEachIndexed { sceneIndex, scene ->
+            val sceneStartNs = timelineCursorNs
+            val bgColor = parseColorOrDefault(scene.props["bg"], theme.bgArgb)
+            val sceneHand = scene.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: scriptDefaultHand
+            val voiceText = scene.props["voice"]?.takeIf { it.isNotBlank() }
+            val musicPath = scene.props["music"]?.takeIf { it.isNotBlank() }
+
+            var sceneLocalCursorNs = 0L
+            var prevLocalStartNs = 0L
+            var transitionKind = TransitionKind.NONE
+            var transitionDurationNs = 0L
+            var zCounter = 1
+
+            fun computeStartLocal(timing: TimingPrefix): Long = when (timing) {
+                is TimingPrefix.Sequential -> sceneLocalCursorNs
+                is TimingPrefix.ParallelOffset -> (prevLocalStartNs + timing.offsetNs).coerceAtLeast(0L)
+                is TimingPrefix.Absolute -> timing.timeNs.coerceAtLeast(0L)
+            }
+
+            fun emitOp(
+                stmt: StatementAst,
+                cmd: CommandAst,
+                slotBounds: AnchorBounds? = null,
+                explicitTimingStart: Long? = null
+            ) {
+                val localStart = explicitTimingStart ?: computeStartLocal(stmt.timing)
+                val absStart = sceneStartNs + localStart
+
+                when (cmd) {
+                    is CommandAst.Wait -> {
+                        val endLocal = localStart + cmd.durationNs
+                        prevLocalStartNs = localStart
+                        sceneLocalCursorNs = max(sceneLocalCursorNs, endLocal)
+                    }
+                    is CommandAst.Transition -> {
+                        transitionKind = cmd.kind
+                        transitionDurationNs = cmd.durationNs
+                        prevLocalStartNs = localStart
+                        sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + cmd.durationNs)
+                    }
+                    is CommandAst.LayoutBlock -> {
+                        val gap = cmd.props["gap"]?.toFloatOrNull() ?: 48f
+                        val margin = cmd.props["margin"]?.toFloatOrNull() ?: 110f
+                        val count = cmd.items.size.coerceAtLeast(1)
+                        val (cols, rows) = when (cmd.kind) {
+                            LayoutKind.ROW -> count to 1
+                            LayoutKind.COL -> 1 to count
+                            LayoutKind.GRID -> cmd.cols to cmd.rows
+                        }
+                        val availW = (logicalW - margin * 2f).coerceAtLeast(200f)
+                        val availH = (logicalH - margin * 2f).coerceAtLeast(200f)
+                        val cellW = ((availW - gap * (cols - 1)) / cols).coerceAtLeast(80f)
+                        val cellH = ((availH - gap * (rows - 1)) / rows).coerceAtLeast(80f)
+
+                        cmd.items.forEachIndexed { idx, item ->
+                            val r = idx / cols
+                            val c = idx % cols
+                            val cx = margin + c * (cellW + gap) + cellW / 2f
+                            val cy = margin + r * (cellH + gap) + cellH / 2f
+                            val bounds = AnchorBounds(cx, cy, cellW * 0.85f, cellH * 0.85f)
+                            val itemStart = if (idx == 0) localStart else when (item.timing) {
+                                is TimingPrefix.ParallelOffset -> (prevLocalStartNs + item.timing.offsetNs).coerceAtLeast(0L)
+                                is TimingPrefix.Absolute -> item.timing.timeNs
+                                is TimingPrefix.Sequential -> sceneLocalCursorNs
+                            }
+                            emitOp(item, item.command, bounds, itemStart)
+                        }
+                    }
+                    is CommandAst.Draw -> {
+                        val opId = stmt.idTag ?: "op_${++opCounter}"
+                        val scale = cmd.props["scale"]?.toFloatOrNull()?.coerceIn(0.2f, 5f) ?: 1.0f
+                        val baseSize = (minOf(logicalW, logicalH) * 0.24f) * scale
+                        val (cx, cy) = resolvePoint(
+                            cmd.position,
+                            logicalW,
+                            logicalH,
+                            slotBounds?.cx ?: (logicalW / 2f),
+                            slotBounds?.cy ?: (logicalH / 2f)
+                        )
+                        val clamped = clampPoint(cx, cy, logicalW, logicalH, 60f)
+                        val sizePair = parseSizePair(cmd.props["size"])
+                        val w = sizePair?.first ?: (slotBounds?.width ?: baseSize)
+                        val h = sizePair?.second ?: (slotBounds?.height ?: baseSize)
+                        val bounds = AnchorBounds(clamped.first, clamped.second, w, h)
+                        anchors[opId] = bounds
+
+                        val dur = cmd.durationNs.coerceAtLeast(100_000_000L)
+                        val absEnd = absStart + dur
+                        val hand = cmd.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: sceneHand
+                        val color = parseColorOrDefault(cmd.props["color"], theme.inkArgb)
+                        val strokeW = cmd.props["stroke"]?.toFloatOrNull()?.coerceIn(1f, 32f) ?: 6f
+                        val natural = cmd.props["order"]?.equals("natural", ignoreCase = true) ?: true
+                        val fillMode = SvgFillMode.fromDsl(cmd.props["outline"])
+                        val easing = EasingType.fromDsl(cmd.props["ease"])
+
+                        ops.add(
+                            TimelineOp(
+                                opId = opId,
+                                sceneIndex = sceneIndex,
+                                startNs = absStart,
+                                endNs = absEnd,
+                                zIndex = zCounter++,
+                                easing = easing,
+                                bounds = bounds,
+                                line = stmt.line,
+                                sourceSpan = stmt.lineSpan,
+                                positionSpan = cmd.position?.span ?: cmd.atKeywordSpan,
+                                hasExplicitPosition = cmd.position != null,
+                                payload = OpPayload.DrawSvg(
+                                    asset = cmd.asset,
+                                    label = cmd.label,
+                                    colorArgb = color,
+                                    strokeWidth = strokeW,
+                                    scale = scale,
+                                    hand = hand,
+                                    naturalOrder = natural,
+                                    fillMode = fillMode
+                                )
+                            )
+                        )
+                        prevLocalStartNs = localStart
+                        sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
+                    }
+                    is CommandAst.Chart -> {
+                        val opId = stmt.idTag ?: "chart_${++opCounter}"
+                        val sizePair = parseSizePair(cmd.props["size"])
+                        val w = sizePair?.first ?: (slotBounds?.width ?: (logicalW * 0.42f))
+                        val h = sizePair?.second ?: (slotBounds?.height ?: (logicalH * 0.44f))
+                        val (cx, cy) = resolvePoint(
+                            cmd.position,
+                            logicalW,
+                            logicalH,
+                            slotBounds?.cx ?: (logicalW * 0.56f),
+                            slotBounds?.cy ?: (logicalH * 0.52f)
+                        )
+                        val subAnchors = computeChartSubAnchors(cmd.kind, cmd.entries, cx, cy, w, h)
+                        val bounds = AnchorBounds(cx, cy, w, h, subAnchors)
+                        anchors[opId] = bounds
+
+                        val dur = cmd.durationNs.coerceAtLeast(150_000_000L)
+                        val color = parseColorOrDefault(cmd.props["color"], theme.accentArgb)
+                        val accent = parseColorOrDefault(cmd.props["accent"], theme.secondaryArgb)
+                        val hand = cmd.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: sceneHand
+                        val easing = EasingType.fromDsl(cmd.props["ease"])
+
+                        ops.add(
+                            TimelineOp(
+                                opId = opId,
+                                sceneIndex = sceneIndex,
+                                startNs = absStart,
+                                endNs = absStart + dur,
+                                zIndex = zCounter++,
+                                easing = easing,
+                                bounds = bounds,
+                                line = stmt.line,
+                                sourceSpan = stmt.lineSpan,
+                                positionSpan = cmd.position?.span ?: cmd.atKeywordSpan,
+                                hasExplicitPosition = cmd.position != null,
+                                payload = OpPayload.Chart(
+                                    kind = cmd.kind,
+                                    entries = cmd.entries,
+                                    colorArgb = color,
+                                    accentArgb = accent,
+                                    textColorArgb = theme.inkArgb,
+                                    title = cmd.props["title"],
+                                    hand = hand
+                                )
+                            )
+                        )
+                        prevLocalStartNs = localStart
+                        sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
+                    }
+                    is CommandAst.Counter -> {
+                        val opId = stmt.idTag ?: "counter_${++opCounter}"
+                        val (cx, cy) = resolvePoint(
+                            cmd.position,
+                            logicalW,
+                            logicalH,
+                            slotBounds?.cx ?: (logicalW / 2f),
+                            slotBounds?.cy ?: (logicalH / 2f)
+                        )
+                        val fontSize = cmd.props["size"]?.toFloatOrNull()?.coerceIn(24f, 240f) ?: 92f
+                        val bounds = AnchorBounds(cx, cy, slotBounds?.width ?: 420f, slotBounds?.height ?: 160f)
+                        anchors[opId] = bounds
+
+                        val dur = cmd.durationNs.coerceAtLeast(150_000_000L)
+                        val color = parseColorOrDefault(cmd.props["color"], theme.accentArgb)
+                        val decimals = cmd.props["decimals"]?.toIntOrNull()?.coerceIn(0, 4)
+                            ?: if (cmd.toValue % 1f != 0f || cmd.fromValue % 1f != 0f) 1 else 0
+                        val prefix = cmd.props["prefix"] ?: ""
+                        val suffix = cmd.props["suffix"] ?: ""
+
+                        ops.add(
+                            TimelineOp(
+                                opId = opId,
+                                sceneIndex = sceneIndex,
+                                startNs = absStart,
+                                endNs = absStart + dur,
+                                zIndex = zCounter++,
+                                easing = EasingType.fromDsl(cmd.props["ease"]),
+                                bounds = bounds,
+                                line = stmt.line,
+                                sourceSpan = stmt.lineSpan,
+                                positionSpan = cmd.position?.span ?: cmd.atKeywordSpan,
+                                hasExplicitPosition = cmd.position != null,
+                                payload = OpPayload.Counter(
+                                    fromValue = cmd.fromValue,
+                                    toValue = cmd.toValue,
+                                    label = cmd.label,
+                                    prefix = prefix,
+                                    suffix = suffix,
+                                    decimals = decimals,
+                                    colorArgb = color,
+                                    fontSize = fontSize
+                                )
+                            )
+                        )
+                        prevLocalStartNs = localStart
+                        sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
+                    }
+                    is CommandAst.Text -> {
+                        val opId = stmt.idTag ?: "text_${++opCounter}"
+                        val (cx, cy) = resolvePoint(
+                            cmd.position,
+                            logicalW,
+                            logicalH,
+                            slotBounds?.cx ?: (logicalW / 2f),
+                            slotBounds?.cy ?: (logicalH * 0.16f)
+                        )
+                        val fontSize = cmd.props["size"]?.toFloatOrNull()?.coerceIn(18f, 180f) ?: 56f
+                        val maxW = cmd.props["width"]?.toFloatOrNull() ?: (slotBounds?.width ?: (logicalW * 0.8f))
+                        val bounds = AnchorBounds(cx, cy, maxW, fontSize * 2.2f)
+                        anchors[opId] = bounds
+
+                        val dur = cmd.durationNs.coerceAtLeast(120_000_000L)
+                        val color = parseColorOrDefault(cmd.props["color"], theme.inkArgb)
+                        val highlight = parseColorOrDefault(cmd.props["bg"], 0x66FFE066)
+                        val style = TextAnimStyle.fromDsl(cmd.props["style"])
+                        val alignCenter = cmd.props["align"]?.lowercase() != "left"
+
+                        ops.add(
+                            TimelineOp(
+                                opId = opId,
+                                sceneIndex = sceneIndex,
+                                startNs = absStart,
+                                endNs = absStart + dur,
+                                zIndex = zCounter++,
+                                easing = EasingType.fromDsl(cmd.props["ease"]),
+                                bounds = bounds,
+                                line = stmt.line,
+                                sourceSpan = stmt.lineSpan,
+                                positionSpan = cmd.position?.span ?: cmd.atKeywordSpan,
+                                hasExplicitPosition = cmd.position != null,
+                                payload = OpPayload.Text(
+                                    content = cmd.content,
+                                    colorArgb = color,
+                                    highlightArgb = highlight,
+                                    fontSize = fontSize,
+                                    style = style,
+                                    alignCenter = alignCenter,
+                                    maxWidth = maxW
+                                )
+                            )
+                        )
+                        prevLocalStartNs = localStart
+                        sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
+                    }
+                    is CommandAst.Callout -> {
+                        val opId = stmt.idTag ?: "callout_${++opCounter}"
+                        val targetAnchor = resolveTargetAnchor(cmd.target, anchors, diagnostics, stmt.line)
+                        val offsetPair = parseSizePair(cmd.props["offset"]) ?: (0f to -140f)
+                        val toX = targetAnchor.cx
+                        val toY = targetAnchor.cy - (targetAnchor.height * 0.35f)
+                        val fromX = (toX + offsetPair.first).coerceIn(120f, logicalW - 120f)
+                        val fromY = (toY + offsetPair.second).coerceIn(80f, logicalH - 80f)
+                        val bounds = AnchorBounds(fromX, fromY, 260f, 80f)
+                        anchors[opId] = bounds
+
+                        val dur = cmd.durationNs.coerceAtLeast(150_000_000L)
+                        val color = parseColorOrDefault(cmd.props["color"], theme.secondaryArgb)
+                        val hand = cmd.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: sceneHand
+
+                        ops.add(
+                            TimelineOp(
+                                opId = opId,
+                                sceneIndex = sceneIndex,
+                                startNs = absStart,
+                                endNs = absStart + dur,
+                                zIndex = zCounter++,
+                                easing = EasingType.CUBIC_OUT,
+                                bounds = bounds,
+                                line = stmt.line,
+                                sourceSpan = stmt.lineSpan,
+                                positionSpan = null,
+                                hasExplicitPosition = false,
+                                payload = OpPayload.Callout(
+                                    content = cmd.content,
+                                    fromX = fromX,
+                                    fromY = fromY,
+                                    toX = toX,
+                                    toY = toY,
+                                    colorArgb = color,
+                                    hand = hand
+                                )
+                            )
+                        )
+                        prevLocalStartNs = localStart
+                        sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
+                    }
+                    is CommandAst.Connect -> {
+                        val opId = stmt.idTag ?: "conn_${++opCounter}"
+                        val a = resolveTargetAnchor(cmd.fromTarget, anchors, diagnostics, stmt.line)
+                        val b = resolveTargetAnchor(cmd.toTarget, anchors, diagnostics, stmt.line)
+                        val bounds = AnchorBounds((a.cx + b.cx) / 2f, (a.cy + b.cy) / 2f, kotlin.math.abs(b.cx - a.cx), kotlin.math.abs(b.cy - a.cy))
+                        val dur = cmd.durationNs.coerceAtLeast(150_000_000L)
+                        val color = parseColorOrDefault(cmd.props["color"], theme.inkArgb)
+                        val curved = cmd.props["style"]?.lowercase() != "straight"
+                        val dashed = cmd.props["dashed"]?.equals("true", ignoreCase = true) ?: false
+                        val hand = cmd.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: sceneHand
+
+                        ops.add(
+                            TimelineOp(
+                                opId = opId,
+                                sceneIndex = sceneIndex,
+                                startNs = absStart,
+                                endNs = absStart + dur,
+                                zIndex = zCounter++,
+                                easing = EasingType.CUBIC_IN_OUT,
+                                bounds = bounds,
+                                line = stmt.line,
+                                sourceSpan = stmt.lineSpan,
+                                positionSpan = null,
+                                hasExplicitPosition = false,
+                                payload = OpPayload.Connect(
+                                    fromX = a.cx,
+                                    fromY = a.cy,
+                                    toX = b.cx,
+                                    toY = b.cy,
+                                    colorArgb = color,
+                                    curved = curved,
+                                    dashed = dashed,
+                                    hand = hand
+                                )
+                            )
+                        )
+                        prevLocalStartNs = localStart
+                        sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
+                    }
+                    is CommandAst.Erase -> {
+                        val opId = stmt.idTag ?: "erase_${++opCounter}"
+                        val dur = cmd.durationNs.coerceAtLeast(120_000_000L)
+                        ops.add(
+                            TimelineOp(
+                                opId = opId,
+                                sceneIndex = sceneIndex,
+                                startNs = absStart,
+                                endNs = absStart + dur,
+                                zIndex = zCounter++,
+                                easing = EasingType.LINEAR,
+                                bounds = AnchorBounds(logicalW / 2f, logicalH / 2f, logicalW.toFloat(), logicalH.toFloat()),
+                                line = stmt.line,
+                                sourceSpan = stmt.lineSpan,
+                                positionSpan = null,
+                                hasExplicitPosition = false,
+                                payload = OpPayload.Erase(
+                                    targetOpId = cmd.target?.id,
+                                    eraseAll = cmd.eraseAll
+                                )
+                            )
+                        )
+                        prevLocalStartNs = localStart
+                        sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
+                    }
+                    is CommandAst.Camera -> {
+                        val opId = stmt.idTag ?: "cam_${++opCounter}"
+                        val targetAnchor = cmd.target?.let { resolveTargetAnchor(it, anchors, diagnostics, stmt.line) }
+                        val (panX, panY) = when {
+                            cmd.pan != null -> resolvePoint(cmd.pan, logicalW, logicalH, logicalW / 2f, logicalH / 2f)
+                            targetAnchor != null -> targetAnchor.cx to targetAnchor.cy
+                            else -> (logicalW / 2f) to (logicalH / 2f)
+                        }
+                        val zoom = (cmd.zoom ?: if (targetAnchor != null) 1.35f else 1.0f).coerceIn(0.4f, 4.0f)
+                        val dur = cmd.durationNs.coerceAtLeast(150_000_000L)
+                        ops.add(
+                            TimelineOp(
+                                opId = opId,
+                                sceneIndex = sceneIndex,
+                                startNs = absStart,
+                                endNs = absStart + dur,
+                                zIndex = zCounter++,
+                                easing = cmd.easing,
+                                bounds = AnchorBounds(panX, panY, logicalW / zoom, logicalH / zoom),
+                                line = stmt.line,
+                                sourceSpan = stmt.lineSpan,
+                                positionSpan = null,
+                                hasExplicitPosition = false,
+                                payload = OpPayload.Camera(
+                                    targetZoom = zoom,
+                                    targetPanX = panX,
+                                    targetPanY = panY
+                                )
+                            )
+                        )
+                        prevLocalStartNs = localStart
+                        sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
+                    }
+                }
+            }
+
+            scene.statements.forEach { stmt -> emitOp(stmt, stmt.command) }
+
+            // Voice timing check & auto_pad
+            var voiceDurNs = 0L
+            var voiceEstimated = false
+            if (voiceText != null) {
+                val res = voiceDurationProvider.durationFor(VoiceKey(scene.id, voiceText))
+                voiceDurNs = res.durationNs
+                voiceEstimated = res.estimated
+                if (res.estimated) hasEstimatedVoice = true
+            }
+            val minSceneDurationNs = maxOf(sceneLocalCursorNs, voiceDurNs, 1_000_000_000L)
+            val sceneEndNs = sceneStartNs + minSceneDurationNs
+
+            scenesIr.add(
+                SceneIR(
+                    index = sceneIndex,
+                    id = scene.id,
+                    startNs = sceneStartNs,
+                    endNs = sceneEndNs,
+                    bgColorArgb = bgColor,
+                    defaultHand = sceneHand,
+                    voiceText = voiceText,
+                    voiceEstimated = voiceEstimated,
+                    voiceDurationNs = voiceDurNs,
+                    musicPath = musicPath,
+                    transitionKind = transitionKind,
+                    transitionDurationNs = transitionDurationNs
+                )
+            )
+            timelineCursorNs = sceneEndNs
+        }
+
+        val sortedOps = ops.sortedWith(compareBy<TimelineOp> { it.startNs }.thenBy { it.zIndex })
+        return CompiledTimeline(
+            logicalWidth = logicalW,
+            logicalHeight = logicalH,
+            fps = ast.fps,
+            themeName = ast.themeName,
+            totalDurationNs = maxOf(timelineCursorNs, 1_000_000_000L),
+            scenes = scenesIr,
+            ops = sortedOps,
+            diagnostics = diagnostics,
+            hasEstimatedVoice = hasEstimatedVoice
+        )
+    }
+
+    /** Patches an op's `at (x, y)` coordinates directly back into the DSL script via AST SourceSpan. */
+    fun patchPositionInScript(script: String, op: TimelineOp, newX: Float, newY: Float): String {
+        val ix = newX.roundToInt()
+        val iy = newY.roundToInt()
+        val posSpan = op.positionSpan
+        if (op.hasExplicitPosition && posSpan != null &&
+            posSpan.startOffset in 0..script.length &&
+            posSpan.endOffset in posSpan.startOffset..script.length
+        ) {
+            val replacement = if (script.substring(posSpan.startOffset, posSpan.endOffset).startsWith("at", ignoreCase = true)) {
+                "at ($ix, $iy)"
+            } else {
+                "($ix, $iy)"
+            }
+            return script.substring(0, posSpan.startOffset) + replacement + script.substring(posSpan.endOffset)
+        }
+        val lineSpan = op.sourceSpan
+        if (lineSpan.endOffset in 0..script.length) {
+            return script.substring(0, lineSpan.endOffset) + " at ($ix, $iy)" + script.substring(lineSpan.endOffset)
+        }
+        return script
+    }
+
+    private fun resolveTargetAnchor(
+        ref: TargetRef,
+        anchors: Map<String, AnchorBounds>,
+        diagnostics: MutableList<Diagnostic>,
+        line: Int
+    ): AnchorBounds {
+        val base = anchors[ref.id]
+        if (base == null) {
+            diagnostics.add(
+                Diagnostic(
+                    line = line,
+                    colStart = 1,
+                    colEnd = 10,
+                    message = "Reference '#id:${ref.id}' not found yet",
+                    hint = "Add #id:${ref.id} to an earlier element in the script",
+                    severity = DiagnosticSeverity.WARNING
+                )
+            )
+            return AnchorBounds(960f, 540f, 120f, 120f)
+        }
+        val subIdx = ref.index
+        if (subIdx != null && base.subAnchors.isNotEmpty()) {
+            return base.subAnchors.getOrElse(subIdx.coerceIn(0, base.subAnchors.lastIndex)) { base }
+        }
+        return base
+    }
+
+    private fun computeChartSubAnchors(
+        kind: ChartKind,
+        entries: List<ChartEntry>,
+        cx: Float,
+        cy: Float,
+        w: Float,
+        h: Float
+    ): List<AnchorBounds> {
+        if (entries.isEmpty()) return emptyList()
+        val maxVal = (entries.maxOfOrNull { it.value } ?: 1f).coerceAtLeast(0.001f)
+        val left = cx - w / 2f
+        val bottom = cy + h / 2f
+        val top = cy - h / 2f
+
+        return when (kind) {
+            ChartKind.BAR, ChartKind.LINE, ChartKind.AREA -> {
+                val step = w / entries.size
+                entries.mapIndexed { i, e ->
+                    val ratio = (e.value / maxVal).coerceIn(0f, 1f)
+                    val barH = (h * 0.78f) * ratio
+                    val barCx = left + step * i + step / 2f
+                    val barTopY = bottom - (h * 0.12f) - barH
+                    AnchorBounds(barCx, barTopY + barH / 2f, step * 0.65f, barH)
+                }
+            }
+            ChartKind.HBAR -> {
+                val step = (h * 0.85f) / entries.size
+                entries.mapIndexed { i, e ->
+                    val ratio = (e.value / maxVal).coerceIn(0f, 1f)
+                    val barW = (w * 0.65f) * ratio
+                    val barCy = top + (h * 0.1f) + step * i + step / 2f
+                    AnchorBounds(left + (w * 0.25f) + barW, barCy, barW, step * 0.6f)
+                }
+            }
+            ChartKind.DONUT, ChartKind.PIE -> {
+                val total = entries.sumOf { it.value.toDouble() }.toFloat().coerceAtLeast(0.001f)
+                val r = minOf(w, h) * 0.34f
+                var angleDeg = -90f
+                entries.map { e ->
+                    val sweep = (e.value / total) * 360f
+                    val midRad = Math.toRadians((angleDeg + sweep / 2f).toDouble())
+                    angleDeg += sweep
+                    AnchorBounds(
+                        cx + (kotlin.math.cos(midRad) * r).toFloat(),
+                        cy + (kotlin.math.sin(midRad) * r).toFloat(),
+                        48f,
+                        48f
+                    )
+                }
+            }
+            ChartKind.TABLE -> {
+                val rowH = h / (entries.size + 1)
+                entries.mapIndexed { i, _ ->
+                    AnchorBounds(cx, top + rowH * (i + 1.5f), w * 0.9f, rowH)
+                }
+            }
+        }
+    }
+
+    private fun resolvePoint(
+        point: PointExpr?,
+        w: Int,
+        h: Int,
+        defaultX: Float,
+        defaultY: Float
+    ): Pair<Float, Float> {
+        if (point == null) return defaultX to defaultY
+        val rx = if (point.x.isPercent) (point.x.value / 100f) * w else point.x.value
+        val ry = if (point.y.isPercent) (point.y.value / 100f) * h else point.y.value
+        return rx to ry
+    }
+
+    private fun clampPoint(x: Float, y: Float, w: Int, h: Int, margin: Float): Pair<Float, Float> =
+        x.coerceIn(margin, (w - margin).coerceAtLeast(margin)) to
+            y.coerceIn(margin, (h - margin).coerceAtLeast(margin))
+
+    private fun parseSizePair(raw: String?): Pair<Float, Float>? {
+        if (raw.isNullOrBlank()) return null
+        val parts = raw.split(",")
+        if (parts.size != 2) return null
+        val a = parts[0].removeSuffix("%").toFloatOrNull() ?: return null
+        val b = parts[1].removeSuffix("%").toFloatOrNull() ?: return null
+        return a to b
+    }
+
+    fun parseColorOrDefault(raw: String?, fallback: Int): Int {
+        if (raw.isNullOrBlank()) return fallback
+        val hex = raw.trim().removePrefix("#")
+        return try {
+            when (hex.length) {
+                3 -> {
+                    val r = hex[0].digitToInt(16) * 17
+                    val g = hex[1].digitToInt(16) * 17
+                    val b = hex[2].digitToInt(16) * 17
+                    (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                }
+                6 -> (0xFF000000L or hex.toLong(16)).toInt()
+                8 -> hex.toLong(16).toInt()
+                else -> fallback
+            }
+        } catch (_: Exception) {
+            fallback
+        }
+    }
+
+    private fun resolveTheme(name: String): ThemeDefaults = when (name.lowercase()) {
+        "dark_slate", "blueprint" -> ThemeDefaults(
+            bgArgb = 0xFF0F172A.toInt(),
+            inkArgb = 0xFFF8FAFC.toInt(),
+            accentArgb = 0xFF38BDF8.toInt(),
+            secondaryArgb = 0xFFFB7185.toInt()
+        )
+        "warm_paper" -> ThemeDefaults(
+            bgArgb = 0xFFFBF7EE.toInt(),
+            inkArgb = 0xFF1F2421.toInt(),
+            accentArgb = 0xFF2B6CB0.toInt(),
+            secondaryArgb = 0xFFD97706.toInt()
+        )
+        else -> ThemeDefaults(
+            bgArgb = 0xFFFAFAFA.toInt(),
+            inkArgb = 0xFF181C24.toInt(),
+            accentArgb = 0xFF3B5BDB.toInt(),
+            secondaryArgb = 0xFFE03131.toInt()
+        )
+    }
+}

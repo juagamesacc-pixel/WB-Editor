@@ -1,0 +1,59 @@
+# Gradle & Kotlin caches / build outputs
+.gradle/
+*/.gradle/
+.kotlin/
+build/
+*/build/
+app/build/
+out/
+bin/
+gen/
+captures/
+.build-outputs/
+
+# Android packages & compiled binaries
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+
+# Native / NDK build directories
+.externalNativeBuild/
+.cxx/
+
+# IDE / IntelliJ / Android Studio files
+*.iml
+*.ipr
+*.iws
+.idea/
+
+# Local config, secrets & signing keystores (keep .env.example)
+local.properties
+/local.properties
+.env
+.env.*
+!.env.example
+*.jks
+*.keystore
+debug.keystore
+debug.keystore.base64
+
+# Logs, heap dumps, backups & OS metadata
+*.log
+*.hprof
+hs_err_pid*
+replay_pid*
+*.tmp
+*.bak
+*~
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# AI Studio workspace & preview artifacts
+.aistudio/
+.android-preview/
+public/assets/aistudio/

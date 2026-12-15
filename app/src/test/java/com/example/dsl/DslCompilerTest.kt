@@ -1,0 +1,123 @@
+package com.example.dsl
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.random.Random
+
+class DslCompilerTest {
+
+    @Test
+    fun `canonical script compiles with exact nanosecond timing and sub-anchors`() {
+        val script = """
+            @canvas 1920x1080
+            @fps 30
+            @theme whiteboard_modern
+
+            @scene q3_growth | bg:#FAFAFA | voice:"Retention quadrupled after our mobile rewrite."
+              #id:hero draw icon:rocket at (380, 540) scale:1.4 in 1.4s hand:marker
+              +0.3s #id:bars chart bar [Jul:20, Aug:45, Sep:82] at (1220, 540) size:(760, 480) in 1.5s
+              callout "4.1x Jump!" to bars.item[2] color:#E63946 in 0.6s
+              camera zoom:1.25 to bars.item[2] in 0.8s ease:cubic_out
+              wait 0.6s
+              transition wipe_left in 0.5s
+        """.trimIndent()
+
+        val timeline = DslCompiler.compile(script)
+        assertEquals(1920, timeline.logicalWidth)
+        assertEquals(1080, timeline.logicalHeight)
+        assertEquals(30, timeline.fps)
+        assertEquals(1, timeline.scenes.size)
+        assertTrue(timeline.diagnostics.none { it.severity == DiagnosticSeverity.ERROR })
+
+        val hero = timeline.ops.first { it.opId == "hero" }
+        val bars = timeline.ops.first { it.opId == "bars" }
+        assertEquals(0L, hero.startNs)
+        assertEquals(1_400_000_000L, hero.endNs)
+        // +0.3s overlaps previous op start (0s + 0.3s = 0.3s)
+        assertEquals(300_000_000L, bars.startNs)
+        assertEquals(1_800_000_000L, bars.endNs)
+        assertEquals(3, bars.bounds.subAnchors.size)
+    }
+
+    @Test
+    fun `layout block grid and row auto-computes non-overlapping slot positions`() {
+        val script = """
+            @canvas 1920x1080
+            @scene s1
+              row gap:40 margin:120
+                #id:a draw icon:server "API" in 0.5s
+                #id:b draw icon:database "DB" in 0.5s
+                #id:c draw icon:shield "Auth" in 0.5s
+        """.trimIndent()
+
+        val timeline = DslCompiler.compile(script)
+        val a = timeline.ops.first { it.opId == "a" }
+        val b = timeline.ops.first { it.opId == "b" }
+        val c = timeline.ops.first { it.opId == "c" }
+        assertTrue(a.bounds.cx < b.bounds.cx)
+        assertTrue(b.bounds.cx < c.bounds.cx)
+    }
+
+    @Test
+    fun `error recovery keeps surrounding valid statements compiling`() {
+        val script = """
+            @canvas 1920x1080
+            @scene s1
+              draw icon:rocket at (400, 500) in 1.0s
+              unknown_broken_cmd foo bar
+              text "Still Works" at (960, 200) in 0.8s
+        """.trimIndent()
+
+        val timeline = DslCompiler.compile(script)
+        assertTrue(timeline.diagnostics.any { it.severity == DiagnosticSeverity.ERROR && it.line == 4 })
+        assertEquals(2, timeline.ops.size)
+    }
+
+    @Test
+    fun `patchPositionInScript updates coordinates via AST SourceSpan`() {
+        val script = """
+            @canvas 1920x1080
+            @scene s1
+              #id:hero draw icon:rocket at (380, 540) in 1.2s
+        """.trimIndent()
+
+        val compiled = DslCompiler.compile(script)
+        val hero = compiled.ops.first { it.opId == "hero" }
+        val updated = DslCompiler.patchPositionInScript(script, hero, 812f, 430f)
+        assertTrue(updated.contains("at (812, 430)"))
+        val recompiled = DslCompiler.compile(updated)
+        val newHero = recompiled.ops.first { it.opId == "hero" }
+        assertEquals(812f, newHero.bounds.cx, 0.5f)
+        assertEquals(430f, newHero.bounds.cy, 0.5f)
+    }
+
+    @Test
+    fun `fuzz parser with 1000 mutated strings never throws uncaught exceptions`() {
+        val rng = Random(42)
+        val fragments = listOf("@canvas 1920x1080", "@scene a | bg:#FFF", "  draw icon:rocket", "  +0.2s", "  chart bar [A:10]", "  #id:x", "\"unterminated", "(50%, 50%)", "row", "  wait 0.5s", "\n", "??!!")
+        repeat(1000) {
+            val len = rng.nextInt(1, 12)
+            val script = buildString {
+                repeat(len) {
+                    append(fragments[rng.nextInt(fragments.size)])
+                    append(if (rng.nextBoolean()) "\n" else " ")
+                }
+            }
+            val compiled = DslCompiler.compile(script)
+            assertNotNull(compiled)
+            assertTrue(compiled.totalDurationNs >= 1_000_000_000L)
+        }
+    }
+
+    @Test
+    fun `all starter templates compile with zero errors`() {
+        for (tpl in LlmPromptSpec.starterTemplates) {
+            val compiled = DslCompiler.compile(tpl.script)
+            val errors = compiled.diagnostics.filter { it.severity == DiagnosticSeverity.ERROR }
+            assertTrue("Template ${tpl.id} had errors: $errors", errors.isEmpty())
+            assertTrue("Template ${tpl.id} should have ops", compiled.ops.isNotEmpty())
+        }
+    }
+}

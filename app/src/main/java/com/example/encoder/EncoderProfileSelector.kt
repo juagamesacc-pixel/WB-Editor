@@ -37,21 +37,25 @@ object EncoderProfileSelector {
         logicalWidth: Int,
         logicalHeight: Int
     ): Pair<Int, Int> {
-        return when {
-            logicalWidth == logicalHeight -> {
-                val side = when (res) {
-                    ExportResolution.HD_720 -> 720
-                    ExportResolution.FHD_1080 -> 1080
-                    ExportResolution.UHD_4K -> 2160
-                }
-                side to side
-            }
-            logicalHeight > logicalWidth -> {
-                // 9:16 portrait
-                res.height16x9 to res.width16x9
-            }
-            else -> res.width16x9 to res.height16x9
+        val safeW = logicalWidth.coerceAtLeast(1)
+        val safeH = logicalHeight.coerceAtLeast(1)
+        val shortTarget = when (res) {
+            ExportResolution.HD_720 -> 720
+            ExportResolution.FHD_1080 -> 1080
+            ExportResolution.UHD_4K -> 2160
         }
+        val maxTarget = res.width16x9
+        val scaleByShort = shortTarget.toDouble() / minOf(safeW, safeH).toDouble()
+        val rawW = safeW * scaleByShort
+        val rawH = safeH * scaleByShort
+        val capScale = if (maxOf(rawW, rawH) > maxTarget.toDouble()) {
+            maxTarget.toDouble() / maxOf(rawW, rawH)
+        } else {
+            1.0
+        }
+        val finalW = (((rawW * capScale).toInt().coerceAtLeast(256) + 1) / 2) * 2
+        val finalH = (((rawH * capScale).toInt().coerceAtLeast(256) + 1) / 2) * 2
+        return finalW to finalH
     }
 
     fun probePreset(

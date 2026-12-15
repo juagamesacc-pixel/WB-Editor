@@ -55,7 +55,7 @@ class McpTunnelForegroundService : Service() {
         val cfg = McpServerController.loadConfig(this)
 
         ensureNotificationChannel()
-        val initNotif = buildNotification("Starting ScribeForge MCP server...")
+        val initNotif = buildNotification(getString(R.string.mcp_notif_starting))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIF_ID, initNotif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
@@ -165,7 +165,7 @@ class McpTunnelForegroundService : Service() {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val ch = NotificationChannel(
                 CHANNEL_ID,
-                "MCP & Cloudflare Tunnel",
+                getString(R.string.mcp_channel_name),
                 NotificationManager.IMPORTANCE_LOW
             )
             nm.createNotificationChannel(ch)
@@ -188,12 +188,12 @@ class McpTunnelForegroundService : Service() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("ScribeForge MCP Server")
+            .setSmallIcon(R.drawable.ic_stat_scribeforge)
+            .setContentTitle(getString(R.string.mcp_notif_title))
             .setContentText(statusLine)
             .setOngoing(true)
             .setContentIntent(openPending)
-            .addAction(0, "Stop", stopPending)
+            .addAction(0, getString(R.string.mcp_action_stop), stopPending)
             .build()
     }
 

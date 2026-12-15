@@ -1,6 +1,7 @@
 package com.example.mcp
 
 import com.example.data.ProjectEntity
+import com.example.dsl.CursorStyle
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -8,6 +9,9 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.BufferedInputStream
+import java.net.Socket
+import java.nio.charset.StandardCharsets
 
 class McpServerTest {
 
@@ -260,7 +264,8 @@ class McpServerTest {
                 width: Int?,
                 height: Int?,
                 showOpBounds: Boolean,
-                format: String
+                format: String,
+                defaultCursor: CursorStyle?
             ): ScreenshotRenderResult = ScreenshotRenderResult(
                 base64Data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
                 mimeType = "image/png",
@@ -432,5 +437,72 @@ class McpServerTest {
         assertNotNull(error)
         assertEquals(-32601L, error!!.longVal("code"))
         assertTrue(error.str("message")?.contains("Method not found") == true)
+    }
+
+    @Test
+    fun `McpHttpServer enforces Bearer auth, chunked body decoding, 413 payload cap, and safe CORS`() {
+        val server = McpHttpServer(createTestRegistry())
+        val port = server.start(
+            McpTunnelConfig(
+                port = 0,
+                allowLanAccess = false,
+                authMode = TunnelAuthMode.TOKEN_AUTH,
+                authToken = "sf_test_token_123",
+                enableCloudflareTunnel = false
+            )
+        )
+        try {
+            // 1. Unauthenticated POST /mcp returns 401
+            val unauthResp = sendRawHttp(
+                port,
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Length: 2\r\n\r\n{}"
+            )
+            assertTrue("Expected 401, got: $unauthResp", unauthResp.startsWith("HTTP/1.1 401"))
+
+            // 2. Chunked POST /mcp with Bearer token decodes body and returns 200
+            val rpcBody = """{"jsonrpc":"2.0","id":7,"method":"initialize"}"""
+            val hexLen = Integer.toHexString(rpcBody.toByteArray(StandardCharsets.UTF_8).size)
+            val chunkedReq = buildString {
+                append("POST /mcp HTTP/1.1\r\n")
+                append("Host: 127.0.0.1:$port\r\n")
+                append("Authorization: Bearer sf_test_token_123\r\n")
+                append("Origin: http://127.0.0.1:3000\r\n")
+                append("Transfer-Encoding: chunked\r\n\r\n")
+                append("$hexLen\r\n$rpcBody\r\n0\r\n\r\n")
+            }
+            val chunkedResp = sendRawHttp(port, chunkedReq)
+            assertTrue("Expected 200, got: $chunkedResp", chunkedResp.startsWith("HTTP/1.1 200"))
+            assertTrue(chunkedResp.contains("Access-Control-Allow-Origin: http://127.0.0.1:3000"))
+            assertFalse(chunkedResp.contains("Access-Control-Allow-Origin: *"))
+            assertTrue(chunkedResp.contains("2024-11-05"))
+
+            // 3. Oversized Content-Length (> 4 MB) returns 413 Payload Too Large
+            val tooBigResp = sendRawHttp(
+                port,
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAuthorization: Bearer sf_test_token_123\r\nContent-Length: 5000000\r\n\r\n"
+            )
+            assertTrue("Expected 413, got: $tooBigResp", tooBigResp.startsWith("HTTP/1.1 413"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    private fun sendRawHttp(port: Int, rawRequest: String): String {
+        Socket("127.0.0.1", port).use { socket ->
+            socket.soTimeout = 5_000
+            socket.getOutputStream().apply {
+                write(rawRequest.toByteArray(StandardCharsets.UTF_8))
+                flush()
+            }
+            val input = BufferedInputStream(socket.getInputStream())
+            val buf = ByteArray(16 * 1024)
+            val total = StringBuilder()
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                total.append(String(buf, 0, n, StandardCharsets.UTF_8))
+            }
+            return total.toString()
+        }
     }
 }

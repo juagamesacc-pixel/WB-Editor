@@ -857,6 +857,11 @@ fun ExportSheet(
                             label = { Text("9:16") }
                         )
                         FilterChip(
+                            selected = compiled.logicalWidth == 1080 && compiled.logicalHeight == 1350,
+                            onClick = { onCanvasSizeChange(1080, 1350) },
+                            label = { Text("4:5") }
+                        )
+                        FilterChip(
                             selected = compiled.logicalWidth == 1080 && compiled.logicalHeight == 1080,
                             onClick = { onCanvasSizeChange(1080, 1080) },
                             label = { Text("1:1") }

@@ -222,8 +222,7 @@ object DslLexer {
                         } else {
                             while (pos < rawEnd && isIdentChar(source[pos])) pos++
                             val lex = source.substring(start, pos)
-                            val kind = if (lex.lowercase() in headerDirectives) TokenKind.AT_DIRECTIVE else TokenKind.AT_DIRECTIVE
-                            tokens.add(Token(kind, lex, lineNum, colStart, pos - lineStartOffset + 1, start, pos))
+                            tokens.add(Token(TokenKind.AT_DIRECTIVE, lex, lineNum, colStart, pos - lineStartOffset + 1, start, pos))
                         }
                     }
                     ch == '+' -> {

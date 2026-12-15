@@ -7,6 +7,7 @@ import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.util.LruCache
 import com.example.dsl.CompiledTimeline
 import com.example.dsl.SfxKind
 import kotlinx.coroutines.CoroutineScope
@@ -214,16 +215,26 @@ object SfxSynthesizer {
 
 object MusicDecoder {
 
-    private val fileCache = ConcurrentHashMap<String, Pair<Long, ShortArray>>()
+    private data class CachedPcm(val lastModified: Long, val pcm: ShortArray)
+
+    // Bounded ~48 MiB decoded PCM cache (size tracked in KiB)
+    private val fileCache = object : LruCache<String, CachedPcm>(48 * 1024) {
+        override fun sizeOf(key: String, value: CachedPcm): Int =
+            ((value.pcm.size * 2L) / 1024L).toInt().coerceAtLeast(1)
+    }
+
+    fun clearCache() {
+        fileCache.evictAll()
+    }
 
     /**
      * Decodes a project music asset (WAV/MP3/M4A/AAC/OGG) into 48 kHz Stereo PCM.
      */
     fun decodeTo48kStereoPcm(file: File, maxSeconds: Int = 120): ShortArray {
-        if (!file.exists() || file.length() <= 44L) return ShortArray(0)
+        if (!file.exists() || !file.isFile || file.length() <= 44L) return ShortArray(0)
         val mod = file.lastModified()
-        fileCache[file.absolutePath]?.let { (cachedMod, pcm) ->
-            if (cachedMod == mod) return pcm
+        fileCache.get(file.absolutePath)?.let { cached ->
+            if (cached.lastModified == mod) return cached.pcm
         }
 
         val pcm = if (file.extension.equals("wav", ignoreCase = true)) {
@@ -231,8 +242,8 @@ object MusicDecoder {
         } else {
             decodeCompressedAudio(file, maxSeconds)
         }
-        if (pcm.isNotEmpty()) {
-            fileCache[file.absolutePath] = mod to pcm
+        if (pcm.isNotEmpty() && pcm.size <= 20 * 1024 * 1024) {
+            fileCache.put(file.absolutePath, CachedPcm(mod, pcm))
         }
         return pcm
     }
@@ -269,11 +280,14 @@ object MusicDecoder {
             val info = MediaCodec.BufferInfo()
             var inputDone = false
             var outputDone = false
+            var idleLoops = 0
 
-            while (!outputDone && rawSamples.size < maxSrcSamples) {
+            while (!outputDone && rawSamples.size < maxSrcSamples && idleLoops < 600) {
+                var madeProgress = false
                 if (!inputDone) {
                     val inIdx = codec.dequeueInputBuffer(5000)
                     if (inIdx >= 0) {
+                        madeProgress = true
                         val buf = codec.getInputBuffer(inIdx)!!
                         val readSize = extractor.readSampleData(buf, 0)
                         if (readSize < 0) {
@@ -289,6 +303,7 @@ object MusicDecoder {
                 val outIdx = codec.dequeueOutputBuffer(info, 5000)
                 when {
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        madeProgress = true
                         val outFmt = codec.outputFormat
                         if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                             srcRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceIn(8000, 96000)
@@ -298,6 +313,7 @@ object MusicDecoder {
                         }
                     }
                     outIdx >= 0 -> {
+                        madeProgress = true
                         val outBuf = codec.getOutputBuffer(outIdx)!!
                         if (info.size > 0) {
                             outBuf.position(info.offset)
@@ -313,6 +329,7 @@ object MusicDecoder {
                         }
                     }
                 }
+                if (madeProgress) idleLoops = 0 else idleLoops++
             }
 
             if (rawSamples.isEmpty()) return ShortArray(0)
@@ -378,8 +395,7 @@ object AudioMixBuilder {
             val overlapEnd = minOf(scene.endNs, sceneWindowEndNs)
             if (overlapEnd <= overlapStart) continue
 
-            val candidate = File(assetsDir, musicRel.substringAfterLast('/'))
-            val musicFile = if (candidate.exists()) candidate else File(assetsDir, musicRel)
+            val musicFile = resolveContainedAsset(assetsDir, musicRel) ?: continue
             val musicPcm = MusicDecoder.decodeTo48kStereoPcm(musicFile)
             if (musicPcm.isEmpty()) continue
 
@@ -405,6 +421,20 @@ object AudioMixBuilder {
         }
 
         return clips
+    }
+
+    private fun resolveContainedAsset(assetsDir: File, requestedPath: String): File? {
+        val base = assetsDir.canonicalFile
+        val basePrefix = base.path + File.separator
+        val leafName = requestedPath.substringAfterLast('/').substringAfterLast('\\')
+        val candidates = listOf(File(base, leafName), File(base, requestedPath))
+        for (c in candidates) {
+            val canon = try { c.canonicalFile } catch (_: Exception) { continue }
+            if (canon.path.startsWith(basePrefix) && canon.exists() && canon.isFile) {
+                return canon
+            }
+        }
+        return null
     }
 
     fun mixChunk(
@@ -543,13 +573,19 @@ class LiveAudioPreviewPlayer {
                         AudioMixBuilder.mixChunk(mixShorts, chunkFrames, cur, clips)
                         sampleCursor.compareAndSet(cur, (cur + chunkFrames).coerceAtMost(totalSamples))
                     } else {
-                        val spanFrames = (chunkFrames * spd).roundToInt().coerceAtLeast(1)
+                        val spanFrames = (chunkFrames * spd).roundToInt().coerceAtLeast(2)
                         val temp = ShortArray(spanFrames * 2)
                         AudioMixBuilder.mixChunk(temp, spanFrames, cur, clips)
+                        val ratio = (spanFrames - 1).toDouble() / (chunkFrames - 1).coerceAtLeast(1).toDouble()
                         for (i in 0 until chunkFrames) {
-                            val si = ((i * spanFrames) / chunkFrames).coerceIn(0, spanFrames - 1) * 2
-                            mixShorts[i * 2] = temp[si]
-                            mixShorts[i * 2 + 1] = temp[si + 1]
+                            val srcPos = i * ratio
+                            val f0 = srcPos.toInt().coerceIn(0, spanFrames - 1)
+                            val f1 = (f0 + 1).coerceAtMost(spanFrames - 1)
+                            val frac = (srcPos - f0).toFloat()
+                            val l = temp[f0 * 2] + (temp[f1 * 2] - temp[f0 * 2]) * frac
+                            val r = temp[f0 * 2 + 1] + (temp[f1 * 2 + 1] - temp[f0 * 2 + 1]) * frac
+                            mixShorts[i * 2] = l.roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                            mixShorts[i * 2 + 1] = r.roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
                         }
                         sampleCursor.compareAndSet(cur, (cur + spanFrames).coerceAtMost(totalSamples))
                     }

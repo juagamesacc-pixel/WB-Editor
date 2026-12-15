@@ -164,4 +164,25 @@ class DslCompilerTest {
         assertTrue(!deleted.contains("#id:hero"))
         assertTrue(deleted.contains("text \"Keep\""))
     }
+
+    @Test
+    fun `chalkboard theme and 1080x1350 4_5 canvas compile cleanly`() {
+        val script = """
+            @canvas 1080x1350
+            @fps 24
+            @theme chalkboard
+            @scene s1
+              text "Dark Chalkboard" at (540, 300) in 1.0s
+        """.trimIndent()
+
+        val timeline = DslCompiler.compile(script)
+        assertEquals(1080, timeline.logicalWidth)
+        assertEquals(1350, timeline.logicalHeight)
+        assertEquals(24, timeline.fps)
+        assertEquals(0xFF1A2E22.toInt(), timeline.scenes.first().bgColorArgb)
+        val textPayload = timeline.ops.first().payload as OpPayload.Text
+        assertEquals(0xFFF8FAFC.toInt(), textPayload.colorArgb)
+        assertTrue(timeline.diagnostics.none { it.severity == DiagnosticSeverity.ERROR })
+    }
 }
+

@@ -9,6 +9,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
@@ -23,7 +24,10 @@ import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /**
  * Lightweight, zero-dependency HTTP/1.1 server implementing:
@@ -38,9 +42,16 @@ import java.util.concurrent.Executors
 class McpHttpServer(
     private val toolRegistry: McpToolRegistry
 ) {
-    private val executor = Executors.newCachedThreadPool()
+    private val executor = ThreadPoolExecutor(
+        4,
+        24,
+        60L,
+        TimeUnit.SECONDS,
+        SynchronousQueue()
+    )
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val sseClients = ConcurrentHashMap<String, SseClient>()
+    private val rateWindows = ConcurrentHashMap<String, RateBucket>()
 
     @Volatile
     private var serverSocket: ServerSocket? = null
@@ -72,7 +83,15 @@ class McpHttpServer(
             while (isActive && !socket.isClosed) {
                 try {
                     val client = socket.accept()
-                    executor.execute { handleClient(client) }
+                    try {
+                        executor.execute { handleClient(client) }
+                    } catch (_: RejectedExecutionException) {
+                        try {
+                            val out = client.getOutputStream()
+                            sendJson(out, 503, "Service Unavailable", McpJson.stringify(McpJson.obj("error" to "Server busy")), null)
+                        } catch (_: Exception) {}
+                        try { client.close() } catch (_: Exception) {}
+                    }
                 } catch (_: Exception) {
                     if (socket.isClosed) break
                 }
@@ -104,18 +123,26 @@ class McpHttpServer(
     }
 
     private fun handleClient(socket: Socket) {
+        var output: OutputStream? = null
         try {
             socket.soTimeout = 30_000
             val input = BufferedInputStream(socket.getInputStream())
-            val output = socket.getOutputStream()
+            val out = socket.getOutputStream()
+            output = out
+            val clientIp = socket.inetAddress?.hostAddress ?: "unknown"
 
             val request = readHttpRequest(input) ?: return
             val pathOnly = request.target.substringBefore('?')
             val query = parseQuery(request.target.substringAfter('?', ""))
             val origin = request.headers["origin"]
 
+            if (!checkRateLimit(clientIp, isAuthFailure = false)) {
+                sendJson(out, 429, "Too Many Requests", McpJson.stringify(McpJson.obj("error" to "Rate limit exceeded")), origin)
+                return
+            }
+
             if (request.method == "OPTIONS") {
-                sendOptionsPreflight(output, origin)
+                sendOptionsPreflight(out, origin)
                 return
             }
 
@@ -127,7 +154,7 @@ class McpHttpServer(
                         "authRequired" to (config.authMode == TunnelAuthMode.TOKEN_AUTH)
                     )
                 )
-                sendJson(output, 200, "OK", body, origin)
+                sendJson(out, 200, "OK", body, origin)
                 return
             }
 
@@ -142,15 +169,19 @@ class McpHttpServer(
                             "authRequired" to (config.authMode == TunnelAuthMode.TOKEN_AUTH)
                         )
                     )
-                    sendJson(output, 200, "OK", info, origin)
+                    sendJson(out, 200, "OK", info, origin)
                     return
                 }
             }
 
             if (!isAuthorized(request.headers)) {
+                if (!checkRateLimit(clientIp, isAuthFailure = true)) {
+                    sendJson(out, 429, "Too Many Requests", McpJson.stringify(McpJson.obj("error" to "Too many unauthorized attempts")), origin)
+                    return
+                }
                 val err = McpJson.stringify(McpJson.obj("error" to "Unauthorized: missing or invalid Bearer token"))
                 sendResponse(
-                    output = output,
+                    output = out,
                     status = 401,
                     reason = "Unauthorized",
                     contentType = "application/json",
@@ -164,15 +195,15 @@ class McpHttpServer(
             when {
                 pathOnly == "/mcp" && request.method == "POST" -> {
                     val sessionId = request.headers["mcp-session-id"] ?: UUID.randomUUID().toString()
-                    val responseJson = runBlocking { toolRegistry.handleJsonRpc(request.bodyText) }
+                    val responseJson = runBlocking { withTimeout(30_000L) { toolRegistry.handleJsonRpc(request.bodyText) } }
                     if (responseJson == null) {
                         sendResponse(
-                            output, 202, "Accepted", "application/json", ByteArray(0), origin,
+                            out, 202, "Accepted", "application/json", ByteArray(0), origin,
                             extraHeaders = mapOf("Mcp-Session-Id" to sessionId)
                         )
                     } else {
                         sendResponse(
-                            output, 200, "OK", "application/json",
+                            out, 200, "OK", "application/json",
                             responseJson.toByteArray(StandardCharsets.UTF_8), origin,
                             extraHeaders = mapOf("Mcp-Session-Id" to sessionId)
                         )
@@ -183,46 +214,50 @@ class McpHttpServer(
                     val accept = request.headers["accept"].orEmpty()
                     if (accept.contains("text/event-stream", ignoreCase = true) || pathOnly == "/sse") {
                         socket.soTimeout = 0
-                        streamSseSession(socket, output, origin)
+                        streamSseSession(socket, out, origin)
                         return // streamSseSession owns socket lifecycle
                     } else {
                         val discovery = McpJson.stringify(
                             McpJson.obj("endpoint" to "/mcp", "protocol" to "streamable-http", "version" to "2024-11-05")
                         )
-                        sendJson(output, 200, "OK", discovery, origin)
+                        sendJson(out, 200, "OK", discovery, origin)
                     }
                 }
 
                 pathOnly == "/mcp/messages" && request.method == "POST" -> {
                     val sessionId = query["sessionId"] ?: ""
-                    val responseJson = runBlocking { toolRegistry.handleJsonRpc(request.bodyText) }
+                    val responseJson = runBlocking { withTimeout(30_000L) { toolRegistry.handleJsonRpc(request.bodyText) } }
                     val sse = sseClients[sessionId]
                     if (sse != null && responseJson != null) {
                         sse.sendEvent("message", responseJson)
-                        sendJson(output, 202, "Accepted", McpJson.stringify(McpJson.obj("accepted" to true)), origin)
+                        sendJson(out, 202, "Accepted", McpJson.stringify(McpJson.obj("accepted" to true)), origin)
                     } else if (responseJson != null) {
-                        sendJson(output, 200, "OK", responseJson, origin)
+                        sendJson(out, 200, "OK", responseJson, origin)
                     } else {
-                        sendResponse(output, 202, "Accepted", "application/json", ByteArray(0), origin)
+                        sendResponse(out, 202, "Accepted", "application/json", ByteArray(0), origin)
                     }
                 }
 
                 pathOnly == "/mcp" && request.method == "DELETE" -> {
                     val sid = request.headers["mcp-session-id"]
                     if (sid != null) sseClients.remove(sid)?.close()
-                    sendJson(output, 200, "OK", McpJson.stringify(McpJson.obj("closed" to true)), origin)
+                    sendJson(out, 200, "OK", McpJson.stringify(McpJson.obj("closed" to true)), origin)
                 }
 
                 pathOnly == "/screenshot" && request.method == "GET" -> {
-                    handleDirectScreenshot(output, query, origin)
+                    handleDirectScreenshot(out, query, origin)
                 }
 
                 else -> {
-                    sendJson(output, 404, "Not Found", McpJson.stringify(McpJson.obj("error" to "Route not found: $pathOnly")), origin)
+                    sendJson(out, 404, "Not Found", McpJson.stringify(McpJson.obj("error" to "Route not found: $pathOnly")), origin)
                 }
             }
+        } catch (_: PayloadTooLargeException) {
+            try {
+                output?.let { sendJson(it, 413, "Payload Too Large", McpJson.stringify(McpJson.obj("error" to "Request exceeds 4 MB limit")), null) }
+            } catch (_: Exception) {}
         } catch (_: Exception) {
-            // Connection dropped or malformed HTTP frame
+            // Connection dropped, timed out, or malformed HTTP frame
         } finally {
             try {
                 if (!socket.isClosed) socket.close()
@@ -259,7 +294,7 @@ class McpHttpServer(
                 "params" to McpJson.obj("name" to "render_screenshot", "arguments" to args)
             )
         )
-        val resRaw = runBlocking { toolRegistry.handleJsonRpc(rpc) } ?: "{}"
+        val resRaw = runBlocking { withTimeout(30_000L) { toolRegistry.handleJsonRpc(rpc) } } ?: "{}"
         val parsed = McpJson.parseObject(resRaw)
         val content = parsed?.objVal("result")?.listVal("content")
         @Suppress("UNCHECKED_CAST")
@@ -367,9 +402,8 @@ class McpHttpServer(
     }
 
     private fun appendCorsHeaders(sb: StringBuilder, origin: String?) {
-        if (config.authMode == TunnelAuthMode.NO_AUTH) {
-            sb.append("Access-Control-Allow-Origin: *\r\n")
-        } else if (!origin.isNullOrBlank() && isSafeLocalOrigin(origin)) {
+        if (origin.isNullOrBlank()) return
+        if (isSafeLocalOrigin(origin) || (config.authMode == TunnelAuthMode.NO_AUTH && origin.startsWith("https://", ignoreCase = true))) {
             sb.append("Access-Control-Allow-Origin: $origin\r\n")
             sb.append("Vary: Origin\r\n")
         }
@@ -380,6 +414,38 @@ class McpHttpServer(
         return lower.startsWith("http://localhost") ||
             lower.startsWith("http://127.0.0.1") ||
             lower.startsWith("https://localhost")
+    }
+
+    private class PayloadTooLargeException : IllegalStateException("Body exceeds 4 MB limit")
+
+    private class RateBucket {
+        var reqWindowStartMs = System.currentTimeMillis()
+        var reqCount = 0
+        var failWindowStartMs = System.currentTimeMillis()
+        var failCount = 0
+    }
+
+    private fun checkRateLimit(clientIp: String, isAuthFailure: Boolean): Boolean {
+        if (rateWindows.size > 512) rateWindows.clear()
+        val bucket = rateWindows.getOrPut(clientIp) { RateBucket() }
+        val now = System.currentTimeMillis()
+        synchronized(bucket) {
+            if (isAuthFailure) {
+                if (now - bucket.failWindowStartMs > 30_000L) {
+                    bucket.failWindowStartMs = now
+                    bucket.failCount = 0
+                }
+                bucket.failCount++
+                return bucket.failCount <= 20
+            } else {
+                if (now - bucket.reqWindowStartMs > 10_000L) {
+                    bucket.reqWindowStartMs = now
+                    bucket.reqCount = 0
+                }
+                bucket.reqCount++
+                return bucket.reqCount <= 120
+            }
+        }
     }
 
     private data class HttpRequest(
@@ -408,9 +474,37 @@ class McpHttpServer(
             }
         }
 
-        val contentLen = headers["content-length"]?.toIntOrNull()?.coerceIn(0, 4 * 1024 * 1024) ?: 0
-        val bodyBytes = if (contentLen > 0) readExactBytes(input, contentLen) else ByteArray(0)
+        val maxBytes = 4 * 1024 * 1024
+        val transferEncoding = headers["transfer-encoding"].orEmpty()
+        val bodyBytes = if (transferEncoding.contains("chunked", ignoreCase = true)) {
+            readChunkedBody(input, maxBytes)
+        } else {
+            val rawLen = headers["content-length"]?.toLongOrNull() ?: 0L
+            if (rawLen > maxBytes) throw PayloadTooLargeException()
+            val contentLen = rawLen.toInt().coerceAtLeast(0)
+            if (contentLen > 0) readExactBytes(input, contentLen) else ByteArray(0)
+        }
         return HttpRequest(method, target, headers, String(bodyBytes, StandardCharsets.UTF_8))
+    }
+
+    private fun readChunkedBody(input: BufferedInputStream, maxBytes: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        while (true) {
+            val sizeLine = readLineCrLf(input) ?: throw EOFException("Unexpected EOF in chunked body")
+            val chunkSize = sizeLine.substringBefore(';').trim().toIntOrNull(16)
+                ?: throw IllegalStateException("Invalid chunk size")
+            if (chunkSize == 0) {
+                while (true) {
+                    val trailer = readLineCrLf(input) ?: break
+                    if (trailer.isEmpty()) break
+                }
+                break
+            }
+            if (out.size() + chunkSize > maxBytes) throw PayloadTooLargeException()
+            out.write(readExactBytes(input, chunkSize))
+            readLineCrLf(input)
+        }
+        return out.toByteArray()
     }
 
     private fun readLineCrLf(input: InputStream): String? {

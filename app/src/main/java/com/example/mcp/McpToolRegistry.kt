@@ -4,6 +4,7 @@ import android.content.Context
 import com.example.data.ProjectEntity
 import com.example.data.ProjectRepository
 import com.example.dsl.CompiledTimeline
+import com.example.dsl.CursorStyle
 import com.example.dsl.DslCompiler
 import com.example.dsl.LlmPromptSpec
 import com.example.dsl.OpPayload
@@ -39,7 +40,8 @@ interface McpBackend {
         width: Int?,
         height: Int?,
         showOpBounds: Boolean,
-        format: String
+        format: String,
+        defaultCursor: CursorStyle? = null
     ): ScreenshotRenderResult
     suspend fun startExport(
         projectId: String,
@@ -105,7 +107,8 @@ class AndroidMcpBackend(
         width: Int?,
         height: Int?,
         showOpBounds: Boolean,
-        format: String
+        format: String,
+        defaultCursor: CursorStyle?
     ): ScreenshotRenderResult = screenshotRenderer.renderFrame(
         projectId = projectId,
         scriptSource = scriptSource,
@@ -115,7 +118,8 @@ class AndroidMcpBackend(
         requestedWidth = width,
         requestedHeight = height,
         showOpBounds = showOpBounds,
-        format = format
+        format = format,
+        defaultCursorOverride = defaultCursor
     )
 
     override suspend fun startExport(
@@ -150,7 +154,8 @@ class AndroidMcpBackend(
                 projectId = project.id,
                 projectTitle = project.title,
                 scriptSource = project.scriptContent,
-                preset = preset.copy(includeAudio = includeAudio, sceneIndexOnly = validSceneIdx)
+                preset = preset.copy(includeAudio = includeAudio, sceneIndexOnly = validSceneIdx),
+                defaultCursor = project.defaultCursor
             )
         )
         return McpJson.obj(
@@ -166,6 +171,7 @@ class AndroidMcpBackend(
         is ExportStatus.Idle -> McpJson.obj("status" to "idle")
         is ExportStatus.Running -> McpJson.obj(
             "status" to "running",
+            "projectId" to st.projectId,
             "phase" to st.phase,
             "progress" to st.progress,
             "currentFrame" to st.currentFrame,
@@ -173,12 +179,17 @@ class AndroidMcpBackend(
         )
         is ExportStatus.Completed -> McpJson.obj(
             "status" to "completed",
+            "projectId" to st.projectId,
             "displayName" to st.displayName,
             "mediaUri" to st.mediaUri.toString(),
             "totalFrames" to st.totalFrames,
             "elapsedMs" to st.elapsedMs
         )
-        is ExportStatus.Failed -> McpJson.obj("status" to "failed", "message" to st.message)
+        is ExportStatus.Failed -> McpJson.obj(
+            "status" to "failed",
+            "projectId" to st.projectId,
+            "message" to st.message
+        )
     }
 }
 
@@ -573,7 +584,8 @@ class McpToolRegistry(private val backend: McpBackend) {
                     width = args.intVal("width"),
                     height = args.intVal("height"),
                     showOpBounds = args.boolVal("showOpBounds") ?: false,
-                    format = args.str("format") ?: "png"
+                    format = args.str("format") ?: "png",
+                    defaultCursor = CursorStyle.fromDsl(project.defaultCursor)
                 )
                 McpJson.obj(
                     "content" to listOf(
@@ -622,6 +634,7 @@ class McpToolRegistry(private val backend: McpBackend) {
                 val reqW = args.intVal("width") ?: 640
                 val content = mutableListOf<Map<String, Any?>>()
                 val summary = mutableListOf<Map<String, Any?>>()
+                val projectCursor = CursorStyle.fromDsl(project.defaultCursor)
                 for (tMs in sampleTimesMs) {
                     val shot = backend.renderScreenshot(
                         projectId = pid,
@@ -632,7 +645,8 @@ class McpToolRegistry(private val backend: McpBackend) {
                         width = reqW,
                         height = null,
                         showOpBounds = showBounds,
-                        format = args.str("format") ?: "jpeg"
+                        format = args.str("format") ?: "jpeg",
+                        defaultCursor = projectCursor
                     )
                     content.add(McpJson.obj("type" to "image", "data" to shot.base64Data, "mimeType" to shot.mimeType))
                     summary.add(

@@ -137,11 +137,7 @@ class ProjectRepository(
     ): ProjectEntity = withContext(Dispatchers.IO) {
         val id = UUID.randomUUID().toString().take(12)
         val compiled = DslCompiler.compile(script)
-        val aspect = when {
-            compiled.logicalWidth == compiled.logicalHeight -> "1:1"
-            compiled.logicalHeight > compiled.logicalWidth -> "9:16"
-            else -> "16:9"
-        }
+        val aspect = computeAspectRatioLabel(compiled.logicalWidth, compiled.logicalHeight)
         val entity = ProjectEntity(
             id = id,
             title = title.trim().ifEmpty { "AI Explainer" },
@@ -165,11 +161,7 @@ class ProjectRepository(
     ): ProjectEntity? = withContext(Dispatchers.IO) {
         val existing = dao.getById(projectId) ?: return@withContext null
         val compiled = DslCompiler.compile(newScript)
-        val aspect = when {
-            compiled.logicalWidth == compiled.logicalHeight -> "1:1"
-            compiled.logicalHeight > compiled.logicalWidth -> "9:16"
-            else -> "16:9"
-        }
+        val aspect = computeAspectRatioLabel(compiled.logicalWidth, compiled.logicalHeight)
         val updated = existing.copy(
             title = newTitle?.trim()?.takeIf { it.isNotEmpty() } ?: existing.title,
             scriptContent = newScript,
@@ -327,5 +319,15 @@ class ProjectRepository(
         dir.listFiles { f ->
             f.isFile && f.extension.lowercase() in setOf("mp3", "m4a", "wav", "aac", "ogg")
         }?.map { it.name }?.sorted() ?: emptyList()
+    }
+
+    companion object {
+        fun computeAspectRatioLabel(width: Int, height: Int): String {
+            val w = width.coerceAtLeast(1)
+            val h = height.coerceAtLeast(1)
+            fun gcd(a: Int, b: Int): Int = if (b == 0) a else gcd(b, a % b)
+            val d = gcd(w, h)
+            return "${w / d}:${h / d}"
+        }
     }
 }

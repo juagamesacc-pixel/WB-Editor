@@ -65,10 +65,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.R
 import com.example.dsl.AssetRef
 import com.example.ui.components.AssetManagerSheet
 import com.example.ui.components.CommandBuilderSheet
@@ -174,7 +176,7 @@ fun StudioScreen(
             // Compact Studio Top Bar
             Surface(
                 color = MaterialTheme.colorScheme.surface,
-                modifier = Modifier.fillMaxWidth().height(if (isImeVisible) 40.dp else 48.dp)
+                modifier = Modifier.fillMaxWidth().height(if (isImeVisible) 44.dp else 52.dp)
             ) {
                 Row(
                     modifier = Modifier
@@ -184,7 +186,7 @@ fun StudioScreen(
                 ) {
                     IconButton(
                         onClick = onNavigateBack,
-                        modifier = Modifier.size(if (isImeVisible) 36.dp else 42.dp).testTag("back_to_projects_button")
+                        modifier = Modifier.size(if (isImeVisible) 40.dp else 48.dp).testTag("back_to_projects_button")
                     ) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to projects")
                     }
@@ -238,20 +240,20 @@ fun StudioScreen(
                                     context.startActivity(Intent.createChooser(share, "Share .sf Script"))
                                 }
                             },
-                            modifier = Modifier.size(38.dp).testTag("share_script_button")
+                            modifier = Modifier.width(40.dp).height(48.dp).testTag("share_script_button")
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.Share,
                                 contentDescription = "Share script source",
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(19.dp)
                             )
                         }
                     }
 
                     IconButton(
                         onClick = { showMcpSheet = true },
-                        modifier = Modifier.size(40.dp).testTag("open_mcp_sheet_button")
+                        modifier = Modifier.width(42.dp).height(48.dp).testTag("open_mcp_sheet_button")
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
@@ -273,7 +275,7 @@ fun StudioScreen(
 
                     IconButton(
                         onClick = { showLlmSheet = true },
-                        modifier = Modifier.size(40.dp).testTag("llm_prompt_button")
+                        modifier = Modifier.width(42.dp).height(48.dp).testTag("llm_prompt_button")
                     ) {
                         Icon(
                             imageVector = Icons.Filled.AutoAwesome,
@@ -284,7 +286,7 @@ fun StudioScreen(
 
                     IconButton(
                         onClick = { showAssetSheet = true },
-                        modifier = Modifier.size(40.dp).testTag("asset_manager_button")
+                        modifier = Modifier.width(42.dp).height(48.dp).testTag("asset_manager_button")
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Tune,
@@ -313,7 +315,7 @@ fun StudioScreen(
                     ) {
                         Icon(Icons.Filled.MovieCreation, contentDescription = null, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Export", style = MaterialTheme.typography.labelMedium)
+                        Text(stringResource(R.string.action_export), style = MaterialTheme.typography.labelMedium)
                     }
                 }
             }
@@ -329,7 +331,7 @@ fun StudioScreen(
                         Column(modifier = Modifier.weight(1.05f).fillMaxHeight()) {
                             PreviewStage(
                                 bakedTimeline = state.bakedTimeline,
-                                playheadNs = state.playheadNs,
+                                playheadNsFlow = viewModel.playheadNs,
                                 isPlaying = state.isPlaying,
                                 selectedOpId = state.selectedOpId,
                                 stageExpanded = state.stageExpanded,
@@ -338,12 +340,13 @@ fun StudioScreen(
                                 onSeekNs = viewModel::seekToNs,
                                 onSelectAt = viewModel::selectOpAt,
                                 onDragSelectedTo = viewModel::dragSelectedOpTo,
+                                onBeginDrag = viewModel::beginDragOp,
+                                onEndDrag = viewModel::endDragOp,
                                 onToggleExpanded = viewModel::toggleStageExpanded,
                                 onToggleGrid = viewModel::toggleGridOverlay,
                                 playbackSpeed = state.playbackSpeed,
                                 loopScene = state.loopActiveScene,
                                 audioMuted = state.audioMuted,
-                                activeSceneIndex = state.activeSceneIndex,
                                 onCycleSpeed = viewModel::cyclePlaybackSpeed,
                                 onToggleLoopScene = viewModel::toggleLoopActiveScene,
                                 onToggleMute = viewModel::toggleAudioMuted,
@@ -389,7 +392,7 @@ fun StudioScreen(
                             }
                             PreviewStage(
                                 bakedTimeline = state.bakedTimeline,
-                                playheadNs = state.playheadNs,
+                                playheadNsFlow = viewModel.playheadNs,
                                 isPlaying = state.isPlaying,
                                 selectedOpId = state.selectedOpId,
                                 stageExpanded = state.stageExpanded,
@@ -398,13 +401,14 @@ fun StudioScreen(
                                 onSeekNs = viewModel::seekToNs,
                                 onSelectAt = viewModel::selectOpAt,
                                 onDragSelectedTo = viewModel::dragSelectedOpTo,
+                                onBeginDrag = viewModel::beginDragOp,
+                                onEndDrag = viewModel::endDragOp,
                                 onToggleExpanded = viewModel::toggleStageExpanded,
                                 onToggleGrid = viewModel::toggleGridOverlay,
                                 compactMode = isImeVisible && !state.stageExpanded,
                                 playbackSpeed = state.playbackSpeed,
                                 loopScene = state.loopActiveScene,
                                 audioMuted = state.audioMuted,
-                                activeSceneIndex = state.activeSceneIndex,
                                 onCycleSpeed = viewModel::cyclePlaybackSpeed,
                                 onToggleLoopScene = viewModel::toggleLoopActiveScene,
                                 onToggleMute = viewModel::toggleAudioMuted,
@@ -469,13 +473,13 @@ fun StudioScreen(
     if (showRenameDialog) {
         AlertDialog(
             onDismissRequest = { showRenameDialog = false },
-            title = { Text("Rename Project") },
+            title = { Text(stringResource(R.string.rename_project_title)) },
             text = {
                 OutlinedTextField(
                     value = renameBuffer,
                     onValueChange = { renameBuffer = it },
                     singleLine = true,
-                    label = { Text("Project name") },
+                    label = { Text(stringResource(R.string.project_name_label)) },
                     modifier = Modifier.fillMaxWidth().testTag("studio_rename_input")
                 )
             },
@@ -486,10 +490,10 @@ fun StudioScreen(
                         showRenameDialog = false
                     },
                     modifier = Modifier.testTag("studio_rename_confirm")
-                ) { Text("Save") }
+                ) { Text(stringResource(R.string.action_save)) }
             },
             dismissButton = {
-                TextButton(onClick = { showRenameDialog = false }) { Text("Cancel") }
+                TextButton(onClick = { showRenameDialog = false }) { Text(stringResource(R.string.action_cancel)) }
             }
         )
     }
@@ -557,7 +561,7 @@ fun StudioScreen(
             presets = state.exportPresets,
             compiled = state.compiled,
             defaultCursor = state.defaultCursor,
-            activeSceneIndex = state.activeSceneIndex,
+            activeSceneIndex = viewModel.currentActiveSceneIndex(),
             exportStatus = exportStatus,
             onCursorChange = viewModel::setDefaultCursor,
             onCanvasSizeChange = { w, h ->

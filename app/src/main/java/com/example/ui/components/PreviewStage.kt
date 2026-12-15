@@ -16,10 +16,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -63,14 +65,19 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.dsl.OpPayload
 import com.example.dsl.TimelineOp
 import com.example.render.BakedTimeline
+import com.example.render.CameraState
 import com.example.render.DeterministicFrameRenderer
 import com.example.render.Viewport
+import com.example.render.resolveSceneCameraState
+import kotlinx.coroutines.flow.StateFlow
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -78,7 +85,7 @@ import kotlin.math.roundToInt
 @Composable
 fun PreviewStage(
     bakedTimeline: BakedTimeline,
-    playheadNs: Long,
+    playheadNsFlow: StateFlow<Long>,
     isPlaying: Boolean,
     selectedOpId: String?,
     stageExpanded: Boolean,
@@ -87,24 +94,30 @@ fun PreviewStage(
     onSeekNs: (Long) -> Unit,
     onSelectAt: (Float, Float) -> Unit,
     onDragSelectedTo: (Float, Float) -> Unit,
+    onBeginDrag: () -> Unit = {},
+    onEndDrag: () -> Unit = {},
     onToggleExpanded: () -> Unit,
     onToggleGrid: () -> Unit,
     compactMode: Boolean = false,
     playbackSpeed: Float = 1.0f,
     loopScene: Boolean = false,
     audioMuted: Boolean = false,
-    activeSceneIndex: Int = 0,
     onCycleSpeed: () -> Unit = {},
     onToggleLoopScene: () -> Unit = {},
     onToggleMute: () -> Unit = {},
     onJumpToScene: (Int) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
-    val renderer = remember { DeterministicFrameRenderer() }
+    val context = LocalContext.current
+    val renderer = remember(context) { DeterministicFrameRenderer(context) }
+    val playheadNs by playheadNsFlow.collectAsStateWithLifecycle()
     val compiled = bakedTimeline.compiled
     val logicalW = compiled.logicalWidth.coerceAtLeast(1)
     val logicalH = compiled.logicalHeight.coerceAtLeast(1)
     val aspect = logicalW.toFloat() / logicalH.toFloat()
+    val activeSceneIndex = remember(compiled, playheadNs) {
+        compiled.sceneAt(playheadNs)?.index ?: 0
+    }
 
     var stageSize by remember { mutableStateOf(IntSize(1, 1)) }
     var viewportZoom by remember { mutableFloatStateOf(1f) }
@@ -123,6 +136,8 @@ fun PreviewStage(
     val currentSelectedOpId by rememberUpdatedState(selectedOpId)
     val currentOnSelectAt by rememberUpdatedState(onSelectAt)
     val currentOnDragSelectedTo by rememberUpdatedState(onDragSelectedTo)
+    val currentOnBeginDrag by rememberUpdatedState(onBeginDrag)
+    val currentOnEndDrag by rememberUpdatedState(onEndDrag)
 
     Column(
         modifier = modifier
@@ -164,12 +179,25 @@ fun PreviewStage(
                             var dragCurX = 0f
                             var dragCurY = 0f
 
+                            fun currentCameraState(): CameraState {
+                                val activeScene = currentCompiled.sceneAt(currentPlayheadNs)
+                                return if (activeScene != null) {
+                                    resolveSceneCameraState(currentCompiled, activeScene.index, currentPlayheadNs)
+                                } else {
+                                    CameraState(1f, logicalW * 0.5f, logicalH * 0.5f)
+                                }
+                            }
+
                             fun screenToLogical(pt: Offset): Pair<Float, Float> {
                                 val w = stageSize.width.coerceAtLeast(1).toFloat()
                                 val h = stageSize.height.coerceAtLeast(1).toFloat()
                                 val ux = (pt.x - w * 0.5f - viewportPan.x) / viewportZoom + w * 0.5f
                                 val uy = (pt.y - h * 0.5f - viewportPan.y) / viewportZoom + h * 0.5f
-                                return ((ux / w) * logicalW) to ((uy / h) * logicalH)
+                                val baseLx = (ux / w) * logicalW
+                                val baseLy = (uy / h) * logicalH
+                                val cam = currentCameraState()
+                                return ((baseLx - logicalW * 0.5f) / cam.zoom + cam.panX) to
+                                    ((baseLy - logicalH * 0.5f) / cam.zoom + cam.panY)
                             }
 
                             fun findHitOp(lx: Float, ly: Float): TimelineOp? {
@@ -187,113 +215,124 @@ fun PreviewStage(
 
                             val (startLx, startLy) = screenToLogical(downPos)
 
-                            do {
-                                val event = awaitPointerEvent()
-                                val pressedCount = event.changes.count { it.pressed }
-                                if (pressedCount >= 2) {
-                                    wasMultiTouch = true
-                                    draggingOp = null
-                                    snapGuideX = null
-                                    snapGuideY = null
-                                    dragLogicalCoords = null
+                            try {
+                                do {
+                                    val event = awaitPointerEvent()
+                                    val pressedCount = event.changes.count { it.pressed }
+                                    if (pressedCount >= 2) {
+                                        wasMultiTouch = true
+                                        if (draggingOp != null) {
+                                            draggingOp = null
+                                            currentOnEndDrag()
+                                        }
+                                        snapGuideX = null
+                                        snapGuideY = null
+                                        dragLogicalCoords = null
 
-                                    val zoomDelta = event.calculateZoom()
-                                    val panDelta = event.calculatePan()
-                                    val nextZoom = (viewportZoom * zoomDelta).coerceIn(1f, 3.2f)
-                                    val w = stageSize.width.coerceAtLeast(1).toFloat()
-                                    val h = stageSize.height.coerceAtLeast(1).toFloat()
-                                    val maxPanX = w * (nextZoom - 1f) * 0.5f
-                                    val maxPanY = h * (nextZoom - 1f) * 0.5f
-                                    viewportZoom = nextZoom
-                                    viewportPan = if (nextZoom <= 1.02f) {
-                                        Offset.Zero
-                                    } else {
-                                        Offset(
-                                            x = (viewportPan.x + panDelta.x).coerceIn(-maxPanX, maxPanX),
-                                            y = (viewportPan.y + panDelta.y).coerceIn(-maxPanY, maxPanY)
-                                        )
-                                    }
-                                    event.changes.forEach { it.consume() }
-                                } else if (!wasMultiTouch && pressedCount == 1) {
-                                    val ch = event.changes.first()
-                                    val delta = ch.positionChange()
-                                    totalMove += delta.getDistance()
+                                        val zoomDelta = event.calculateZoom()
+                                        val panDelta = event.calculatePan()
+                                        val nextZoom = (viewportZoom * zoomDelta).coerceIn(1f, 3.2f)
+                                        val w = stageSize.width.coerceAtLeast(1).toFloat()
+                                        val h = stageSize.height.coerceAtLeast(1).toFloat()
+                                        val maxPanX = w * (nextZoom - 1f) * 0.5f
+                                        val maxPanY = h * (nextZoom - 1f) * 0.5f
+                                        viewportZoom = nextZoom
+                                        viewportPan = if (nextZoom <= 1.02f) {
+                                            Offset.Zero
+                                        } else {
+                                            Offset(
+                                                x = (viewportPan.x + panDelta.x).coerceIn(-maxPanX, maxPanX),
+                                                y = (viewportPan.y + panDelta.y).coerceIn(-maxPanY, maxPanY)
+                                            )
+                                        }
+                                        event.changes.forEach { it.consume() }
+                                    } else if (!wasMultiTouch && pressedCount == 1) {
+                                        val ch = event.changes.first()
+                                        val delta = ch.positionChange()
+                                        totalMove += delta.getDistance()
 
-                                    if (draggingOp == null && totalMove > viewConfiguration.touchSlop) {
-                                        val hit = findHitOp(startLx, startLy)
-                                            ?: currentSelectedOpId?.let { id ->
-                                                currentCompiled.ops.firstOrNull { it.opId == id }
+                                        if (draggingOp == null && totalMove > viewConfiguration.touchSlop) {
+                                            val hit = findHitOp(startLx, startLy)
+                                                ?: currentSelectedOpId?.let { id ->
+                                                    currentCompiled.ops.firstOrNull { it.opId == id }
+                                                }
+                                            if (hit != null) {
+                                                draggingOp = hit
+                                                dragCurX = hit.bounds.cx
+                                                dragCurY = hit.bounds.cy
+                                                currentOnBeginDrag()
+                                                currentOnSelectAt(startLx, startLy)
                                             }
-                                        if (hit != null) {
-                                            draggingOp = hit
-                                            dragCurX = hit.bounds.cx
-                                            dragCurY = hit.bounds.cy
-                                            currentOnSelectAt(startLx, startLy)
+                                        }
+
+                                        val activeOp = draggingOp
+                                        if (activeOp != null) {
+                                            ch.consume()
+                                            val w = stageSize.width.coerceAtLeast(1).toFloat()
+                                            val h = stageSize.height.coerceAtLeast(1).toFloat()
+                                            val cam = currentCameraState()
+                                            val dxLog = (delta.x / (w * viewportZoom * cam.zoom)) * logicalW
+                                            val dyLog = (delta.y / (h * viewportZoom * cam.zoom)) * logicalH
+                                            dragCurX = (dragCurX + dxLog).coerceIn(60f, logicalW - 60f)
+                                            dragCurY = (dragCurY + dyLog).coerceIn(60f, logicalH - 60f)
+
+                                            // Magnetic Snap Guides (center, rule of thirds, sibling centers)
+                                            val snapThresh = 22f
+                                            val activeScene = currentCompiled.sceneAt(currentPlayheadNs)
+                                            val siblings = if (activeScene != null) {
+                                                currentCompiled.opsForScene(activeScene.index).filter { it.opId != activeOp.opId }
+                                            } else emptyList()
+
+                                            val xAnchors = buildList {
+                                                add(logicalW * 0.5f)
+                                                add(logicalW / 3f)
+                                                add(logicalW * 2f / 3f)
+                                                siblings.forEach { add(it.bounds.cx) }
+                                            }
+                                            val yAnchors = buildList {
+                                                add(logicalH * 0.5f)
+                                                add(logicalH / 3f)
+                                                add(logicalH * 2f / 3f)
+                                                siblings.forEach { add(it.bounds.cy) }
+                                            }
+
+                                            val nearX = xAnchors.minByOrNull { abs(it - dragCurX) }
+                                                ?.takeIf { abs(it - dragCurX) <= snapThresh }
+                                            val nearY = yAnchors.minByOrNull { abs(it - dragCurY) }
+                                                ?.takeIf { abs(it - dragCurY) <= snapThresh }
+
+                                            val snappedX = nearX ?: dragCurX
+                                            val snappedY = nearY ?: dragCurY
+                                            snapGuideX = nearX
+                                            snapGuideY = nearY
+                                            dragLogicalCoords = snappedX.roundToInt() to snappedY.roundToInt()
+                                            currentOnDragSelectedTo(snappedX, snappedY)
+                                        } else if (viewportZoom > 1.02f && totalMove > viewConfiguration.touchSlop) {
+                                            // 1-finger pan when zoomed in and not dragging an element
+                                            ch.consume()
+                                            val w = stageSize.width.coerceAtLeast(1).toFloat()
+                                            val h = stageSize.height.coerceAtLeast(1).toFloat()
+                                            val maxPanX = w * (viewportZoom - 1f) * 0.5f
+                                            val maxPanY = h * (viewportZoom - 1f) * 0.5f
+                                            viewportPan = Offset(
+                                                x = (viewportPan.x + delta.x).coerceIn(-maxPanX, maxPanX),
+                                                y = (viewportPan.y + delta.y).coerceIn(-maxPanY, maxPanY)
+                                            )
                                         }
                                     }
+                                } while (event.changes.any { it.pressed })
 
-                                    val activeOp = draggingOp
-                                    if (activeOp != null) {
-                                        ch.consume()
-                                        val w = stageSize.width.coerceAtLeast(1).toFloat()
-                                        val h = stageSize.height.coerceAtLeast(1).toFloat()
-                                        val dxLog = (delta.x / (w * viewportZoom)) * logicalW
-                                        val dyLog = (delta.y / (h * viewportZoom)) * logicalH
-                                        dragCurX = (dragCurX + dxLog).coerceIn(60f, logicalW - 60f)
-                                        dragCurY = (dragCurY + dyLog).coerceIn(60f, logicalH - 60f)
-
-                                        // Magnetic Snap Guides (center, rule of thirds, sibling centers)
-                                        val snapThresh = 22f
-                                        val activeScene = currentCompiled.sceneAt(currentPlayheadNs)
-                                        val siblings = if (activeScene != null) {
-                                            currentCompiled.opsForScene(activeScene.index).filter { it.opId != activeOp.opId }
-                                        } else emptyList()
-
-                                        val xAnchors = buildList {
-                                            add(logicalW * 0.5f)
-                                            add(logicalW / 3f)
-                                            add(logicalW * 2f / 3f)
-                                            siblings.forEach { add(it.bounds.cx) }
-                                        }
-                                        val yAnchors = buildList {
-                                            add(logicalH * 0.5f)
-                                            add(logicalH / 3f)
-                                            add(logicalH * 2f / 3f)
-                                            siblings.forEach { add(it.bounds.cy) }
-                                        }
-
-                                        val nearX = xAnchors.minByOrNull { abs(it - dragCurX) }
-                                            ?.takeIf { abs(it - dragCurX) <= snapThresh }
-                                        val nearY = yAnchors.minByOrNull { abs(it - dragCurY) }
-                                            ?.takeIf { abs(it - dragCurY) <= snapThresh }
-
-                                        val snappedX = nearX ?: dragCurX
-                                        val snappedY = nearY ?: dragCurY
-                                        snapGuideX = nearX
-                                        snapGuideY = nearY
-                                        dragLogicalCoords = snappedX.roundToInt() to snappedY.roundToInt()
-                                        currentOnDragSelectedTo(snappedX, snappedY)
-                                    } else if (viewportZoom > 1.02f && totalMove > viewConfiguration.touchSlop) {
-                                        // 1-finger pan when zoomed in and not dragging an element
-                                        ch.consume()
-                                        val w = stageSize.width.coerceAtLeast(1).toFloat()
-                                        val h = stageSize.height.coerceAtLeast(1).toFloat()
-                                        val maxPanX = w * (viewportZoom - 1f) * 0.5f
-                                        val maxPanY = h * (viewportZoom - 1f) * 0.5f
-                                        viewportPan = Offset(
-                                            x = (viewportPan.x + delta.x).coerceIn(-maxPanX, maxPanX),
-                                            y = (viewportPan.y + delta.y).coerceIn(-maxPanY, maxPanY)
-                                        )
-                                    }
+                                if (!wasMultiTouch && totalMove <= viewConfiguration.touchSlop) {
+                                    currentOnSelectAt(startLx, startLy)
                                 }
-                            } while (event.changes.any { it.pressed })
-
-                            if (!wasMultiTouch && totalMove <= viewConfiguration.touchSlop) {
-                                currentOnSelectAt(startLx, startLy)
+                            } finally {
+                                if (draggingOp != null) {
+                                    currentOnEndDrag()
+                                }
+                                dragLogicalCoords = null
+                                snapGuideX = null
+                                snapGuideY = null
                             }
-                            dragLogicalCoords = null
-                            snapGuideX = null
-                            snapGuideY = null
                         }
                     }
                     .testTag("preview_canvas")
@@ -327,28 +366,38 @@ fun PreviewStage(
                         drawLine(gridColor, Offset(0f, size.height * 2f / 3f), Offset(size.width, size.height * 2f / 3f), 1f)
                     }
 
-                    // Active magnetic snap guides while dragging
+                    // Active magnetic snap guides while dragging (transformed through active @camera)
                     val sx = snapGuideX
-                    if (sx != null) {
-                        val px = (sx / logicalW) * size.width
-                        drawLine(
-                            color = Color(0xFF06B6D4),
-                            start = Offset(px, 0f),
-                            end = Offset(px, size.height),
-                            strokeWidth = 2f / viewportZoom,
-                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
-                        )
-                    }
                     val sy = snapGuideY
-                    if (sy != null) {
-                        val py = (sy / logicalH) * size.height
-                        drawLine(
-                            color = Color(0xFF06B6D4),
-                            start = Offset(0f, py),
-                            end = Offset(size.width, py),
-                            strokeWidth = 2f / viewportZoom,
-                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
-                        )
+                    if (sx != null || sy != null) {
+                        val activeScene = compiled.sceneAt(playheadNs)
+                        val cam = if (activeScene != null) {
+                            resolveSceneCameraState(compiled, activeScene.index, playheadNs)
+                        } else {
+                            CameraState(1f, logicalW * 0.5f, logicalH * 0.5f)
+                        }
+                        if (sx != null) {
+                            val camX = (sx - cam.panX) * cam.zoom + logicalW * 0.5f
+                            val px = (camX / logicalW) * size.width
+                            drawLine(
+                                color = Color(0xFF06B6D4),
+                                start = Offset(px, 0f),
+                                end = Offset(px, size.height),
+                                strokeWidth = 2f / viewportZoom,
+                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
+                            )
+                        }
+                        if (sy != null) {
+                            val camY = (sy - cam.panY) * cam.zoom + logicalH * 0.5f
+                            val py = (camY / logicalH) * size.height
+                            drawLine(
+                                color = Color(0xFF06B6D4),
+                                start = Offset(0f, py),
+                                end = Offset(size.width, py),
+                                strokeWidth = 2f / viewportZoom,
+                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
+                            )
+                        }
                     }
                 }
 
@@ -459,14 +508,17 @@ fun PreviewStage(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(if (compactMode) 34.dp else 44.dp)
+                .height(if (compactMode) 38.dp else 48.dp)
                 .background(MaterialTheme.colorScheme.surface)
-                .padding(horizontal = 6.dp),
+                .padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(
                 onClick = { onSeekNs(0L) },
-                modifier = Modifier.size(if (compactMode) 30.dp else 36.dp).testTag("rewind_button")
+                modifier = Modifier
+                    .width(if (compactMode) 34.dp else 40.dp)
+                    .height(if (compactMode) 36.dp else 48.dp)
+                    .testTag("rewind_button")
             ) {
                 Icon(Icons.Filled.SkipPrevious, contentDescription = "Rewind to start", modifier = Modifier.size(if (compactMode) 17.dp else 20.dp))
             }
@@ -474,20 +526,27 @@ fun PreviewStage(
             IconButton(
                 onClick = onTogglePlay,
                 modifier = Modifier
-                    .size(if (compactMode) 28.dp else 34.dp)
-                    .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.primary)
+                    .width(if (compactMode) 36.dp else 44.dp)
+                    .height(if (compactMode) 36.dp else 48.dp)
                     .testTag("play_pause_button")
             ) {
-                Icon(
-                    imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                    contentDescription = if (isPlaying) "Pause preview" else "Play preview",
-                    tint = MaterialTheme.colorScheme.onPrimary,
-                    modifier = Modifier.size(if (compactMode) 15.dp else 18.dp)
-                )
+                Box(
+                    modifier = Modifier
+                        .size(if (compactMode) 28.dp else 34.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primary),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                        contentDescription = if (isPlaying) "Pause preview" else "Play preview",
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(if (compactMode) 15.dp else 18.dp)
+                    )
+                }
             }
 
-            Spacer(Modifier.width(6.dp))
+            Spacer(Modifier.width(4.dp))
 
             val totalMs = (compiled.totalDurationNs / 1_000_000L).coerceAtLeast(1L)
             val currentMs = (playheadNs / 1_000_000L).coerceIn(0L, totalMs)
@@ -538,59 +597,68 @@ fun PreviewStage(
                     color = if (playbackSpeed != 1f) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
                     modifier = Modifier
                         .padding(start = 4.dp)
+                        .heightIn(min = 34.dp)
                         .clip(MaterialTheme.shapes.extraSmall)
                         .clickable(onClick = onCycleSpeed)
                         .testTag("speed_cycle_button")
                 ) {
-                    val speedStr = if (playbackSpeed % 1f == 0f) "${playbackSpeed.toInt()}x" else "${playbackSpeed}x"
-                    Text(
-                        text = speedStr,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (playbackSpeed != 1f) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
-                    )
+                    Box(contentAlignment = Alignment.Center) {
+                        val speedStr = if (playbackSpeed % 1f == 0f) "${playbackSpeed.toInt()}x" else "${playbackSpeed}x"
+                        Text(
+                            text = speedStr,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (playbackSpeed != 1f) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                        )
+                    }
                 }
 
                 IconButton(
                     onClick = onToggleLoopScene,
-                    modifier = Modifier.size(32.dp).testTag("loop_scene_button")
+                    modifier = Modifier.width(36.dp).height(48.dp).testTag("loop_scene_button")
                 ) {
                     Icon(
                         imageVector = if (loopScene) Icons.Filled.RepeatOne else Icons.Filled.Repeat,
                         contentDescription = if (loopScene) "Looping active scene" else "Loop active scene",
                         tint = if (loopScene) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(17.dp)
+                        modifier = Modifier.size(18.dp)
                     )
                 }
 
                 IconButton(
                     onClick = onToggleMute,
-                    modifier = Modifier.size(32.dp).testTag("mute_audio_button")
+                    modifier = Modifier.width(36.dp).height(48.dp).testTag("mute_audio_button")
                 ) {
                     Icon(
                         imageVector = if (audioMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
                         contentDescription = if (audioMuted) "Unmute SFX and music" else "Mute SFX and music",
                         tint = if (audioMuted) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(17.dp)
+                        modifier = Modifier.size(18.dp)
                     )
                 }
             }
 
             IconButton(
                 onClick = onToggleGrid,
-                modifier = Modifier.size(32.dp).testTag("grid_toggle_button")
+                modifier = Modifier
+                    .width(if (compactMode) 34.dp else 36.dp)
+                    .height(if (compactMode) 36.dp else 48.dp)
+                    .testTag("grid_toggle_button")
             ) {
                 Icon(
                     imageVector = Icons.Filled.GridOn,
                     contentDescription = "Toggle grid guides",
                     tint = if (showGridOverlay) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(17.dp)
+                    modifier = Modifier.size(18.dp)
                 )
             }
 
             IconButton(
                 onClick = onToggleExpanded,
-                modifier = Modifier.size(32.dp).testTag("expand_stage_button")
+                modifier = Modifier
+                    .width(if (compactMode) 34.dp else 36.dp)
+                    .height(if (compactMode) 36.dp else 48.dp)
+                    .testTag("expand_stage_button")
             ) {
                 Icon(
                     imageVector = if (stageExpanded) Icons.Filled.FullscreenExit else Icons.Filled.Fullscreen,

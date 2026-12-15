@@ -41,7 +41,7 @@ class DslParser(
                                     canvasW = w
                                     canvasH = h
                                 } else {
-                                    addError(tok, "Invalid canvas dimensions '$dim'", "Use 1920x1080, 1080x1920, or 1080x1080")
+                                    addError(tok, "Invalid canvas dimensions '$dim'", "Use 1920x1080, 1080x1920, 1080x1080, or 1080x1350")
                                 }
                             } else {
                                 addError(tok, "Expected WxH after @canvas", "Example: @canvas 1920x1080")
@@ -51,8 +51,8 @@ class DslParser(
                         "@fps" -> {
                             advance()
                             val f = match(TokenKind.NUMBER)?.lexeme?.toIntOrNull()
-                            if (f != null && f in listOf(24, 25, 30, 50, 60)) fps = f
-                            else addError(tok, "Expected 24, 30, or 60 after @fps", "Example: @fps 30")
+                            if (f != null && f in 15..60) fps = f
+                            else addError(tok, "Expected 15..60 after @fps", "Example: @fps 30")
                             skipToNewline()
                         }
                         "@theme" -> {

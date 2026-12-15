@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.os.SystemClock
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.AndroidViewModel
@@ -12,6 +13,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.ScribeForgeApp
 import com.example.audio.AudioMixBuilder
 import com.example.audio.LiveAudioPreviewPlayer
+import com.example.data.ProjectRepository
 import com.example.dsl.AssetRef
 import com.example.dsl.CompiledTimeline
 import com.example.dsl.CursorStyle
@@ -34,10 +36,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -53,7 +60,6 @@ data class StudioUiState(
     val compiled: CompiledTimeline = DslCompiler.compile(""),
     val bakedTimeline: BakedTimeline = BakedTimeline(compiled, emptyMap(), emptyMap()),
     val diagnostics: List<Diagnostic> = emptyList(),
-    val playheadNs: Long = 0L,
     val isPlaying: Boolean = false,
     val playbackSpeed: Float = 1.0f,
     val loopActiveScene: Boolean = false,
@@ -71,10 +77,7 @@ data class StudioUiState(
     val previewedSvg: BakedSvg? = null,
     val previewedAssetName: String? = null,
     val exportPresets: List<ExportPresetConfig> = emptyList()
-) {
-    val activeSceneIndex: Int
-        get() = compiled.sceneAt(playheadNs)?.index ?: 0
-}
+)
 
 class StudioViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as ScribeForgeApp
@@ -89,12 +92,30 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private val _uiState = MutableStateFlow(StudioUiState())
     val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()
 
-    val exportStatus: StateFlow<ExportStatus> = ExportStateBus.state
+    private val _playheadNs = MutableStateFlow(0L)
+    val playheadNs: StateFlow<Long> = _playheadNs.asStateFlow()
+
+    val exportStatus: StateFlow<ExportStatus> = combine(
+        _uiState.map { it.projectId }.distinctUntilChanged(),
+        ExportStateBus.state
+    ) { pid, status ->
+        when (status) {
+            is ExportStatus.Running -> if (pid.isEmpty() || status.projectId == pid) status else ExportStatus.Idle
+            is ExportStatus.Completed -> if (pid.isEmpty() || status.projectId == pid) status else ExportStatus.Idle
+            is ExportStatus.Failed -> if (pid.isEmpty() || status.projectId == pid) status else ExportStatus.Idle
+            ExportStatus.Idle -> ExportStatus.Idle
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ExportStatus.Idle)
+
     val mcpState = com.example.mcp.McpStateBus.state
 
     private val scriptInputFlow = MutableStateFlow("")
     private val undoStack = ArrayDeque<String>()
     private val redoStack = ArrayDeque<String>()
+    private var lastUndoPushMs = 0L
+    private var preDragScript: String? = null
+    private var lastCompiledKey: String? = null
+    private var lastAudioMixSig: String? = null
     private val decodedImageCache = mutableMapOf<String, Bitmap>()
     private var saveJob: Job? = null
     private var loadedProjectId: String? = null
@@ -126,12 +147,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                 importedAudio = audio
                             )
                         }
-                        compileAndBake(fresh.scriptContent, immediate = false)
+                        compileAndBake(fresh.scriptContent, immediate = false, force = true)
                     }
                 }
             }
         }
     }
+
+    fun currentActiveSceneIndex(): Int =
+        _uiState.value.compiled.sceneAt(_playheadNs.value)?.index ?: 0
 
     fun loadProject(projectId: String) {
         if (loadedProjectId == projectId) return
@@ -144,7 +168,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             val audio = projectRepo.listProjectAudio(projectId)
             undoStack.clear()
             redoStack.clear()
+            lastUndoPushMs = 0L
+            preDragScript = null
+            lastCompiledKey = null
+            lastAudioMixSig = null
             liveAudioPlayer.setPlaying(false, 0L)
+            _playheadNs.value = 0L
             _uiState.update {
                 it.copy(
                     projectId = entity.id,
@@ -154,7 +183,6 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     importedSvgs = svgs,
                     importedImages = imgs,
                     importedAudio = audio,
-                    playheadNs = 0L,
                     isPlaying = false,
                     selectedOpId = null,
                     canUndo = false,
@@ -162,15 +190,31 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
             scriptInputFlow.value = entity.scriptContent
-            compileAndBake(entity.scriptContent, immediate = true)
+            compileAndBake(entity.scriptContent, immediate = true, force = true)
         }
     }
 
     fun onScriptChanged(newValue: TextFieldValue) {
         val oldText = _uiState.value.scriptField.text
         if (oldText != newValue.text) {
-            if (undoStack.size > 40) undoStack.removeFirst()
-            undoStack.addLast(oldText)
+            val nowMs = SystemClock.uptimeMillis()
+            val lenDelta = abs(newValue.text.length - oldText.length)
+            val changedBoundaryChar = if (lenDelta == 1) {
+                val cursor = newValue.selection.start.coerceIn(0, newValue.text.length)
+                val ch = if (newValue.text.length > oldText.length && cursor > 0) newValue.text[cursor - 1] else null
+                ch == '\n' || ch == ' '
+            } else {
+                false
+            }
+            val shouldPushUndo = undoStack.isEmpty() ||
+                lenDelta > 1 ||
+                changedBoundaryChar ||
+                (nowMs - lastUndoPushMs >= 750L)
+            if (shouldPushUndo) {
+                if (undoStack.size >= 40) undoStack.removeFirst()
+                undoStack.addLast(oldText)
+                lastUndoPushMs = nowMs
+            }
             redoStack.clear()
         }
         _uiState.update {
@@ -187,8 +231,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun undoScript() {
         val prev = undoStack.removeLastOrNull() ?: return
         val current = _uiState.value.scriptField.text
-        if (redoStack.size > 40) redoStack.removeFirst()
+        if (redoStack.size >= 40) redoStack.removeFirst()
         redoStack.addLast(current)
+        lastUndoPushMs = 0L
         _uiState.update {
             it.copy(
                 scriptField = TextFieldValue(prev, selection = TextRange(prev.length)),
@@ -203,8 +248,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun redoScript() {
         val next = redoStack.removeLastOrNull() ?: return
         val current = _uiState.value.scriptField.text
-        if (undoStack.size > 40) undoStack.removeFirst()
+        if (undoStack.size >= 40) undoStack.removeFirst()
         undoStack.addLast(current)
+        lastUndoPushMs = 0L
         _uiState.update {
             it.copy(
                 scriptField = TextFieldValue(next, selection = TextRange(next.length)),
@@ -281,30 +327,33 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun togglePlayPause() {
         val state = _uiState.value
+        val curPlayhead = _playheadNs.value
         if (state.isPlaying) {
-            liveAudioPlayer.setPlaying(false, state.playheadNs)
+            liveAudioPlayer.setPlaying(false, curPlayhead)
             _uiState.update { it.copy(isPlaying = false) }
         } else {
             val totalNs = state.compiled.totalDurationNs.coerceAtLeast(1_000_000L)
-            val startPlayhead = if (state.playheadNs >= totalNs - 30_000_000L) 0L else state.playheadNs
+            val startPlayhead = if (curPlayhead >= totalNs - 30_000_000L) 0L else curPlayhead
             liveAudioPlayer.setSpeed(state.playbackSpeed)
             liveAudioPlayer.setMuted(state.audioMuted)
             liveAudioPlayer.setPlaying(true, startPlayhead)
-            _uiState.update { it.copy(isPlaying = true, playheadNs = startPlayhead, selectedOpId = null) }
+            _playheadNs.value = startPlayhead
+            _uiState.update { it.copy(isPlaying = true, selectedOpId = null) }
         }
     }
 
     fun advancePlayheadBy(dtNs: Long) {
         val state = _uiState.value
         if (!state.isPlaying) return
+        val curPlayhead = _playheadNs.value
         val scaledDt = (dtNs.coerceIn(0L, 50_000_000L) * state.playbackSpeed).toLong()
-        val next = state.playheadNs + scaledDt
+        val next = curPlayhead + scaledDt
 
         if (state.loopActiveScene) {
-            val activeScene = state.compiled.sceneAt(state.playheadNs)
+            val activeScene = state.compiled.sceneAt(curPlayhead)
             if (activeScene != null && next >= activeScene.endNs) {
                 liveAudioPlayer.seekTo(activeScene.startNs)
-                _uiState.update { it.copy(playheadNs = activeScene.startNs) }
+                _playheadNs.value = activeScene.startNs
                 return
             }
         }
@@ -312,10 +361,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val maxDur = state.compiled.totalDurationNs
         if (next >= maxDur) {
             liveAudioPlayer.setPlaying(false, maxDur)
-            _uiState.update { it.copy(playheadNs = maxDur, isPlaying = false) }
+            _playheadNs.value = maxDur
+            _uiState.update { it.copy(isPlaying = false) }
         } else {
             liveAudioPlayer.syncPlayhead(next)
-            _uiState.update { it.copy(playheadNs = next) }
+            _playheadNs.value = next
         }
     }
 
@@ -323,15 +373,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val maxDur = _uiState.value.compiled.totalDurationNs
         val clamped = timeNs.coerceIn(0L, maxDur)
         liveAudioPlayer.seekTo(clamped)
-        _uiState.update { it.copy(playheadNs = clamped) }
+        _playheadNs.value = clamped
     }
 
     fun selectOpAt(logicalX: Float, logicalY: Float) {
         val state = _uiState.value
-        val activeScene = state.compiled.sceneAt(state.playheadNs) ?: return
+        val curPlayhead = _playheadNs.value
+        val activeScene = state.compiled.sceneAt(curPlayhead) ?: return
         val candidates = state.compiled.opsForScene(activeScene.index)
             .filter {
-                it.startNs <= state.playheadNs &&
+                it.startNs <= curPlayhead &&
                     it.payload !is OpPayload.Camera &&
                     it.payload !is OpPayload.Erase
             }
@@ -343,6 +394,28 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 abs(logicalY - b.cy) <= (b.height * 0.55f).coerceAtLeast(80f)
         }
         _uiState.update { it.copy(selectedOpId = hit?.opId) }
+    }
+
+    fun beginDragOp() {
+        preDragScript = _uiState.value.scriptField.text
+    }
+
+    fun endDragOp() {
+        val initial = preDragScript ?: return
+        preDragScript = null
+        val final = _uiState.value.scriptField.text
+        if (initial != final) {
+            if (undoStack.size >= 40) undoStack.removeFirst()
+            undoStack.addLast(initial)
+            redoStack.clear()
+            lastUndoPushMs = 0L
+            _uiState.update {
+                it.copy(
+                    canUndo = undoStack.isNotEmpty(),
+                    canRedo = redoStack.isNotEmpty()
+                )
+            }
+        }
     }
 
     fun dragSelectedOpTo(logicalX: Float, logicalY: Float) {
@@ -442,7 +515,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun applyMusicToActiveScene(musicFileName: String) {
         val state = _uiState.value
-        val activeScene = state.compiled.sceneAt(state.playheadNs)
+        val activeScene = state.compiled.sceneAt(_playheadNs.value)
         val lines = state.scriptField.text.split('\n').toMutableList()
         val sceneRegex = Regex("^\\s*@scene\\s+${Regex.escape(activeScene?.id ?: "")}\\b(.*)$")
         var matched = false
@@ -484,9 +557,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun replaceScriptText(newText: String, cursorPos: Int = newText.length) {
         val oldText = _uiState.value.scriptField.text
         if (oldText != newText) {
-            if (undoStack.size > 40) undoStack.removeFirst()
+            if (undoStack.size >= 40) undoStack.removeFirst()
             undoStack.addLast(oldText)
             redoStack.clear()
+            lastUndoPushMs = 0L
         }
         _uiState.update {
             it.copy(
@@ -497,7 +571,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
         scriptInputFlow.value = newText
         scheduleSave()
-        viewModelScope.launch { compileAndBake(newText) }
+        viewModelScope.launch { compileAndBake(newText, force = true) }
     }
 
     fun buildCompactLlmPrompt(): String =
@@ -607,8 +681,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         currentSceneOnly: Boolean
     ) {
         val s = _uiState.value
-        val sceneIdx = if (currentSceneOnly && s.compiled.scenes.size > 1) s.activeSceneIndex else null
-        liveAudioPlayer.setPlaying(false, s.playheadNs)
+        val curPlayhead = _playheadNs.value
+        val sceneIdx = if (currentSceneOnly && s.compiled.scenes.size > 1) {
+            s.compiled.sceneAt(curPlayhead)?.index ?: 0
+        } else {
+            null
+        }
+        liveAudioPlayer.setPlaying(false, curPlayhead)
         _uiState.update { it.copy(isPlaying = false) }
 
         ExportForegroundService.startExport(
@@ -621,7 +700,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     includeAudio = includeAudio,
                     bitrateBps = (customBitrateMbps * 1_000_000).coerceIn(2_000_000, 60_000_000),
                     sceneIndexOnly = sceneIdx
-                )
+                ),
+                defaultCursor = s.defaultCursor.dslName
             )
         )
     }
@@ -634,15 +714,25 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         ExportStateBus.reset()
     }
 
-    private suspend fun compileAndBake(source: String, immediate: Boolean = false) {
+    private suspend fun compileAndBake(
+        source: String,
+        immediate: Boolean = false,
+        force: Boolean = false
+    ) {
         val pid = _uiState.value.projectId
+        val cursor = _uiState.value.defaultCursor
+        val compileKey = "$pid|${cursor.dslName}|$source"
+        if (!force && compileKey == lastCompiledKey) return
+        lastCompiledKey = compileKey
+
         val compiled = withContext(compilerDispatcher) {
-            DslCompiler.compile(source, _uiState.value.defaultCursor)
+            DslCompiler.compile(source, cursor)
         }
         val (svgs, images) = withContext(assetIoDispatcher) {
             val svgMap = mutableMapOf<String, BakedSvg>()
             val imgMap = mutableMapOf<String, Bitmap>()
-            val assetsDir = File(app.filesDir, "projects/$pid/assets")
+            val assetsDir = File(app.filesDir, "projects/$pid/assets").canonicalFile
+            val assetsPrefix = assetsDir.path.trimEnd(File.separatorChar) + File.separatorChar
             for (op in compiled.ops) {
                 when (val payload = op.payload) {
                     is OpPayload.DrawSvg -> {
@@ -657,9 +747,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             if (cached != null && !cached.isRecycled) {
                                 imgMap[payload.path] = cached
                             } else {
-                                val candidate = File(assetsDir, payload.path.substringAfterLast('/'))
-                                val file = if (candidate.exists()) candidate else File(assetsDir, payload.path)
-                                decodeSampledBitmap(file, 1440)?.let { bmp ->
+                                val cleanRel = payload.path.replace('\\', '/').trimStart('/')
+                                val relFile = File(assetsDir, cleanRel).canonicalFile
+                                val resolvedFile = if (relFile.path.startsWith(assetsPrefix) && relFile.isFile) {
+                                    relFile
+                                } else {
+                                    val byName = File(assetsDir, cleanRel.substringAfterLast('/')).canonicalFile
+                                    if (byName.path.startsWith(assetsPrefix) && byName.isFile) byName else null
+                                }
+                                resolvedFile?.let { decodeSampledBitmap(it, 1440) }?.let { bmp ->
                                     decodedImageCache[payload.path] = bmp
                                     imgMap[payload.path] = bmp
                                 }
@@ -671,18 +767,28 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
             svgMap to imgMap
         }
-        val audioClips = withContext(assetIoDispatcher) {
-            AudioMixBuilder.buildClips(app, pid, compiled, includeAudio = true)
+
+        val audioSig = buildString {
+            append(pid).append('|').append(compiled.totalDurationNs).append('|')
+            compiled.scenes.forEach { append(it.musicPath).append('@').append(it.startNs).append('-').append(it.endNs).append(';') }
+            compiled.sfxEvents.forEach { append(it.kind.name).append('@').append(it.timeNs).append(':').append(it.gain).append(';') }
         }
-        liveAudioPlayer.setTimelineMix(audioClips, compiled.totalDurationNs)
+        if (force || audioSig != lastAudioMixSig) {
+            val audioClips = withContext(assetIoDispatcher) {
+                AudioMixBuilder.buildClips(app, pid, compiled, includeAudio = true)
+            }
+            lastAudioMixSig = audioSig
+            liveAudioPlayer.setTimelineMix(audioClips, compiled.totalDurationNs)
+        }
+
+        val clampedPlayhead = if (immediate) 0L else _playheadNs.value.coerceIn(0L, compiled.totalDurationNs)
+        _playheadNs.value = clampedPlayhead
 
         _uiState.update { state ->
-            val clampedPlayhead = state.playheadNs.coerceIn(0L, compiled.totalDurationNs)
             state.copy(
                 compiled = compiled,
                 bakedTimeline = BakedTimeline(compiled, svgs, images),
-                diagnostics = compiled.diagnostics,
-                playheadNs = if (immediate) 0L else clampedPlayhead
+                diagnostics = compiled.diagnostics
             )
         }
     }
@@ -705,11 +811,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             delay(400L)
             val s = _uiState.value
             if (s.projectId.isNotEmpty()) {
-                val aspect = when {
-                    s.compiled.logicalWidth == s.compiled.logicalHeight -> "1:1"
-                    s.compiled.logicalHeight > s.compiled.logicalWidth -> "9:16"
-                    else -> "16:9"
-                }
+                val aspect = ProjectRepository.computeAspectRatioLabel(
+                    s.compiled.logicalWidth,
+                    s.compiled.logicalHeight
+                )
                 projectRepo.saveScript(
                     projectId = s.projectId,
                     title = s.title,

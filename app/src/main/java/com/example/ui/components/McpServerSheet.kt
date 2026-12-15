@@ -284,9 +284,9 @@ fun McpServerSheet(
                             )
                             IconButton(
                                 onClick = { copyToClipboard("Local MCP URL", "${state.localEndpointUrl}/mcp") },
-                                modifier = Modifier.size(28.dp)
+                                modifier = Modifier.size(48.dp)
                             ) {
-                                Icon(Icons.Filled.ContentCopy, null, modifier = Modifier.size(14.dp))
+                                Icon(Icons.Filled.ContentCopy, contentDescription = "Copy local MCP URL", modifier = Modifier.size(16.dp))
                             }
                         }
 
@@ -306,9 +306,9 @@ fun McpServerSheet(
                                 }
                                 IconButton(
                                     onClick = { copyToClipboard("LAN MCP URL", "${state.lanEndpointUrl}/mcp") },
-                                    modifier = Modifier.size(28.dp)
+                                    modifier = Modifier.size(48.dp)
                                 ) {
-                                    Icon(Icons.Filled.ContentCopy, null, modifier = Modifier.size(14.dp))
+                                    Icon(Icons.Filled.ContentCopy, contentDescription = "Copy LAN MCP URL", modifier = Modifier.size(16.dp))
                                 }
                             }
                         }
@@ -441,27 +441,42 @@ fun McpServerSheet(
                         }
                         IconButton(
                             onClick = { copyToClipboard("Token", state.authToken) },
-                            modifier = Modifier.size(32.dp).testTag("copy_token_button")
+                            modifier = Modifier.size(48.dp).testTag("copy_token_button")
                         ) {
-                            Icon(Icons.Filled.ContentCopy, null, modifier = Modifier.size(16.dp))
+                            Icon(Icons.Filled.ContentCopy, contentDescription = "Copy Bearer token", modifier = Modifier.size(18.dp))
                         }
                         IconButton(
                             onClick = {
                                 val refreshed = McpServerController.regenerateToken(context)
                                 copyToClipboard("Regenerated token", refreshed)
                             },
-                            modifier = Modifier.size(32.dp).testTag("regen_token_button")
+                            modifier = Modifier.size(48.dp).testTag("regen_token_button")
                         ) {
-                            Icon(Icons.Filled.Refresh, null, modifier = Modifier.size(16.dp))
+                            Icon(Icons.Filled.Refresh, contentDescription = "Regenerate Bearer token", modifier = Modifier.size(18.dp))
                         }
                     }
                 }
             } else {
-                Text(
-                    text = "No-Auth allows AI agents to connect without sending a Bearer token header. Ideal for quick sandbox testing.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Surface(
+                    color = if (enableTunnel) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceVariant,
+                    shape = MaterialTheme.shapes.small,
+                    border = BorderStroke(
+                        1.dp,
+                        if (enableTunnel) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outlineVariant
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = if (enableTunnel) {
+                            "Warning: Public TryCloudflare Tunnel is enabled without authentication. Anyone with the URL can read and modify your projects. Switch to Token Auth for remote access."
+                        } else {
+                            "No-Auth allows AI agents to connect without sending a Bearer token header. Suitable only for trusted local testing."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (enableTunnel) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
             }
 
             HorizontalDivider()

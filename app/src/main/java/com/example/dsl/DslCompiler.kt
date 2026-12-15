@@ -777,6 +777,12 @@ object DslCompiler {
             accentArgb = 0xFF38BDF8.toInt(),
             secondaryArgb = 0xFFFB7185.toInt()
         )
+        "chalkboard" -> ThemeDefaults(
+            bgArgb = 0xFF1A2E22.toInt(),
+            inkArgb = 0xFFF8FAFC.toInt(),
+            accentArgb = 0xFF34D399.toInt(),
+            secondaryArgb = 0xFFFBBF24.toInt()
+        )
         "warm_paper" -> ThemeDefaults(
             bgArgb = 0xFFFBF7EE.toInt(),
             inkArgb = 0xFF1F2421.toInt(),

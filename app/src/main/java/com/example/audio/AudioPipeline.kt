@@ -24,6 +24,7 @@ import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.min
 
 class TtsVoiceCache(private val cacheRoot: File) : VoiceDurationProvider {
@@ -260,7 +261,8 @@ class AudioPrePassEngine(private val context: Context) {
     suspend fun encodeMixedAacTrack(
         clips: List<SceneAudioClip>,
         totalDurationNs: Long,
-        outAacFile: File
+        outAacFile: File,
+        cancelFlag: AtomicBoolean? = null
     ): Boolean = withContext(Dispatchers.Default) {
         if (clips.isEmpty()) return@withContext false
 
@@ -289,12 +291,15 @@ class AudioPrePassEngine(private val context: Context) {
             var currentSample = 0L
             var inputDone = false
             var outputDone = false
+            var idleLoops = 0
             val bufInfo = MediaCodec.BufferInfo()
 
-            while (!outputDone) {
+            while (!outputDone && idleLoops < 600 && cancelFlag?.get() != true) {
+                var madeProgress = false
                 if (!inputDone) {
-                    val inIdx = codec.dequeueInputBuffer(5000)
+                        val inIdx = codec.dequeueInputBuffer(5000)
                     if (inIdx >= 0) {
+                        madeProgress = true
                         val inBuffer = codec.getInputBuffer(inIdx)!!
                         inBuffer.clear()
                         if (currentSample >= totalSamples) {
@@ -323,6 +328,7 @@ class AudioPrePassEngine(private val context: Context) {
                 val outIdx = codec.dequeueOutputBuffer(bufInfo, 5000)
                 when {
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        madeProgress = true
                         if (!muxerStarted) {
                             trackIndex = muxer.addTrack(codec.outputFormat)
                             muxer.start()
@@ -330,6 +336,7 @@ class AudioPrePassEngine(private val context: Context) {
                         }
                     }
                     outIdx >= 0 -> {
+                        madeProgress = true
                         val encoded = codec.getOutputBuffer(outIdx)!!
                         if ((bufInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && bufInfo.size > 0 && muxerStarted) {
                             encoded.position(bufInfo.offset)
@@ -342,8 +349,9 @@ class AudioPrePassEngine(private val context: Context) {
                         }
                     }
                 }
+                if (madeProgress) idleLoops = 0 else idleLoops++
             }
-            true
+            outputDone && muxerStarted && cancelFlag?.get() != true
         } catch (_: Exception) {
             false
         } finally {

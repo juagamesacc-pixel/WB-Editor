@@ -11,9 +11,11 @@ import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import com.example.R
 import com.example.ScribeForgeApp
+import com.example.dsl.CursorStyle
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -28,18 +30,20 @@ import java.util.concurrent.atomic.AtomicBoolean
 sealed interface ExportStatus {
     data object Idle : ExportStatus
     data class Running(
+        val projectId: String,
         val phase: String,
         val currentFrame: Int,
         val totalFrames: Int,
         val progress: Float
     ) : ExportStatus
     data class Completed(
+        val projectId: String,
         val mediaUri: Uri,
         val displayName: String,
         val elapsedMs: Long,
         val totalFrames: Int
     ) : ExportStatus
-    data class Failed(val message: String) : ExportStatus
+    data class Failed(val projectId: String, val message: String) : ExportStatus
 }
 
 object ExportStateBus {
@@ -69,7 +73,8 @@ data class ExportJobRequest(
     val projectId: String,
     val projectTitle: String,
     val scriptSource: String,
-    val preset: ExportPresetConfig
+    val preset: ExportPresetConfig,
+    val defaultCursor: String? = null
 )
 
 class ExportForegroundService : Service() {
@@ -94,7 +99,7 @@ class ExportForegroundService : Service() {
         }
 
         ensureNotificationChannel()
-        val notification = buildNotification("Preparing ${req.preset.resolution.label} export...", 0, 100)
+        val notification = buildNotification(getString(R.string.export_notif_preparing, req.preset.resolution.label), 0, 100)
         if (Build.VERSION.SDK_INT >= 35) {
             startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING)
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -113,29 +118,37 @@ class ExportForegroundService : Service() {
         activeJob = scope.launch {
             val app = application as ScribeForgeApp
             val exporter = EglVideoExporter(applicationContext, app.svgRepo)
+            var lastNotifMs = 0L
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val result = exporter.export(
                 projectId = req.projectId,
                 projectTitle = req.projectTitle,
                 scriptSource = req.scriptSource,
                 preset = req.preset,
-                cancelFlag = ExportStateBus.cancelFlag
+                cancelFlag = ExportStateBus.cancelFlag,
+                defaultCursorOverride = req.defaultCursor?.let { CursorStyle.fromDsl(it) }
             ) { phase, frame, total ->
                 val pct = if (total > 0) ((frame * 100) / total).coerceIn(0, 100) else 0
                 ExportStateBus.update(
                     ExportStatus.Running(
+                        projectId = req.projectId,
                         phase = phase,
                         currentFrame = frame,
                         totalFrames = total,
                         progress = if (total > 0) frame.toFloat() / total.toFloat() else 0f
                     )
                 )
-                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                nm.notify(NOTIF_ID, buildNotification("$phase ($pct%)", pct, 100))
+                val now = SystemClock.uptimeMillis()
+                if (now - lastNotifMs >= 250L || frame == total) {
+                    lastNotifMs = now
+                    nm.notify(NOTIF_ID, buildNotification("$phase ($pct%)", pct, 100))
+                }
             }
 
             if (result.success && result.mediaUri != null) {
                 ExportStateBus.update(
                     ExportStatus.Completed(
+                        projectId = req.projectId,
                         mediaUri = result.mediaUri,
                         displayName = result.displayName ?: "ScribeForge.mp4",
                         elapsedMs = result.elapsedMs,
@@ -144,7 +157,7 @@ class ExportForegroundService : Service() {
                 )
             } else {
                 ExportStateBus.update(
-                    ExportStatus.Failed(result.errorMessage ?: "Export failed")
+                    ExportStatus.Failed(req.projectId, result.errorMessage ?: "Export failed")
                 )
             }
             releaseWakeLock()
@@ -157,8 +170,9 @@ class ExportForegroundService : Service() {
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         // Android 15+ FGS quota timeout handler: flush cleanly within 2s to prevent ANR
+        val activeProjectId = ExportStateBus.pendingJobRequest?.projectId.orEmpty()
         ExportStateBus.requestCancel()
-        ExportStateBus.update(ExportStatus.Failed("Export paused by system time limit"))
+        ExportStateBus.update(ExportStatus.Failed(activeProjectId, getString(R.string.export_timeout_error)))
         activeJob?.cancel()
         releaseWakeLock()
         stopSelf()
@@ -182,7 +196,7 @@ class ExportForegroundService : Service() {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val ch = NotificationChannel(
                 CHANNEL_ID,
-                "Video Exports",
+                getString(R.string.export_channel_name),
                 NotificationManager.IMPORTANCE_LOW
             )
             nm.createNotificationChannel(ch)
@@ -191,8 +205,8 @@ class ExportForegroundService : Service() {
 
     private fun buildNotification(text: String, progress: Int, max: Int): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("ScribeForge Export")
+            .setSmallIcon(R.drawable.ic_stat_scribeforge)
+            .setContentTitle(getString(R.string.export_notif_title))
             .setContentText(text)
             .setOngoing(true)
             .setProgress(max, progress, max <= 0)
@@ -206,7 +220,15 @@ class ExportForegroundService : Service() {
 
         fun startExport(context: Context, request: ExportJobRequest) {
             ExportStateBus.pendingJobRequest = request
-            ExportStateBus.update(ExportStatus.Running("Starting encoder...", 0, 1, 0f))
+            ExportStateBus.update(
+                ExportStatus.Running(
+                    projectId = request.projectId,
+                    phase = context.getString(R.string.export_notif_starting),
+                    currentFrame = 0,
+                    totalFrames = 1,
+                    progress = 0f
+                )
+            )
             val intent = Intent(context, ExportForegroundService::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)

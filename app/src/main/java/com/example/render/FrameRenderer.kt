@@ -1,5 +1,6 @@
 package com.example.render
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -16,6 +17,8 @@ import android.text.StaticLayout
 import android.text.TextPaint
 import android.text.TextUtils
 import android.util.LruCache
+import androidx.core.content.res.ResourcesCompat
+import com.example.R
 import com.example.dsl.ChartKind
 import com.example.dsl.CompiledTimeline
 import com.example.dsl.CursorStyle
@@ -37,6 +40,32 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 data class Viewport(val widthPx: Int, val heightPx: Int)
+
+data class CameraState(val zoom: Float, val panX: Float, val panY: Float)
+
+fun resolveSceneCameraState(
+    compiled: CompiledTimeline,
+    sceneIndex: Int,
+    timeNs: Long
+): CameraState {
+    val logW = compiled.logicalWidth.toFloat().coerceAtLeast(1f)
+    val logH = compiled.logicalHeight.toFloat().coerceAtLeast(1f)
+    var camZoom = 1.0f
+    var camPanX = logW * 0.5f
+    var camPanY = logH * 0.5f
+    val sceneOps = compiled.opsForScene(sceneIndex)
+    for (op in sceneOps) {
+        val payload = op.payload
+        if (payload is OpPayload.Camera && timeNs >= op.startNs) {
+            val rawT = ((timeNs - op.startNs).toFloat() / (op.endNs - op.startNs).coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+            val eased = op.easing.apply(rawT)
+            camZoom += (payload.targetZoom - camZoom) * eased
+            camPanX += (payload.targetPanX - camPanX) * eased
+            camPanY += (payload.targetPanY - camPanY) * eased
+        }
+    }
+    return CameraState(camZoom.coerceAtLeast(0.05f), camPanX, camPanY)
+}
 
 data class BakedTimeline(
     val compiled: CompiledTimeline,
@@ -98,9 +127,12 @@ interface FrameRenderer {
     )
 }
 
-class DeterministicFrameRenderer : FrameRenderer {
+class DeterministicFrameRenderer(
+    private val context: Context? = null
+) : FrameRenderer {
 
     private val scratch = RenderScratchpad()
+    private val appContext = context?.applicationContext
 
     private val chartPalette = intArrayOf(
         0xFF3B5BDB.toInt(),
@@ -174,11 +206,36 @@ class DeterministicFrameRenderer : FrameRenderer {
         val style = if (bold) Typeface.BOLD else Typeface.NORMAL
         return when (fontName.lowercase(Locale.US)) {
             "serif" -> Typeface.create(Typeface.SERIF, style)
-            "mono", "monospace", "code" -> Typeface.create(Typeface.MONOSPACE, style)
+            "mono", "monospace", "code" -> {
+                val base = loadBundledFont(R.font.jetbrains_mono) ?: Typeface.MONOSPACE
+                Typeface.create(base, style)
+            }
             "hand", "cursive", "script" -> Typeface.create("cursive", style)
             "condensed", "narrow" -> Typeface.create("sans-serif-condensed", style)
-            else -> Typeface.create(Typeface.SANS_SERIF, style)
+            "inter" -> {
+                val base = loadBundledFont(R.font.inter) ?: Typeface.SANS_SERIF
+                Typeface.create(base, style)
+            }
+            else -> {
+                val base = loadBundledFont(R.font.plus_jakarta_sans) ?: Typeface.SANS_SERIF
+                Typeface.create(base, style)
+            }
         }
+    }
+
+    private fun loadBundledFont(resId: Int): Typeface? {
+        val ctx = appContext ?: return null
+        return bundledFontCache.getOrPut(resId) {
+            try {
+                ResourcesCompat.getFont(ctx, resId)
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
+    companion object {
+        private val bundledFontCache = java.util.concurrent.ConcurrentHashMap<Int, Typeface?>()
     }
 
     private fun renderSceneTransition(
@@ -292,19 +349,10 @@ class DeterministicFrameRenderer : FrameRenderer {
         val sceneOps = timeline.compiled.opsForScene(scene.index)
 
         // Resolve virtual 2D camera state at timeNs
-        var camZoom = 1.0f
-        var camPanX = logW * 0.5f
-        var camPanY = logH * 0.5f
-        for (op in sceneOps) {
-            val payload = op.payload
-            if (payload is OpPayload.Camera && timeNs >= op.startNs) {
-                val rawT = ((timeNs - op.startNs).toFloat() / (op.endNs - op.startNs).coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
-                val eased = op.easing.apply(rawT)
-                camZoom = lerp(camZoom, payload.targetZoom, eased)
-                camPanX = lerp(camPanX, payload.targetPanX, eased)
-                camPanY = lerp(camPanY, payload.targetPanY, eased)
-            }
-        }
+        val cam = resolveSceneCameraState(timeline.compiled, scene.index, timeNs)
+        val camZoom = cam.zoom
+        val camPanX = cam.panX
+        val camPanY = cam.panY
 
         canvas.save()
         canvas.translate(logW * 0.5f, logH * 0.5f)

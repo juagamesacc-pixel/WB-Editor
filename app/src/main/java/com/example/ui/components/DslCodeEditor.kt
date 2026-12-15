@@ -5,9 +5,11 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -15,6 +17,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
@@ -158,6 +161,7 @@ fun DslCodeEditor(
         }
 
         // Line-numbered syntax-highlighted code surface
+        val hScroll = rememberScrollState()
         Row(
             modifier = Modifier
                 .weight(1f)
@@ -188,33 +192,39 @@ fun DslCodeEditor(
                 }
             }
 
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(horizontal = 10.dp, vertical = 10.dp)
-            ) {
-                BasicTextField(
-                    value = scriptField,
-                    onValueChange = { next ->
-                        onScriptChange(applyAutoIndentIfNewline(scriptField, next))
-                    },
-                    textStyle = TextStyle(
-                        fontFamily = MonoFontFamily,
-                        fontSize = 12.5.sp,
-                        lineHeight = 19.sp,
-                        color = MaterialTheme.colorScheme.onSurface
-                    ),
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Ascii,
-                        autoCorrectEnabled = false,
-                        capitalization = KeyboardCapitalization.None
-                    ),
-                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                    visualTransformation = visualTransformation,
+            BoxWithConstraints(modifier = Modifier.weight(1f)) {
+                val viewportMinWidth = this@BoxWithConstraints.maxWidth
+                val textFieldMinWidth = (viewportMinWidth - 20.dp).coerceAtLeast(120.dp)
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .testTag("dsl_code_editor")
-                )
+                        .horizontalScroll(hScroll)
+                        .widthIn(min = viewportMinWidth)
+                        .padding(horizontal = 10.dp, vertical = 10.dp)
+                ) {
+                    BasicTextField(
+                        value = scriptField,
+                        onValueChange = { next: TextFieldValue ->
+                            onScriptChange(applyAutoIndentIfNewline(scriptField, next))
+                        },
+                        textStyle = TextStyle(
+                            fontFamily = MonoFontFamily,
+                            fontSize = 12.5.sp,
+                            lineHeight = 19.sp,
+                            color = MaterialTheme.colorScheme.onSurface
+                        ),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Ascii,
+                            autoCorrectEnabled = false,
+                            capitalization = KeyboardCapitalization.None
+                        ),
+                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                        visualTransformation = visualTransformation,
+                        modifier = Modifier
+                            .widthIn(min = textFieldMinWidth)
+                            .testTag("dsl_code_editor")
+                    )
+                }
             }
         }
 
@@ -265,11 +275,11 @@ fun DslCodeEditor(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(if (isImeVisible) 36.dp else 42.dp)
+                    .height(if (isImeVisible) 40.dp else 48.dp)
                     .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 if (isImeVisible) {
                     IconButton(
@@ -277,7 +287,7 @@ fun DslCodeEditor(
                             keyboardController?.hide()
                             focusManager.clearFocus()
                         },
-                        modifier = Modifier.size(32.dp).testTag("hide_keyboard_button")
+                        modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 40.dp).testTag("hide_keyboard_button")
                     ) {
                         Icon(
                             imageVector = Icons.Filled.KeyboardHide,
@@ -289,13 +299,13 @@ fun DslCodeEditor(
                     if (onTogglePreviewCollapsed != null) {
                         IconButton(
                             onClick = onTogglePreviewCollapsed,
-                            modifier = Modifier.size(32.dp).testTag("toggle_preview_while_typing_button")
+                            modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 40.dp).testTag("toggle_preview_while_typing_button")
                         ) {
                             Icon(
                                 imageVector = if (previewCollapsed) Icons.Filled.Visibility else Icons.Filled.VisibilityOff,
                                 contentDescription = if (previewCollapsed) "Show preview" else "Hide preview while typing",
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(17.dp)
+                                modifier = Modifier.size(18.dp)
                             )
                         }
                     }
@@ -304,7 +314,7 @@ fun DslCodeEditor(
                 IconButton(
                     onClick = onUndo,
                     enabled = canUndo,
-                    modifier = Modifier.size(if (isImeVisible) 30.dp else 34.dp).testTag("undo_button")
+                    modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp).testTag("undo_button")
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.Undo,
@@ -317,7 +327,7 @@ fun DslCodeEditor(
                 IconButton(
                     onClick = onRedo,
                     enabled = canRedo,
-                    modifier = Modifier.size(if (isImeVisible) 30.dp else 34.dp).testTag("redo_button")
+                    modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp).testTag("redo_button")
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.Redo,
@@ -474,10 +484,16 @@ private fun computeDslSuggestions(text: String, cursor: Int): List<Pair<String, 
             "hand" to "hand",
             "condensed" to "condensed"
         )
+        trimmed.startsWith("@theme") -> listOf(
+            "whiteboard_modern" to "whiteboard_modern",
+            "dark_slate" to "dark_slate",
+            "warm_paper" to "warm_paper",
+            "chalkboard" to "chalkboard"
+        )
         trimmed.startsWith("@") -> listOf(
             "@scene" to "@scene s1 | bg:#FAFAFA",
             "@font" to "@font hand",
-            "@theme" to "@theme chalkboard",
+            "@theme" to "@theme dark_slate",
             "@hand" to "@hand stylus"
         )
         trimmed.startsWith("transition") -> listOf(

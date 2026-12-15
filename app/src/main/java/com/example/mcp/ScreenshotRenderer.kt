@@ -9,12 +9,14 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import com.example.dsl.CompiledTimeline
+import com.example.dsl.CursorStyle
 import com.example.dsl.DslCompiler
 import com.example.dsl.OpPayload
 import com.example.dsl.TimelineOp
 import com.example.render.BakedTimeline
 import com.example.render.DeterministicFrameRenderer
 import com.example.render.Viewport
+import com.example.render.resolveSceneCameraState
 import com.example.svg.BakedSvg
 import com.example.svg.SvgAssetRepository
 import java.io.ByteArrayOutputStream
@@ -39,7 +41,7 @@ class ScreenshotRenderer(
     private val context: Context,
     private val svgRepo: SvgAssetRepository
 ) {
-    private val renderer = DeterministicFrameRenderer()
+    private val renderer = DeterministicFrameRenderer(context)
 
     fun renderFrame(
         projectId: String,
@@ -50,9 +52,10 @@ class ScreenshotRenderer(
         requestedWidth: Int? = null,
         requestedHeight: Int? = null,
         showOpBounds: Boolean = false,
-        format: String = "png"
+        format: String = "png",
+        defaultCursorOverride: CursorStyle? = null
     ): ScreenshotRenderResult {
-        val compiled = DslCompiler.compile(scriptSource)
+        val compiled = DslCompiler.compile(scriptSource, defaultCursorOverride = defaultCursorOverride)
         val targetScene = if (!sceneId.isNullOrBlank()) {
             compiled.scenes.firstOrNull { it.id.equals(sceneId, ignoreCase = true) }
         } else {
@@ -76,7 +79,8 @@ class ScreenshotRenderer(
 
         val svgMap = mutableMapOf<String, BakedSvg>()
         val imgMap = mutableMapOf<String, Bitmap>()
-        val assetsDir = File(context.filesDir, "projects/$projectId/assets")
+        val assetsDir = File(context.filesDir, "projects/$projectId/assets").canonicalFile
+        val assetsPrefix = assetsDir.path + File.separator
 
         try {
             for (op in compiled.ops) {
@@ -89,10 +93,17 @@ class ScreenshotRenderer(
                     }
                     is OpPayload.DrawImage -> {
                         if (!imgMap.containsKey(payload.path)) {
-                            val candidate = File(assetsDir, payload.path.substringAfterLast('/'))
-                            val file = if (candidate.exists()) candidate else File(assetsDir, payload.path)
-                            decodeSampledBitmap(file, 1280)?.let { bmp ->
-                                imgMap[payload.path] = bmp
+                            val file = listOf(
+                                File(assetsDir, payload.path.substringAfterLast('/').substringAfterLast('\\')),
+                                File(assetsDir, payload.path)
+                            ).firstOrNull { cand ->
+                                val canon = try { cand.canonicalFile } catch (_: Exception) { null }
+                                canon != null && canon.path.startsWith(assetsPrefix) && canon.exists() && canon.isFile
+                            }
+                            if (file != null) {
+                                decodeSampledBitmap(file, 1280)?.let { bmp ->
+                                    imgMap[payload.path] = bmp
+                                }
                             }
                         }
                     }
@@ -150,6 +161,67 @@ class ScreenshotRenderer(
                 activeSceneIndex = activeScene?.index ?: 0,
                 visibleOps = visibleOpInfo
             )
+        } finally {
+            imgMap.values.forEach { if (!it.isRecycled) it.recycle() }
+        }
+    }
+
+    fun renderThumbnailBitmap(
+        projectId: String,
+        scriptSource: String,
+        defaultCursorOverride: CursorStyle? = null,
+        requestedWidth: Int = 240
+    ): Bitmap? {
+        val compiled = DslCompiler.compile(scriptSource, defaultCursorOverride = defaultCursorOverride)
+        val firstScene = compiled.scenes.firstOrNull()
+        val targetTimeNs = if (firstScene != null) {
+            val dur = (firstScene.endNs - firstScene.startNs).coerceAtLeast(1L)
+            (firstScene.startNs + (dur * 0.72f).toLong())
+                .coerceIn(firstScene.startNs, (firstScene.endNs - 1_000_000L).coerceAtLeast(firstScene.startNs))
+        } else {
+            0L
+        }
+        val logW = compiled.logicalWidth.coerceAtLeast(1)
+        val logH = compiled.logicalHeight.coerceAtLeast(1)
+        val (outW, outH) = resolveOutputSize(logW, logH, requestedWidth.coerceIn(160, 480), null)
+
+        val svgMap = mutableMapOf<String, BakedSvg>()
+        val imgMap = mutableMapOf<String, Bitmap>()
+        val assetsDir = File(context.filesDir, "projects/$projectId/assets").canonicalFile
+        val assetsPrefix = assetsDir.path + File.separator
+
+        return try {
+            for (op in compiled.ops) {
+                when (val payload = op.payload) {
+                    is OpPayload.DrawSvg -> {
+                        val key = "${payload.asset}:${payload.naturalOrder}"
+                        if (!svgMap.containsKey(key)) {
+                            svgMap[key] = svgRepo.getOrBake(payload.asset, payload.naturalOrder, projectId)
+                        }
+                    }
+                    is OpPayload.DrawImage -> {
+                        if (!imgMap.containsKey(payload.path)) {
+                            val file = listOf(
+                                File(assetsDir, payload.path.substringAfterLast('/').substringAfterLast('\\')),
+                                File(assetsDir, payload.path)
+                            ).firstOrNull { cand ->
+                                val canon = try { cand.canonicalFile } catch (_: Exception) { null }
+                                canon != null && canon.path.startsWith(assetsPrefix) && canon.exists() && canon.isFile
+                            }
+                            if (file != null) {
+                                decodeSampledBitmap(file, 360)?.let { bmp -> imgMap[payload.path] = bmp }
+                            }
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+            val baked = BakedTimeline(compiled, svgMap, imgMap)
+            val bitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+            renderer.render(Canvas(bitmap), baked, targetTimeNs, Viewport(outW, outH), selectedOpId = null)
+            bitmap
+        } catch (_: Exception) {
+            null
         } finally {
             imgMap.values.forEach { if (!it.isRecycled) it.recycle() }
         }
@@ -232,12 +304,18 @@ class ScreenshotRenderer(
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
         }
 
+        val activeSceneIdx = compiled.sceneAt(timeNs)?.index ?: 0
+        val cam = resolveSceneCameraState(compiled, activeSceneIdx, timeNs)
         val rect = RectF()
         for (op in ops) {
-            val l = offsetX + (op.bounds.cx - op.bounds.width * 0.5f) * uniformScale
-            val t = offsetY + (op.bounds.cy - op.bounds.height * 0.5f) * uniformScale
-            val r = offsetX + (op.bounds.cx + op.bounds.width * 0.5f) * uniformScale
-            val b = offsetY + (op.bounds.cy + op.bounds.height * 0.5f) * uniformScale
+            val camL = (op.bounds.cx - op.bounds.width * 0.5f - cam.panX) * cam.zoom + logW * 0.5f
+            val camT = (op.bounds.cy - op.bounds.height * 0.5f - cam.panY) * cam.zoom + logH * 0.5f
+            val camR = (op.bounds.cx + op.bounds.width * 0.5f - cam.panX) * cam.zoom + logW * 0.5f
+            val camB = (op.bounds.cy + op.bounds.height * 0.5f - cam.panY) * cam.zoom + logH * 0.5f
+            val l = offsetX + camL * uniformScale
+            val t = offsetY + camT * uniformScale
+            val r = offsetX + camR * uniformScale
+            val b = offsetY + camB * uniformScale
             rect.set(l, t, r, b)
             canvas.drawRect(rect, boxPaint)
 

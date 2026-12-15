@@ -81,7 +81,7 @@ fun StageInspectorBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(42.dp)
+                .height(50.dp)
                 .horizontalScroll(rememberScrollState())
                 .padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -93,7 +93,7 @@ fun StageInspectorBar(
                 color = MaterialTheme.colorScheme.primaryContainer
             ) {
                 Row(
-                    modifier = Modifier.padding(start = 8.dp, end = 2.dp, top = 2.dp, bottom = 2.dp),
+                    modifier = Modifier.padding(start = 8.dp, end = 2.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
@@ -104,13 +104,13 @@ fun StageInspectorBar(
                     IconButton(
                         onClick = onDeselect,
                         modifier = Modifier
-                            .size(26.dp)
+                            .size(40.dp)
                             .testTag("inspector_deselect_button")
                     ) {
                         Icon(
                             Icons.Filled.Close,
                             contentDescription = "Deselect element",
-                            modifier = Modifier.size(14.dp),
+                            modifier = Modifier.size(16.dp),
                             tint = MaterialTheme.colorScheme.onPrimaryContainer
                         )
                     }
@@ -126,9 +126,9 @@ fun StageInspectorBar(
                 InspectorPillGroup {
                     IconButton(
                         onClick = { onScaleDelta(-0.15f) },
-                        modifier = Modifier.size(30.dp).testTag("inspector_scale_down")
+                        modifier = Modifier.size(44.dp).testTag("inspector_scale_down")
                     ) {
-                        Icon(Icons.Filled.Remove, contentDescription = "Shrink size", modifier = Modifier.size(15.dp))
+                        Icon(Icons.Filled.Remove, contentDescription = "Shrink size", modifier = Modifier.size(16.dp))
                     }
                     Text(
                         text = if (selectedOp.payload is OpPayload.Text || selectedOp.payload is OpPayload.Counter) "Size" else "Scale",
@@ -137,9 +137,9 @@ fun StageInspectorBar(
                     )
                     IconButton(
                         onClick = { onScaleDelta(0.15f) },
-                        modifier = Modifier.size(30.dp).testTag("inspector_scale_up")
+                        modifier = Modifier.size(44.dp).testTag("inspector_scale_up")
                     ) {
-                        Icon(Icons.Filled.Add, contentDescription = "Increase size", modifier = Modifier.size(15.dp))
+                        Icon(Icons.Filled.Add, contentDescription = "Increase size", modifier = Modifier.size(16.dp))
                     }
                 }
             }
@@ -148,9 +148,9 @@ fun StageInspectorBar(
             InspectorPillGroup {
                 IconButton(
                     onClick = { onDurationDeltaSec(-0.2f) },
-                    modifier = Modifier.size(30.dp).testTag("inspector_dur_down")
+                    modifier = Modifier.size(44.dp).testTag("inspector_dur_down")
                 ) {
-                    Icon(Icons.Filled.Remove, contentDescription = "Shorter duration", modifier = Modifier.size(15.dp))
+                    Icon(Icons.Filled.Remove, contentDescription = "Shorter duration", modifier = Modifier.size(16.dp))
                 }
                 Icon(Icons.Filled.Timer, contentDescription = null, modifier = Modifier.size(13.dp), tint = MaterialTheme.colorScheme.primary)
                 Spacer(Modifier.width(3.dp))
@@ -160,28 +160,35 @@ fun StageInspectorBar(
                 )
                 IconButton(
                     onClick = { onDurationDeltaSec(0.2f) },
-                    modifier = Modifier.size(30.dp).testTag("inspector_dur_up")
+                    modifier = Modifier.size(44.dp).testTag("inspector_dur_up")
                 ) {
-                    Icon(Icons.Filled.Add, contentDescription = "Longer duration", modifier = Modifier.size(15.dp))
+                    Icon(Icons.Filled.Add, contentDescription = "Longer duration", modifier = Modifier.size(16.dp))
                 }
             }
 
-            // Color swatches (applicable to vector/text/chart/callout/connect)
+            // Color swatches (wrapped in 48dp accessible hit targets)
             if (selectedOp.payload !is OpPayload.DrawImage) {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(0.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     inspectorSwatches.forEach { (hex, color) ->
                         Box(
                             modifier = Modifier
-                                .size(22.dp)
+                                .size(48.dp)
                                 .clip(CircleShape)
-                                .background(color)
-                                .border(1.dp, Color.White.copy(alpha = 0.6f), CircleShape)
                                 .clickable { onSetColor(hex) }
-                                .testTag("inspector_color_$hex")
-                        )
+                                .testTag("inspector_color_$hex"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .clip(CircleShape)
+                                    .background(color)
+                                    .border(1.5.dp, Color.White.copy(alpha = 0.75f), CircleShape)
+                            )
+                        }
                     }
                 }
             }
@@ -191,16 +198,17 @@ fun StageInspectorBar(
                 shape = MaterialTheme.shapes.small,
                 color = MaterialTheme.colorScheme.surface,
                 modifier = Modifier
+                    .height(44.dp)
                     .clip(MaterialTheme.shapes.small)
                     .clickable(onClick = onCycleHand)
                     .testTag("inspector_hand_cycle")
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                    modifier = Modifier.padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Icon(Icons.Filled.Draw, contentDescription = "Cycle drawing hand", modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
+                    Icon(Icons.Filled.Draw, contentDescription = "Cycle drawing hand", modifier = Modifier.size(15.dp), tint = MaterialTheme.colorScheme.primary)
                     Text(
                         text = handLabel.replaceFirstChar { it.uppercase() },
                         style = MaterialTheme.typography.labelSmall
@@ -211,13 +219,13 @@ fun StageInspectorBar(
             // Delete statement
             IconButton(
                 onClick = onDeleteOp,
-                modifier = Modifier.size(34.dp).testTag("inspector_delete_op")
+                modifier = Modifier.size(48.dp).testTag("inspector_delete_op")
             ) {
                 Icon(
                     Icons.Filled.DeleteOutline,
                     contentDescription = "Delete element",
                     tint = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.size(18.dp)
+                    modifier = Modifier.size(20.dp)
                 )
             }
         }

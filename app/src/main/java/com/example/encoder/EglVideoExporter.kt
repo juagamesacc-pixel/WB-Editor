@@ -27,6 +27,7 @@ import android.provider.MediaStore
 import android.view.Surface
 import com.example.audio.AudioMixBuilder
 import com.example.audio.AudioPrePassEngine
+import com.example.dsl.CursorStyle
 import com.example.dsl.DslCompiler
 import com.example.dsl.OpPayload
 import com.example.render.BakedTimeline
@@ -57,7 +58,7 @@ class EglVideoExporter(
     private val context: Context,
     private val svgRepo: SvgAssetRepository
 ) {
-    private val renderer = DeterministicFrameRenderer()
+    private val renderer = DeterministicFrameRenderer(context)
     private val audioEngine = AudioPrePassEngine(context)
 
     suspend fun export(
@@ -66,6 +67,7 @@ class EglVideoExporter(
         scriptSource: String,
         preset: ExportPresetConfig,
         cancelFlag: AtomicBoolean,
+        defaultCursorOverride: CursorStyle? = null,
         onProgress: (phase: String, currentFrame: Int, totalFrames: Int) -> Unit
     ): ExportResult = withContext(Dispatchers.Default) {
         val startTimeWall = System.currentTimeMillis()
@@ -74,10 +76,11 @@ class EglVideoExporter(
         try {
             // 1. Compile DSL & pre-bake referenced SVGs + raster photos off the hot loop
             onProgress("Preparing timeline & assets...", 0, 1)
-            val compiled = DslCompiler.compile(scriptSource)
+            val compiled = DslCompiler.compile(scriptSource, defaultCursorOverride = defaultCursorOverride)
 
             val svgMap = mutableMapOf<String, com.example.svg.BakedSvg>()
-            val assetsDir = File(context.filesDir, "projects/$projectId/assets")
+            val assetsDir = File(context.filesDir, "projects/$projectId/assets").canonicalFile
+            val assetsPrefix = assetsDir.path + File.separator
             for (op in compiled.ops) {
                 when (val p = op.payload) {
                     is OpPayload.DrawSvg -> {
@@ -88,10 +91,17 @@ class EglVideoExporter(
                     }
                     is OpPayload.DrawImage -> {
                         if (!imageMap.containsKey(p.path)) {
-                            val candidate = File(assetsDir, p.path.substringAfterLast('/'))
-                            val file = if (candidate.exists()) candidate else File(assetsDir, p.path)
-                            decodeSampledBitmap(file, 1920)?.let { bmp ->
-                                imageMap[p.path] = bmp
+                            val file = listOf(
+                                File(assetsDir, p.path.substringAfterLast('/').substringAfterLast('\\')),
+                                File(assetsDir, p.path)
+                            ).firstOrNull { cand ->
+                                val canon = try { cand.canonicalFile } catch (_: Exception) { null }
+                                canon != null && canon.path.startsWith(assetsPrefix) && canon.exists() && canon.isFile
+                            }
+                            if (file != null) {
+                                decodeSampledBitmap(file, 1920)?.let { bmp ->
+                                    imageMap[p.path] = bmp
+                                }
                             }
                         }
                     }
@@ -120,8 +130,13 @@ class EglVideoExporter(
             )
             val audioEncoded = if (audioClips.isNotEmpty()) {
                 onProgress("Mixing SFX & audio track...", 0, 1)
-                audioEngine.encodeMixedAacTrack(audioClips, windowDurationNs, aacTmp)
+                audioEngine.encodeMixedAacTrack(audioClips, windowDurationNs, aacTmp, cancelFlag)
             } else false
+
+            if (cancelFlag.get() || !coroutineContext.isActive) {
+                aacTmp.delete()
+                return@withContext ExportResult(success = false, errorMessage = "Export cancelled")
+            }
 
             // 3. Video Encode via Dedicated EGL Surface + eglPresentationTimeANDROID
             val videoTmp = File(tmpDir, "video_${projectId}.mp4")
@@ -132,7 +147,7 @@ class EglVideoExporter(
             val fps = preset.fps.coerceIn(24, 60)
             val totalFrames = ((windowDurationNs * fps) / 1_000_000_000L)
                 .toInt()
-                .coerceAtLeast(fps)
+                .coerceAtLeast(1)
 
             val videoOk = encodeVideoTrackEgl(
                 bakedTimeline = bakedTimeline,
@@ -272,15 +287,19 @@ class EglVideoExporter(
             eglHelper = EglSurfaceBlitter(inputSurface, w, h)
             codec.start()
 
-            fun drainEncoder(endOfStream: Boolean) {
+            fun drainEncoder(endOfStream: Boolean): Boolean {
                 if (endOfStream) codec.signalEndOfInputStream()
-                while (true) {
+                var eosIdleSpins = 0
+                while (!cancelFlag.get()) {
                     val idx = codec.dequeueOutputBuffer(bufInfo, if (endOfStream) 10_000L else 0L)
                     when {
                         idx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                            if (!endOfStream) break
+                            if (!endOfStream) return true
+                            eosIdleSpins++
+                            if (eosIdleSpins >= 500) return false
                         }
                         idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            eosIdleSpins = 0
                             if (!muxerStarted) {
                                 trackIndex = muxer.addTrack(codec.outputFormat)
                                 muxer.start()
@@ -288,6 +307,7 @@ class EglVideoExporter(
                             }
                         }
                         idx >= 0 -> {
+                            eosIdleSpins = 0
                             val encoded = codec.getOutputBuffer(idx)!!
                             if ((bufInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
                                 bufInfo.size = 0
@@ -298,10 +318,11 @@ class EglVideoExporter(
                                 muxer.writeSampleData(trackIndex, encoded, bufInfo)
                             }
                             codec.releaseOutputBuffer(idx, false)
-                            if ((bufInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+                            if ((bufInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) return true
                         }
                     }
                 }
+                return false
             }
 
             for (frameIdx in 0 until totalFrames) {
@@ -312,7 +333,7 @@ class EglVideoExporter(
                 renderer.render(bitmapCanvas, bakedTimeline, renderTimeNs, viewport, selectedOpId = null)
 
                 eglHelper.drawBitmapAndSwap(frameBitmap, ptsNs)
-                drainEncoder(endOfStream = false)
+                if (!drainEncoder(endOfStream = false)) break
 
                 if (frameIdx % 4 == 0 || frameIdx == totalFrames - 1) {
                     onFrame(frameIdx + 1)
@@ -326,10 +347,8 @@ class EglVideoExporter(
                 }
             }
 
-            if (!cancelFlag.get()) {
-                drainEncoder(endOfStream = true)
-            }
-            !cancelFlag.get()
+            val eosOk = !cancelFlag.get() && drainEncoder(endOfStream = true)
+            eosOk && muxerStarted && !cancelFlag.get()
         } catch (_: Exception) {
             false
         } finally {

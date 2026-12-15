@@ -1,6 +1,8 @@
 package com.example.ui.screens
 
+import android.graphics.Bitmap
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -11,6 +13,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -18,7 +21,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -29,6 +31,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
@@ -36,6 +39,7 @@ import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MovieCreation
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Slideshow
 import androidx.compose.material3.AlertDialog
@@ -45,6 +49,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -58,17 +63,22 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.R
 import com.example.data.ProjectEntity
 import com.example.dsl.StarterTemplate
 import com.example.ui.components.McpServerSheet
@@ -77,17 +87,32 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+private val aspectFilters = listOf("All", "16:9", "9:16", "4:5", "1:1")
+
 @Composable
 fun ProjectsScreen(
     viewModel: ProjectsViewModel,
     onOpenProject: (String) -> Unit
 ) {
     val projects by viewModel.projects.collectAsStateWithLifecycle()
+    val thumbnails by viewModel.thumbnails.collectAsStateWithLifecycle()
     val mcpState by viewModel.mcpState.collectAsStateWithLifecycle()
     val templates = viewModel.templates
     var renameTarget by remember { mutableStateOf<ProjectEntity?>(null) }
     var renameText by remember { mutableStateOf("") }
+    var deleteTarget by remember { mutableStateOf<ProjectEntity?>(null) }
     var showMcpSheet by remember { mutableStateOf(false) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var selectedAspect by rememberSaveable { mutableStateOf("All") }
+
+    val filteredProjects = remember(projects, searchQuery, selectedAspect) {
+        val q = searchQuery.trim()
+        projects.filter { p ->
+            val matchesAspect = selectedAspect == "All" || p.aspectRatio == selectedAspect
+            val matchesQuery = q.isEmpty() || p.title.contains(q, ignoreCase = true)
+            matchesAspect && matchesQuery
+        }
+    }
 
     Scaffold(
         contentWindowInsets = WindowInsets.safeDrawing,
@@ -127,12 +152,12 @@ fun ProjectsScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "STARTER TEMPLATES",
+                                text = stringResource(R.string.starter_templates_header),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             Text(
-                                text = "Tap to clone",
+                                text = stringResource(R.string.tap_to_clone),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -150,16 +175,56 @@ fun ProjectsScreen(
                     }
                 }
 
+                if (projects.isNotEmpty()) {
+                    item(span = { GridItemSpan(columns) }) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                placeholder = { Text(stringResource(R.string.search_projects_placeholder)) },
+                                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                                trailingIcon = {
+                                    if (searchQuery.isNotEmpty()) {
+                                        IconButton(onClick = { searchQuery = "" }) {
+                                            Icon(Icons.Filled.Close, contentDescription = "Clear search")
+                                        }
+                                    }
+                                },
+                                singleLine = true,
+                                shape = MaterialTheme.shapes.medium,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("project_search_input")
+                            )
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(aspectFilters) { ratio ->
+                                    FilterChip(
+                                        selected = selectedAspect == ratio,
+                                        onClick = { selectedAspect = ratio },
+                                        label = {
+                                            Text(if (ratio == "All") stringResource(R.string.filter_all) else ratio)
+                                        },
+                                        modifier = Modifier.testTag("aspect_filter_$ratio")
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
                 item(span = { GridItemSpan(columns) }) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = 6.dp),
+                            .padding(top = 2.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "MY PROJECTS (${projects.size})",
+                            text = stringResource(R.string.my_projects_header, filteredProjects.size),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -174,17 +239,27 @@ fun ProjectsScreen(
                             }
                         )
                     }
+                } else if (filteredProjects.isEmpty()) {
+                    item(span = { GridItemSpan(columns) }) {
+                        FilteredEmptyCard(
+                            onClearFilters = {
+                                searchQuery = ""
+                                selectedAspect = "All"
+                            }
+                        )
+                    }
                 } else {
-                    items(projects, key = { it.id }) { project ->
+                    items(filteredProjects, key = { it.id }) { project ->
                         ProjectCompactCard(
                             project = project,
+                            thumbnail = thumbnails[project.id],
                             onOpen = { onOpenProject(project.id) },
                             onDuplicate = { viewModel.duplicate(project) },
                             onRename = {
                                 renameTarget = project
                                 renameText = project.title
                             },
-                            onDelete = { viewModel.delete(project.id) }
+                            onRequestDelete = { deleteTarget = project }
                         )
                     }
                 }
@@ -195,13 +270,13 @@ fun ProjectsScreen(
     renameTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { renameTarget = null },
-            title = { Text("Rename Project", style = MaterialTheme.typography.titleMedium) },
+            title = { Text(stringResource(R.string.rename_project_title), style = MaterialTheme.typography.titleMedium) },
             text = {
                 OutlinedTextField(
                     value = renameText,
                     onValueChange = { renameText = it },
                     singleLine = true,
-                    label = { Text("Project name") },
+                    label = { Text(stringResource(R.string.project_name_label)) },
                     modifier = Modifier.fillMaxWidth()
                 )
             },
@@ -211,10 +286,36 @@ fun ProjectsScreen(
                         viewModel.rename(target, renameText)
                         renameTarget = null
                     }
-                ) { Text("Save") }
+                ) { Text(stringResource(R.string.action_save)) }
             },
             dismissButton = {
-                TextButton(onClick = { renameTarget = null }) { Text("Cancel") }
+                TextButton(onClick = { renameTarget = null }) { Text(stringResource(R.string.action_cancel)) }
+            }
+        )
+    }
+
+    deleteTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            title = { Text(stringResource(R.string.delete_project_title), style = MaterialTheme.typography.titleMedium) },
+            text = {
+                Text(
+                    text = stringResource(R.string.delete_project_message, target.title),
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.delete(target.id)
+                        deleteTarget = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    modifier = Modifier.testTag("delete_project_confirm_button")
+                ) { Text(stringResource(R.string.action_delete)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTarget = null }) { Text(stringResource(R.string.action_cancel)) }
             }
         )
     }
@@ -243,6 +344,7 @@ private fun CompactStudioHeader(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Row(
+            modifier = Modifier.weight(1f),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
@@ -269,13 +371,15 @@ private fun CompactStudioHeader(
             }
             Column {
                 Text(
-                    text = "ScribeForge",
+                    text = stringResource(R.string.app_name),
                     style = MaterialTheme.typography.headlineSmall
                 )
                 Text(
-                    text = "Whiteboard & Infographic DSL Studio",
+                    text = stringResource(R.string.studio_tagline),
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
@@ -286,9 +390,11 @@ private fun CompactStudioHeader(
         ) {
             OutlinedButton(
                 onClick = onOpenMcp,
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                 shape = MaterialTheme.shapes.small,
-                modifier = Modifier.testTag("open_mcp_from_projects_button")
+                modifier = Modifier
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("open_mcp_from_projects_button")
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
@@ -316,14 +422,16 @@ private fun CompactStudioHeader(
 
             Button(
                 onClick = onNewBlank,
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                 shape = MaterialTheme.shapes.small,
                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
-                modifier = Modifier.testTag("new_project_button")
+                modifier = Modifier
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("new_project_button")
             ) {
                 Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("New", style = MaterialTheme.typography.labelMedium)
+                Text(stringResource(R.string.action_new), style = MaterialTheme.typography.labelMedium)
             }
         }
     }
@@ -391,10 +499,11 @@ private fun TemplateCompactCard(
 @Composable
 private fun ProjectCompactCard(
     project: ProjectEntity,
+    thumbnail: Bitmap?,
     onOpen: () -> Unit,
     onDuplicate: () -> Unit,
     onRename: () -> Unit,
-    onDelete: () -> Unit
+    onRequestDelete: () -> Unit
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     val dateStr = remember(project.updatedAt) {
@@ -423,17 +532,27 @@ private fun ProjectCompactCard(
         ) {
             Box(
                 modifier = Modifier
-                    .size(44.dp)
+                    .width(64.dp)
+                    .height(48.dp)
                     .clip(MaterialTheme.shapes.small)
                     .background(MaterialTheme.colorScheme.surfaceVariant),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = Icons.Outlined.Slideshow,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(22.dp)
-                )
+                if (thumbnail != null && !thumbnail.isRecycled) {
+                    Image(
+                        bitmap = thumbnail.asImageBitmap(),
+                        contentDescription = "${project.title} preview thumbnail",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Outlined.Slideshow,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
             }
 
             Column(
@@ -466,7 +585,7 @@ private fun ProjectCompactCard(
             Box {
                 IconButton(
                     onClick = { menuExpanded = true },
-                    modifier = Modifier.testTag("project_menu_${project.id}")
+                    modifier = Modifier.size(48.dp).testTag("project_menu_${project.id}")
                 ) {
                     Icon(
                         imageVector = Icons.Filled.MoreVert,
@@ -479,24 +598,24 @@ private fun ProjectCompactCard(
                     onDismissRequest = { menuExpanded = false }
                 ) {
                     DropdownMenuItem(
-                        text = { Text("Open in Studio") },
+                        text = { Text(stringResource(R.string.action_open_studio)) },
                         leadingIcon = { Icon(Icons.Filled.PlayArrow, null) },
                         onClick = { menuExpanded = false; onOpen() }
                     )
                     DropdownMenuItem(
-                        text = { Text("Rename") },
+                        text = { Text(stringResource(R.string.action_rename)) },
                         leadingIcon = { Icon(Icons.Filled.DriveFileRenameOutline, null) },
                         onClick = { menuExpanded = false; onRename() }
                     )
                     DropdownMenuItem(
-                        text = { Text("Duplicate") },
+                        text = { Text(stringResource(R.string.action_duplicate)) },
                         leadingIcon = { Icon(Icons.Filled.ContentCopy, null) },
                         onClick = { menuExpanded = false; onDuplicate() }
                     )
                     DropdownMenuItem(
-                        text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
+                        text = { Text(stringResource(R.string.action_delete), color = MaterialTheme.colorScheme.error) },
                         leadingIcon = { Icon(Icons.Filled.DeleteOutline, null, tint = MaterialTheme.colorScheme.error) },
-                        onClick = { menuExpanded = false; onDelete() }
+                        onClick = { menuExpanded = false; onRequestDelete() }
                     )
                 }
             }
@@ -533,15 +652,49 @@ private fun EmptyProjectsCard(onCreateSample: () -> Unit) {
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text("No projects yet", style = MaterialTheme.typography.titleMedium)
+            Text(stringResource(R.string.no_projects_title), style = MaterialTheme.typography.titleMedium)
             Text(
-                "Pick a starter template above or create a sample explainer.",
+                stringResource(R.string.no_projects_subtitle),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            Button(onClick = onCreateSample) {
-                Text("Create Sample Video")
+            Button(
+                onClick = onCreateSample,
+                modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+            ) {
+                Text(stringResource(R.string.create_sample_video))
             }
         }
     }
 }
+
+@Composable
+private fun FilteredEmptyCard(onClearFilters: () -> Unit) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(stringResource(R.string.no_matching_projects_title), style = MaterialTheme.typography.titleMedium)
+            Text(
+                stringResource(R.string.no_matching_projects_subtitle),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            OutlinedButton(
+                onClick = onClearFilters,
+                modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+            ) {
+                Text(stringResource(R.string.clear_filters))
+            }
+        }
+    }
+}
+

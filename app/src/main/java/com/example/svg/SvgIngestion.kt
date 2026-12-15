@@ -316,16 +316,26 @@ class SvgAssetRepository(private val appAssetsDirProvider: () -> File) {
         projectId: String?,
         naturalOrder: Boolean
     ): BakedSvg {
-        val candidates = buildList {
-            if (projectId != null) {
-                add(File(appAssetsDirProvider(), "$projectId/assets/$pathName"))
-            }
-            add(File(appAssetsDirProvider(), "shared/$pathName"))
-            val f = File(pathName)
-            if (f.isAbsolute) add(f)
+        val rootDir = appAssetsDirProvider().canonicalFile
+        val cleanPid = projectId?.takeIf { it.isNotBlank() && !it.contains('/') && !it.contains('\\') && !it.contains("..") }
+        val allowedDirs = buildList {
+            if (cleanPid != null) add(File(rootDir, "$cleanPid/assets").canonicalFile)
+            add(File(rootDir, "shared").canonicalFile)
         }
-        val file = candidates.firstOrNull { it.exists() && it.isFile }
-            ?: return bakeFallbackBox(key, warning = "SVG '$pathName' not imported yet")
+        val normalizedLeaf = pathName.substringAfterLast('/').substringAfterLast('\\')
+        var resolvedFile: File? = null
+        for (dir in allowedDirs) {
+            val prefix = dir.path + File.separator
+            for (rel in listOf(pathName, normalizedLeaf)) {
+                val cand = try { File(dir, rel).canonicalFile } catch (_: Exception) { null } ?: continue
+                if (cand.path.startsWith(prefix) && cand.exists() && cand.isFile) {
+                    resolvedFile = cand
+                    break
+                }
+            }
+            if (resolvedFile != null) break
+        }
+        val file = resolvedFile ?: return bakeFallbackBox(key, warning = "SVG '$pathName' not found in project assets")
 
         return try {
             val bytes = file.readBytes()
@@ -389,7 +399,21 @@ class SvgAssetRepository(private val appAssetsDirProvider: () -> File) {
                             val r = parser.getAttributeValue(null, "r")?.toFloatOrNull() ?: 0f
                             if (r > 0f) {
                                 val p = Path().apply { addCircle(cx, cy, r, Path.Direction.CW) }
-                                primitives.add(CapturedPrimitive(p, 0xFF181C24.toInt(), 0, true, false, 2f))
+                                val strokeAttr = parser.getAttributeValue(null, "stroke")
+                                val fillAttr = parser.getAttributeValue(null, "fill")
+                                val hasStroke = strokeAttr != null && !strokeAttr.equals("none", true)
+                                val hasFill = fillAttr != null && !fillAttr.equals("none", true)
+                                val sw = parser.getAttributeValue(null, "stroke-width")?.toFloatOrNull() ?: 2f
+                                primitives.add(
+                                    CapturedPrimitive(
+                                        path = p,
+                                        strokeColor = DslCompiler.parseColorOrDefault(strokeAttr, 0xFF181C24.toInt()),
+                                        fillColor = DslCompiler.parseColorOrDefault(fillAttr, 0xFF3B5BDB.toInt()),
+                                        hasStroke = hasStroke || !hasFill,
+                                        hasFill = hasFill,
+                                        strokeWidth = sw
+                                    )
+                                )
                             }
                         }
                         "rect" -> {
@@ -397,9 +421,31 @@ class SvgAssetRepository(private val appAssetsDirProvider: () -> File) {
                             val y = parser.getAttributeValue(null, "y")?.toFloatOrNull() ?: 0f
                             val w = parser.getAttributeValue(null, "width")?.toFloatOrNull() ?: 0f
                             val h = parser.getAttributeValue(null, "height")?.toFloatOrNull() ?: 0f
+                            val rx = parser.getAttributeValue(null, "rx")?.toFloatOrNull() ?: 0f
+                            val ry = parser.getAttributeValue(null, "ry")?.toFloatOrNull() ?: rx
                             if (w > 0f && h > 0f) {
-                                val p = Path().apply { addRect(x, y, x + w, y + h, Path.Direction.CW) }
-                                primitives.add(CapturedPrimitive(p, 0xFF181C24.toInt(), 0, true, false, 2f))
+                                val p = Path().apply {
+                                    if (rx > 0f || ry > 0f) {
+                                        addRoundRect(x, y, x + w, y + h, rx.coerceAtLeast(0f), ry.coerceAtLeast(0f), Path.Direction.CW)
+                                    } else {
+                                        addRect(x, y, x + w, y + h, Path.Direction.CW)
+                                    }
+                                }
+                                val strokeAttr = parser.getAttributeValue(null, "stroke")
+                                val fillAttr = parser.getAttributeValue(null, "fill")
+                                val hasStroke = strokeAttr != null && !strokeAttr.equals("none", true)
+                                val hasFill = fillAttr != null && !fillAttr.equals("none", true)
+                                val sw = parser.getAttributeValue(null, "stroke-width")?.toFloatOrNull() ?: 2f
+                                primitives.add(
+                                    CapturedPrimitive(
+                                        path = p,
+                                        strokeColor = DslCompiler.parseColorOrDefault(strokeAttr, 0xFF181C24.toInt()),
+                                        fillColor = DslCompiler.parseColorOrDefault(fillAttr, 0xFF3B5BDB.toInt()),
+                                        hasStroke = hasStroke || !hasFill,
+                                        hasFill = hasFill,
+                                        strokeWidth = sw
+                                    )
+                                )
                             }
                         }
                     }

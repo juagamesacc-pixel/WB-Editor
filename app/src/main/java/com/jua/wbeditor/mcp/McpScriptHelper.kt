@@ -179,6 +179,10 @@ object McpScriptHelper {
         sceneId: String,
         bg: String? = null,
         music: String? = null,
+        pattern: String? = null,
+        grain: Float? = null,
+        vignette: Float? = null,
+        voiceFile: String? = null,
         statements: List<String> = emptyList(),
         transition: String? = null,
         insertAtIndex: Int? = null
@@ -188,6 +192,10 @@ object McpScriptHelper {
         val hdrParts = mutableListOf("@scene $cleanId")
         if (!bg.isNullOrBlank()) hdrParts.add("bg:${bg.trim()}")
         if (!music.isNullOrBlank()) hdrParts.add("music:\"${escapeQuotes(music.trim())}\"")
+        if (!pattern.isNullOrBlank()) hdrParts.add("pattern:${pattern.trim()}")
+        if (grain != null) hdrParts.add("grain:${String.format(Locale.US, "%.2f", grain.coerceIn(0f, 1f))}")
+        if (vignette != null) hdrParts.add("vignette:${String.format(Locale.US, "%.2f", vignette.coerceIn(0f, 1f))}")
+        if (!voiceFile.isNullOrBlank()) hdrParts.add("voice_file:\"${escapeQuotes(voiceFile.trim())}\"")
         val headerLine = hdrParts.joinToString(" | ")
 
         val body = mutableListOf<String>()
@@ -216,6 +224,10 @@ object McpScriptHelper {
         sceneSelector: String,
         newBg: String? = null,
         newMusic: String? = null,
+        newPattern: String? = null,
+        newGrain: Float? = null,
+        newVignette: Float? = null,
+        newVoiceFile: String? = null,
         replaceStatements: List<String>? = null,
         deleteScene: Boolean = false
     ): Result<String> {
@@ -240,6 +252,22 @@ object McpScriptHelper {
                 hdr.replace(Regex("\\s*\\|\\s*music:\"[^\"]*\""), "")
             } else {
                 upsertSceneProp(hdr, "music", "\"${escapeQuotes(newMusic.trim())}\"")
+            }
+        }
+        if (newPattern != null) {
+            hdr = upsertSceneProp(hdr, "pattern", newPattern.trim())
+        }
+        if (newGrain != null) {
+            hdr = upsertSceneProp(hdr, "grain", String.format(Locale.US, "%.2f", newGrain.coerceIn(0f, 1f)))
+        }
+        if (newVignette != null) {
+            hdr = upsertSceneProp(hdr, "vignette", String.format(Locale.US, "%.2f", newVignette.coerceIn(0f, 1f)))
+        }
+        if (newVoiceFile != null) {
+            hdr = if (newVoiceFile.isBlank() || newVoiceFile.equals("none", ignoreCase = true)) {
+                hdr.replace(Regex("\\s*\\|\\s*voice_file:\"[^\"]*\""), "")
+            } else {
+                upsertSceneProp(hdr, "voice_file", "\"${escapeQuotes(newVoiceFile.trim())}\"")
             }
         }
         val newBody = if (replaceStatements != null) {
@@ -329,6 +357,11 @@ object McpScriptHelper {
         args.str("sfx")?.let { props.add("sfx:${it.trim()}") }
         args.str("ease")?.let { props.add("ease:${it.trim()}") }
         args.floatVal("scale")?.let { props.add("scale:${String.format(Locale.US, "%.2f", it)}") }
+        args.str("material")?.let { props.add("material:${it.trim()}") }
+        args.str("shadow")?.let { props.add("shadow:${it.trim()}") }
+        args.floatVal("tilt")?.let { props.add("tilt:${String.format(Locale.US, "%.1f", it)}") }
+        args.floatVal("glow")?.let { props.add("glow:${String.format(Locale.US, "%.2f", it.coerceIn(0f, 1f))}") }
+        args.floatVal("opacity")?.let { props.add("opacity:${String.format(Locale.US, "%.2f", it.coerceIn(0f, 1f))}") }
 
         val line = when (kind) {
             "text" -> {
@@ -377,13 +410,76 @@ object McpScriptHelper {
                 sb.append(" in ${dur ?: "1.0s"}")
                 sb.toString()
             }
-            "draw_shape", "shape" -> {
+            "draw_shape" -> {
                 val shape = args.str("shape") ?: args.str("asset") ?: "box"
                 val label = args.rawStr("label")?.takeIf { it.isNotBlank() }?.let { " \"${escapeQuotes(it)}\"" } ?: ""
                 val sb = StringBuilder("$timing${idPrefix}draw shape:$shape$label")
                 pos?.let { sb.append(" $it") }
                 props.forEach { sb.append(" $it") }
                 sb.append(" in ${dur ?: "0.9s"}")
+                sb.toString()
+            }
+            "shape" -> {
+                val shapeKind = args.str("shape") ?: args.str("shapeKind") ?: args.str("asset") ?: "rect"
+                val sb = StringBuilder("$timing${idPrefix}shape $shapeKind")
+                pos?.let { sb.append(" $it") }
+                args.intVal("width")?.let { sb.append(" width:${it.coerceIn(8, 3600)}") }
+                args.intVal("height")?.let { sb.append(" height:${it.coerceIn(8, 3600)}") }
+                args.str("fill")?.let { sb.append(" fill:${ensureHashColor(it)}") }
+                args.str("border")?.let { sb.append(" border:${ensureHashColor(it)}") }
+                args.floatVal("stroke")?.let { sb.append(" stroke:$it") }
+                args.floatVal("radius")?.let { sb.append(" radius:${it.toInt()}") }
+                args.boolVal("dashed")?.let { sb.append(" dashed:$it") }
+                props.forEach { sb.append(" $it") }
+                sb.append(" in ${dur ?: "0.7s"}")
+                sb.toString()
+            }
+            "card", "panel" -> {
+                val sb = StringBuilder("$timing${idPrefix}card")
+                pos?.let { sb.append(" $it") }
+                args.rawStr("title")?.takeIf { it.isNotBlank() }?.let { sb.append(" title:\"${escapeQuotes(it)}\"") }
+                args.intVal("width")?.let { sb.append(" width:${it.coerceIn(120, 3600)}") }
+                args.intVal("height")?.let { sb.append(" height:${it.coerceIn(80, 2400)}") }
+                args.intVal("padding")?.let { sb.append(" padding:${it.coerceIn(0, 200)}") }
+                args.intVal("gap")?.let { sb.append(" gap:${it.coerceIn(0, 200)}") }
+                args.intVal("columns")?.let { sb.append(" columns:${it.coerceIn(1, 8)}") }
+                args.floatVal("radius")?.let { sb.append(" radius:${it.toInt()}") }
+                args.str("fill")?.let { sb.append(" fill:${ensureHashColor(it)}") }
+                args.str("border")?.let { sb.append(" border:${ensureHashColor(it)}") }
+                props.forEach { sb.append(" $it") }
+                sb.append(" in ${dur ?: "0.8s"}")
+                val children = args.listVal("children")?.mapNotNull { it?.toString()?.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+                val bodyText = args.rawStr("body")?.takeIf { it.isNotBlank() }
+                    ?: args.rawStr("text")?.takeIf { it.isNotBlank() }
+                if (children.isNotEmpty() || bodyText != null) {
+                    sb.append(" {\n")
+                    if (bodyText != null) {
+                        sb.append("  text \"${escapeQuotes(bodyText)}\" in 0.5s\n")
+                    }
+                    children.forEach { child -> sb.append("  $child\n") }
+                    sb.append("}")
+                }
+                sb.toString()
+            }
+            "formula" -> {
+                val expr = args.rawStr("expr") ?: args.rawStr("text") ?: args.rawStr("content")
+                    ?: return Result.failure(IllegalArgumentException("'formula' requires 'expr' or 'text'"))
+                val sb = StringBuilder("$timing${idPrefix}formula \"${escapeQuotes(expr)}\"")
+                pos?.let { sb.append(" $it") }
+                args.intVal("size")?.let { sb.append(" size:${it.coerceIn(18, 220)}") }
+                args.boolVal("halo")?.let { sb.append(" halo:$it") }
+                props.forEach { sb.append(" $it") }
+                sb.append(" in ${dur ?: "0.9s"}")
+                sb.toString()
+            }
+            "animate" -> {
+                val target = args.str("target")
+                    ?: return Result.failure(IllegalArgumentException("'animate' requires 'target' (e.g. 'card1')"))
+                val propName = args.str("prop") ?: "scale"
+                val from = args.floatVal("from") ?: 1.0f
+                val to = args.floatVal("to") ?: 1.1f
+                val sb = StringBuilder("${timing}animate $target $propName $from to $to in ${dur ?: "0.8s"}")
+                args.str("ease")?.let { sb.append(" ease:${it.trim()}") }
                 sb.toString()
             }
             "chart" -> {
@@ -433,6 +529,9 @@ object McpScriptHelper {
                     ?: return Result.failure(IllegalArgumentException("'connect' requires 'toTarget'"))
                 val sb = StringBuilder("$timing${idPrefix}connect $fromT to $toT")
                 args.str("style")?.let { sb.append(" style:${it.trim()}") }
+                args.str("route")?.let { sb.append(" route:${it.trim()}") }
+                args.str("arrows")?.let { sb.append(" arrows:${it.trim()}") }
+                args.str("head")?.let { sb.append(" head:${it.trim()}") }
                 args.boolVal("dashed")?.let { sb.append(" dashed:$it") }
                 props.forEach { sb.append(" $it") }
                 sb.append(" in ${dur ?: "0.6s"}")
@@ -447,6 +546,10 @@ object McpScriptHelper {
                     args.floatVal("x") != null && args.floatVal("y") != null ->
                         sb.append(" pan:(${args.floatVal("x")!!.toInt()}, ${args.floatVal("y")!!.toInt()})")
                 }
+                args.floatVal("tiltX")?.let { sb.append(" tilt_x:${String.format(Locale.US, "%.1f", it)}") }
+                args.floatVal("tiltY")?.let { sb.append(" tilt_y:${String.format(Locale.US, "%.1f", it)}") }
+                args.floatVal("roll")?.let { sb.append(" roll:${String.format(Locale.US, "%.1f", it)}") }
+                args.boolVal("drift")?.let { sb.append(" drift:$it") }
                 sb.append(" in ${dur ?: "0.8s"}")
                 args.str("ease")?.let { sb.append(" ease:${it.trim()}") }
                 sb.toString()
@@ -765,6 +868,51 @@ object McpScriptHelper {
         }
         args.rawStr("title")?.let { t ->
             current = DslCompiler.patchPropertyInScript(current, recompile(current), "title", "\"${escapeQuotes(t)}\"")
+        }
+        args.str("material")?.let { m ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "material", m.trim())
+        }
+        args.str("shadow")?.let { sh ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "shadow", sh.trim())
+        }
+        args.floatVal("tilt")?.let { t ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "tilt", String.format(Locale.US, "%.1f", t))
+        }
+        args.floatVal("glow")?.let { g ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "glow", String.format(Locale.US, "%.2f", g.coerceIn(0f, 1f)))
+        }
+        args.floatVal("opacity")?.let { opVal ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "opacity", String.format(Locale.US, "%.2f", opVal.coerceIn(0f, 1f)))
+        }
+        args.str("fill")?.let { f ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "fill", ensureHashColor(f))
+        }
+        args.str("border")?.let { b ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "border", ensureHashColor(b))
+        }
+        args.str("route")?.let { r ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "route", r.trim())
+        }
+        args.str("arrows")?.let { a ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "arrows", a.trim())
+        }
+        args.str("head")?.let { h ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "head", h.trim())
+        }
+        args.floatVal("tiltX")?.let { tx ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "tilt_x", String.format(Locale.US, "%.1f", tx))
+        }
+        args.floatVal("tiltY")?.let { ty ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "tilt_y", String.format(Locale.US, "%.1f", ty))
+        }
+        args.floatVal("roll")?.let { r ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "roll", String.format(Locale.US, "%.1f", r))
+        }
+        args.boolVal("drift")?.let { d ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "drift", d.toString())
+        }
+        args.boolVal("halo")?.let { h ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "halo", h.toString())
         }
         val reqOx = args.intVal("offsetX")
         val reqOy = args.intVal("offsetY")

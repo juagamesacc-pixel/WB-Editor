@@ -126,6 +126,69 @@ object MaterialEffects {
                     y += step
                 }
             }
+            BoardPattern.RULED -> {
+                strokePaint.reset()
+                strokePaint.isAntiAlias = true
+                strokePaint.style = Paint.Style.STROKE
+                strokePaint.strokeWidth = 1.4f
+                strokePaint.color = if (isDark) 0x1C94A3B8 else 0x223B82F6
+                val step = 52f
+                var y = 110f
+                while (y < logH) {
+                    canvas.drawLine(0f, y, logW, y, strokePaint)
+                    y += step
+                }
+                strokePaint.color = if (isDark) 0x28F87171 else 0x2AEF4444
+                strokePaint.strokeWidth = 2.0f
+                val marginX = (logW * 0.085f).coerceIn(72f, 180f)
+                canvas.drawLine(marginX, 0f, marginX, logH, strokePaint)
+            }
+            BoardPattern.ISOMETRIC -> {
+                strokePaint.reset()
+                strokePaint.isAntiAlias = true
+                strokePaint.style = Paint.Style.STROKE
+                strokePaint.strokeWidth = 1.1f
+                strokePaint.color = if (isDark) 0x16FFFFFF else 0x140F172A
+                val step = 72f
+                val tan30 = 0.57735f
+                var startX = -logH / tan30
+                while (startX < logW + logH / tan30) {
+                    canvas.drawLine(startX, 0f, startX + logH / tan30, logH, strokePaint)
+                    canvas.drawLine(startX, 0f, startX - logH / tan30, logH, strokePaint)
+                    startX += step
+                }
+            }
+            BoardPattern.CROSSHAIR -> {
+                strokePaint.reset()
+                strokePaint.isAntiAlias = true
+                strokePaint.style = Paint.Style.STROKE
+                val minor = 40f
+                val major = 160f
+                strokePaint.strokeWidth = 1.0f
+                strokePaint.color = if (isDark) 0x1238BDF8 else 0x100284C7
+                var x = minor
+                while (x < logW) {
+                    canvas.drawLine(x, 0f, x, logH, strokePaint)
+                    x += minor
+                }
+                var y = minor
+                while (y < logH) {
+                    canvas.drawLine(0f, y, logW, y, strokePaint)
+                    y += minor
+                }
+                strokePaint.strokeWidth = 1.6f
+                strokePaint.color = if (isDark) 0x2638BDF8 else 0x200284C7
+                x = major
+                while (x < logW) {
+                    y = major
+                    while (y < logH) {
+                        canvas.drawLine(x - 10f, y, x + 10f, y, strokePaint)
+                        canvas.drawLine(x, y - 10f, x, y + 10f, strokePaint)
+                        y += major
+                    }
+                    x += major
+                }
+            }
             BoardPattern.NONE -> Unit
         }
 
@@ -155,18 +218,31 @@ object MaterialEffects {
         paint: Paint
     ) {
         if (shadow == ShadowStyle.NONE) return
-        val (offsetY, blur, alpha) = when (shadow) {
-            ShadowStyle.SOFT -> Triple(6f, 12f, 38)
-            ShadowStyle.CARD -> Triple(10f, 18f, 52)
-            ShadowStyle.STACKED -> Triple(14f, 20f, 58)
-            ShadowStyle.NONE -> return
+        if (shadow == ShadowStyle.HARD) {
+            paint.reset()
+            paint.isAntiAlias = true
+            paint.style = Paint.Style.FILL
+            paint.color = Color.argb(145, 15, 23, 42)
+            val hardRect = RectF(rect.left + 8f, rect.top + 8f, rect.right + 8f, rect.bottom + 8f)
+            canvas.drawRoundRect(hardRect, cornerRadius, cornerRadius, paint)
+            return
+        }
+        val (offsetY, blur, alpha, shadowRgb) = when (shadow) {
+            ShadowStyle.SOFT -> listOf(6f, 12f, 38f, 0x0F172A.toFloat())
+            ShadowStyle.CARD -> listOf(10f, 18f, 52f, 0x0F172A.toFloat())
+            ShadowStyle.STACKED -> listOf(14f, 20f, 58f, 0x0F172A.toFloat())
+            ShadowStyle.FLOAT -> listOf(22f, 34f, 68f, 0x0F172A.toFloat())
+            ShadowStyle.GLOW -> listOf(0f, 24f, 125f, (baseColorArgb and 0x00FFFFFF).toFloat())
+            ShadowStyle.NONE, ShadowStyle.HARD -> return
         }
         paint.reset()
         paint.isAntiAlias = true
         paint.style = Paint.Style.FILL
-        paint.color = Color.argb(alpha, 15, 23, 42)
+        val rgbInt = shadowRgb.toInt()
+        paint.color = Color.argb(alpha.toInt(), (rgbInt ushr 16) and 0xFF, (rgbInt ushr 8) and 0xFF, rgbInt and 0xFF)
         paint.maskFilter = getBlurFilter(blur)
-        val shadowRect = RectF(rect.left + 2f, rect.top + offsetY, rect.right + 2f, rect.bottom + offsetY)
+        val dx = if (shadow == ShadowStyle.GLOW) 0f else 2f
+        val shadowRect = RectF(rect.left + dx, rect.top + offsetY, rect.right + dx, rect.bottom + offsetY)
         canvas.drawRoundRect(shadowRect, cornerRadius, cornerRadius, paint)
         paint.maskFilter = null
 
@@ -190,18 +266,30 @@ object MaterialEffects {
         paint: Paint
     ) {
         if (shadow == ShadowStyle.NONE) return
-        val (offsetY, blur, alpha) = when (shadow) {
-            ShadowStyle.SOFT -> Triple(6f, 12f, 38)
-            ShadowStyle.CARD -> Triple(10f, 18f, 52)
-            ShadowStyle.STACKED -> Triple(14f, 20f, 58)
-            ShadowStyle.NONE -> return
+        if (shadow == ShadowStyle.HARD) {
+            paint.reset()
+            paint.isAntiAlias = true
+            paint.style = Paint.Style.FILL
+            paint.color = Color.argb(145, 15, 23, 42)
+            canvas.drawOval(RectF(rect.left + 8f, rect.top + 8f, rect.right + 8f, rect.bottom + 8f), paint)
+            return
+        }
+        val (offsetY, blur, alpha, shadowRgb) = when (shadow) {
+            ShadowStyle.SOFT -> listOf(6f, 12f, 38f, 0x0F172A.toFloat())
+            ShadowStyle.CARD -> listOf(10f, 18f, 52f, 0x0F172A.toFloat())
+            ShadowStyle.STACKED -> listOf(14f, 20f, 58f, 0x0F172A.toFloat())
+            ShadowStyle.FLOAT -> listOf(22f, 34f, 68f, 0x0F172A.toFloat())
+            ShadowStyle.GLOW -> listOf(0f, 24f, 125f, (baseColorArgb and 0x00FFFFFF).toFloat())
+            ShadowStyle.NONE, ShadowStyle.HARD -> return
         }
         paint.reset()
         paint.isAntiAlias = true
         paint.style = Paint.Style.FILL
-        paint.color = Color.argb(alpha, 15, 23, 42)
+        val rgbInt = shadowRgb.toInt()
+        paint.color = Color.argb(alpha.toInt(), (rgbInt ushr 16) and 0xFF, (rgbInt ushr 8) and 0xFF, rgbInt and 0xFF)
         paint.maskFilter = getBlurFilter(blur)
-        val shadowRect = RectF(rect.left + 2f, rect.top + offsetY, rect.right + 2f, rect.bottom + offsetY)
+        val dx = if (shadow == ShadowStyle.GLOW) 0f else 2f
+        val shadowRect = RectF(rect.left + dx, rect.top + offsetY, rect.right + dx, rect.bottom + offsetY)
         canvas.drawOval(shadowRect, paint)
         paint.maskFilter = null
 
@@ -232,6 +320,91 @@ object MaterialEffects {
         }
         paint.shader = null
         paint.alpha = 255
+    }
+
+    fun applyChalkTextureOverlay(
+        canvas: Canvas,
+        rect: RectF,
+        cornerRadius: Float,
+        isOval: Boolean,
+        paint: Paint
+    ) {
+        paint.reset()
+        paint.isAntiAlias = true
+        paint.style = Paint.Style.FILL
+        paint.shader = getGrainShader(isDark = true)
+        paint.alpha = 95
+        if (isOval) {
+            canvas.drawOval(rect, paint)
+        } else {
+            canvas.drawRoundRect(rect, cornerRadius, cornerRadius, paint)
+        }
+        paint.shader = null
+        paint.alpha = 255
+    }
+
+    fun drawGlassHighlight(
+        canvas: Canvas,
+        rect: RectF,
+        cornerRadius: Float,
+        isOval: Boolean,
+        paint: Paint
+    ) {
+        paint.reset()
+        paint.isAntiAlias = true
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 2.0f
+        paint.color = Color.argb(120, 255, 255, 255)
+        val inset = RectF(rect.left + 1.5f, rect.top + 1.5f, rect.right - 1.5f, rect.bottom - 1.5f)
+        if (isOval) {
+            canvas.drawOval(inset, paint)
+        } else {
+            canvas.drawRoundRect(inset, (cornerRadius - 1f).coerceAtLeast(0f), (cornerRadius - 1f).coerceAtLeast(0f), paint)
+        }
+    }
+
+    fun tornPaperRectPath(rect: RectF, seed: Long): Path {
+        val path = Path()
+        val w = rect.width()
+        val h = rect.height()
+        if (w <= 4f || h <= 4f) {
+            path.addRect(rect, Path.Direction.CW)
+            return path
+        }
+        val phase = ((seed and 0xFFFFL).toFloat() / 65535f) * 6.283f
+        val step = 18f
+        val amp = (minOf(w, h) * 0.025f).coerceIn(1.8f, 4.5f)
+        path.moveTo(rect.left, rect.top)
+        var x = rect.left + step
+        var idx = 1
+        while (x < rect.right) {
+            path.lineTo(x, rect.top + sin(phase + idx * 1.9f) * amp)
+            x += step
+            idx++
+        }
+        path.lineTo(rect.right, rect.top)
+        var y = rect.top + step
+        while (y < rect.bottom) {
+            path.lineTo(rect.right + sin(phase + idx * 2.3f) * amp, y)
+            y += step
+            idx++
+        }
+        path.lineTo(rect.right, rect.bottom)
+        x = rect.right - step
+        while (x > rect.left) {
+            path.lineTo(x, rect.bottom + sin(phase + idx * 1.7f) * amp)
+            x -= step
+            idx++
+        }
+        path.lineTo(rect.left, rect.bottom)
+        y = rect.bottom - step
+        while (y > rect.top) {
+            path.lineTo(rect.left + sin(phase + idx * 2.1f) * amp, y)
+            y -= step
+            idx++
+        }
+        path.close()
+        return path
     }
 
     fun organicHighlightPath(rect: RectF, seed: Long, progress: Float = 1f): Path {

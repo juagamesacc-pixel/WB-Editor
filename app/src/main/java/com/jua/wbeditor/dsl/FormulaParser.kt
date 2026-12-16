@@ -3,13 +3,20 @@ package com.jua.wbeditor.dsl
 sealed interface FormulaNode {
     data class Row(val children: List<FormulaNode>) : FormulaNode
     data class Fraction(val numerator: FormulaNode, val denominator: FormulaNode) : FormulaNode
+    data class Sqrt(val radicand: FormulaNode, val index: FormulaNode? = null) : FormulaNode
+    data class BigOp(val symbol: String, val sub: FormulaNode? = null, val sup: FormulaNode? = null) : FormulaNode
+    data class Accent(val kind: String, val body: FormulaNode) : FormulaNode
+    data class Matrix(val rows: List<List<FormulaNode>>, val bracket: String = "[") : FormulaNode
+    data class Boxed(val body: FormulaNode) : FormulaNode
+    data class Colored(val colorArgb: Int, val body: FormulaNode) : FormulaNode
     data class Script(val base: FormulaNode, val sub: FormulaNode? = null, val sup: FormulaNode? = null) : FormulaNode
     data class Token(val text: String, val isOperator: Boolean = false) : FormulaNode
 }
 
 /**
- * Pure-Kotlin recursive-descent parser for compact LaTeX-lite math/chemistry expressions:
- * \frac{a}{b}, x_{sub}, x^{sup}, \sigma^*_{2p_z}, (10 - 6) = 2.
+ * Pure-Kotlin recursive-descent parser for compact LaTeX-lite math/chemistry/physics expressions:
+ * \frac{a}{b}, \sqrt[n]{x}, \sum_{i=1}^n, \int_a^b, \lim_{x\to 0}, \vec{v}, \hat{x},
+ * \matrix{a,b;c,d}, \binom{n}{k}, \boxed{...}, \color{#HEX}{...}, x_{sub}, x^{sup}, Greek & operators.
  */
 object FormulaParser {
 
@@ -44,15 +51,110 @@ object FormulaParser {
                     val den = parseBracedOrSingle(s, idx)
                     FormulaNode.Fraction(num, den)
                 }
+                s.startsWith("\\sqrt", idx[0]) -> {
+                    idx[0] += 5
+                    skipSpaces(s, idx)
+                    val indexNode = if (idx[0] < s.length && s[idx[0]] == '[') {
+                        idx[0]++
+                        val close = s.indexOf(']', idx[0])
+                        if (close > idx[0]) {
+                            val subStr = s.substring(idx[0], close)
+                            idx[0] = close + 1
+                            parse(subStr)
+                        } else null
+                    } else null
+                    skipSpaces(s, idx)
+                    val rad = parseBracedOrSingle(s, idx)
+                    FormulaNode.Sqrt(rad, indexNode)
+                }
+                s.startsWith("\\binom", idx[0]) -> {
+                    idx[0] += 6
+                    skipSpaces(s, idx)
+                    val n = parseBracedOrSingle(s, idx)
+                    skipSpaces(s, idx)
+                    val k = parseBracedOrSingle(s, idx)
+                    FormulaNode.Matrix(listOf(listOf(n), listOf(k)), bracket = "(")
+                }
+                s.startsWith("\\matrix", idx[0]) || s.startsWith("\\pmatrix", idx[0]) || s.startsWith("\\bmatrix", idx[0]) -> {
+                    val (cmdLen, bracket) = when {
+                        s.startsWith("\\pmatrix", idx[0]) -> 8 to "("
+                        s.startsWith("\\bmatrix", idx[0]) -> 8 to "["
+                        else -> 7 to "["
+                    }
+                    idx[0] += cmdLen
+                    skipSpaces(s, idx)
+                    val rawBlock = extractBracedRaw(s, idx)
+                    val rows = rawBlock.split(';')
+                        .map { rowStr ->
+                            rowStr.split(',').map { cell -> parse(cell.trim()) }
+                        }
+                        .filter { it.isNotEmpty() }
+                    FormulaNode.Matrix(rows.ifEmpty { listOf(listOf(FormulaNode.Token(""))) }, bracket = bracket)
+                }
+                s.startsWith("\\boxed", idx[0]) -> {
+                    idx[0] += 6
+                    skipSpaces(s, idx)
+                    FormulaNode.Boxed(parseBracedOrSingle(s, idx))
+                }
+                s.startsWith("\\color", idx[0]) -> {
+                    idx[0] += 6
+                    skipSpaces(s, idx)
+                    val hex = extractBracedRaw(s, idx)
+                    skipSpaces(s, idx)
+                    val body = parseBracedOrSingle(s, idx)
+                    val argb = RichTextParser.parseHexColor(hex) ?: 0xFFE03131.toInt()
+                    FormulaNode.Colored(argb, body)
+                }
+                s.startsWith("\\overline", idx[0]) -> {
+                    idx[0] += 9
+                    skipSpaces(s, idx)
+                    FormulaNode.Accent("bar", parseBracedOrSingle(s, idx))
+                }
+                s.startsWith("\\vec", idx[0]) -> {
+                    idx[0] += 4
+                    skipSpaces(s, idx)
+                    FormulaNode.Accent("vec", parseBracedOrSingle(s, idx))
+                }
+                s.startsWith("\\hat", idx[0]) -> {
+                    idx[0] += 4
+                    skipSpaces(s, idx)
+                    FormulaNode.Accent("hat", parseBracedOrSingle(s, idx))
+                }
+                s.startsWith("\\bar", idx[0]) -> {
+                    idx[0] += 4
+                    skipSpaces(s, idx)
+                    FormulaNode.Accent("bar", parseBracedOrSingle(s, idx))
+                }
+                s.startsWith("\\dot", idx[0]) -> {
+                    idx[0] += 4
+                    skipSpaces(s, idx)
+                    FormulaNode.Accent("dot", parseBracedOrSingle(s, idx))
+                }
+                s.startsWith("\\sum", idx[0]) -> {
+                    idx[0] += 4
+                    parseBigOpScripts("∑", s, idx)
+                }
+                s.startsWith("\\prod", idx[0]) -> {
+                    idx[0] += 5
+                    parseBigOpScripts("∏", s, idx)
+                }
+                s.startsWith("\\int", idx[0]) -> {
+                    idx[0] += 4
+                    parseBigOpScripts("∫", s, idx)
+                }
+                s.startsWith("\\lim", idx[0]) -> {
+                    idx[0] += 4
+                    parseBigOpScripts("lim", s, idx)
+                }
                 ch == '{' -> {
                     idx[0]++
                     parseSequence(s, idx, stopAtBrace = true)
                 }
-                ch in charArrayOf('+', '-', '=', '×', '÷', '±', '≈', '≠', '≤', '≥', '→', '←', '↔') -> {
+                ch in charArrayOf('+', '-', '=', '<', '>', '×', '÷', '±', '≈', '≠', '≤', '≥', '→', '←', '↔', '⇒', '⇔', '∈', '∉', '⊂', '∪', '∩', '∝', '≡', '∼') -> {
                     idx[0]++
                     FormulaNode.Token(" $ch ", isOperator = true)
                 }
-                ch in charArrayOf('(', ')', '[', ']') -> {
+                ch in charArrayOf('(', ')', '[', ']', ',', ':', '|') -> {
                     idx[0]++
                     FormulaNode.Token(ch.toString())
                 }
@@ -61,7 +163,7 @@ object FormulaParser {
                     while (idx[0] < s.length) {
                         val c = s[idx[0]]
                         if (c.isWhitespace() || c == '{' || c == '}' || c == '_' || c == '^' ||
-                            c == '\\' || c in charArrayOf('+', '-', '=', '(', ')', '[', ']')
+                            c == '\\' || c in charArrayOf('+', '-', '=', '<', '>', '(', ')', '[', ']', ',', ':', '|')
                         ) break
                         idx[0]++
                     }
@@ -70,16 +172,18 @@ object FormulaParser {
                 }
             }
 
-            var sub: FormulaNode? = null
-            var sup: FormulaNode? = null
-            while (idx[0] < s.length && (s[idx[0]] == '_' || s[idx[0]] == '^')) {
-                val isSub = s[idx[0]] == '_'
-                idx[0]++
-                val scriptNode = parseBracedOrSingle(s, idx)
-                if (isSub) sub = scriptNode else sup = scriptNode
-            }
-            if (sub != null || sup != null) {
-                atom = FormulaNode.Script(atom, sub = sub, sup = sup)
+            if (atom !is FormulaNode.BigOp) {
+                var sub: FormulaNode? = null
+                var sup: FormulaNode? = null
+                while (idx[0] < s.length && (s[idx[0]] == '_' || s[idx[0]] == '^')) {
+                    val isSub = s[idx[0]] == '_'
+                    idx[0]++
+                    val scriptNode = parseBracedOrSingle(s, idx)
+                    if (isSub) sub = scriptNode else sup = scriptNode
+                }
+                if (sub != null || sup != null) {
+                    atom = FormulaNode.Script(atom, sub = sub, sup = sup)
+                }
             }
             nodes.add(atom)
         }
@@ -100,6 +204,44 @@ object FormulaParser {
             val ch = s[idx[0]++]
             FormulaNode.Token(ch.toString())
         }
+    }
+
+    private fun parseBigOpScripts(symbol: String, s: String, idx: IntArray): FormulaNode.BigOp {
+        var sub: FormulaNode? = null
+        var sup: FormulaNode? = null
+        while (idx[0] < s.length) {
+            skipSpaces(s, idx)
+            if (idx[0] >= s.length) break
+            val ch = s[idx[0]]
+            if (ch == '_' || ch == '^') {
+                val isSub = ch == '_'
+                idx[0]++
+                val scriptNode = parseBracedOrSingle(s, idx)
+                if (isSub) sub = scriptNode else sup = scriptNode
+            } else {
+                break
+            }
+        }
+        return FormulaNode.BigOp(symbol, sub = sub, sup = sup)
+    }
+
+    private fun extractBracedRaw(s: String, idx: IntArray): String {
+        skipSpaces(s, idx)
+        if (idx[0] >= s.length) return ""
+        if (s[idx[0]] != '{') return s[idx[0]++].toString()
+        idx[0]++
+        val start = idx[0]
+        var depth = 1
+        while (idx[0] < s.length && depth > 0) {
+            when (s[idx[0]]) {
+                '{' -> depth++
+                '}' -> depth--
+            }
+            if (depth > 0) idx[0]++
+        }
+        val content = s.substring(start, idx[0])
+        if (idx[0] < s.length && s[idx[0]] == '}') idx[0]++
+        return content
     }
 
     private fun skipSpaces(s: String, idx: IntArray) {

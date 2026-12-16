@@ -19,15 +19,19 @@ enum class CursorStyle(val dslName: String, val displayName: String) {
 
 enum class EasingType(val dslName: String) {
     LINEAR("linear"),
+    CUBIC_IN("cubic_in"),
     CUBIC_OUT("cubic_out"),
     CUBIC_IN_OUT("cubic_in_out"),
+    EXPO_OUT("expo_out"),
     BACK_OUT("back_out"),
-    SPRING("spring");
+    SPRING("spring"),
+    ELASTIC("elastic");
 
     fun apply(t: Float): Float {
         val x = t.coerceIn(0f, 1f)
         return when (this) {
             LINEAR -> x
+            CUBIC_IN -> x * x * x
             CUBIC_OUT -> {
                 val inv = 1f - x
                 1f - inv * inv * inv
@@ -39,6 +43,7 @@ enum class EasingType(val dslName: String) {
                     1f - (f * f * f) / 2f
                 }
             }
+            EXPO_OUT -> if (x >= 1f) 1f else 1f - kotlin.math.pow(2.0, (-10.0 * x)).toFloat()
             BACK_OUT -> {
                 val c1 = 1.70158f
                 val c3 = c1 + 1f
@@ -50,16 +55,28 @@ enum class EasingType(val dslName: String) {
                 (1f - p * p * kotlin.math.cos(x * 10.5f).let { kotlin.math.abs(it) * 0.18f + (1f - 0.18f) * p })
                     .coerceIn(0f, 1.06f)
             }
+            ELASTIC -> {
+                if (x <= 0f) 0f
+                else if (x >= 1f) 1f
+                else {
+                    val c4 = (2.0 * kotlin.math.PI / 3.0).toFloat()
+                    (kotlin.math.pow(2.0, (-10.0 * x)).toFloat() * kotlin.math.sin((x * 10f - 0.75f) * c4) + 1f)
+                        .coerceIn(-0.08f, 1.12f)
+                }
+            }
         }
     }
 
     companion object {
         fun fromDsl(value: String?): EasingType = when (value?.lowercase()) {
             "linear" -> LINEAR
+            "cubic_in", "ease_in", "in" -> CUBIC_IN
             "cubic_out", "ease_out", "out" -> CUBIC_OUT
-            "cubic_in_out", "in_out", "ease" -> CUBIC_IN_OUT
+            "cubic_in_out", "in_out", "ease", "ease_in_out" -> CUBIC_IN_OUT
+            "expo_out", "expo", "snap" -> EXPO_OUT
             "back_out", "pop" -> BACK_OUT
             "spring", "bounce" -> SPRING
+            "elastic" -> ELASTIC
             else -> CUBIC_OUT
         }
     }
@@ -72,7 +89,11 @@ enum class ChartKind(val dslName: String) {
     PIE("pie"),
     LINE("line"),
     AREA("area"),
-    TABLE("table");
+    TABLE("table"),
+    GAUGE("gauge"),
+    FUNNEL("funnel"),
+    TIMELINE("timeline"),
+    KPI("kpi");
 
     companion object {
         fun fromDsl(value: String): ChartKind? = entries.find { it.dslName.equals(value, ignoreCase = true) }
@@ -84,9 +105,15 @@ enum class TransitionKind(val dslName: String) {
     FADE("fade"),
     WIPE_LEFT("wipe_left"),
     WIPE_RIGHT("wipe_right"),
+    WIPE_UP("wipe_up"),
+    WIPE_DOWN("wipe_down"),
     PUSH_LEFT("push_left"),
     PUSH_RIGHT("push_right"),
-    ZOOM_OUT("zoom_out");
+    PUSH_UP("push_up"),
+    PUSH_DOWN("push_down"),
+    ZOOM_OUT("zoom_out"),
+    ZOOM_IN("zoom_in"),
+    IRIS("iris");
 
     companion object {
         fun fromDslOrNull(value: String?): TransitionKind? =
@@ -108,7 +135,12 @@ enum class SfxKind(val dslName: String) {
     ERASE("erase"),
     PAPER_SLIDE("paper_slide"),
     INK_SWIPE("ink_swipe"),
-    SOFT_POP("soft_pop");
+    SOFT_POP("soft_pop"),
+    SUCCESS("success"),
+    ALERT("alert"),
+    FLIP("flip"),
+    THUD("thud"),
+    SPARKLE("sparkle");
 
     companion object {
         fun fromDsl(value: String?): SfxKind = when (value?.lowercase()) {
@@ -123,6 +155,11 @@ enum class SfxKind(val dslName: String) {
             "paper_slide", "paper" -> PAPER_SLIDE
             "ink_swipe", "brush", "wash" -> INK_SWIPE
             "soft_pop", "card_pop", "tap" -> SOFT_POP
+            "success", "fanfare", "win" -> SUCCESS
+            "alert", "warn", "buzz" -> ALERT
+            "flip", "page_flip" -> FLIP
+            "thud", "impact", "land" -> THUD
+            "sparkle", "magic", "shimmer" -> SPARKLE
             else -> AUTO
         }
     }
@@ -357,7 +394,18 @@ enum class ShapeKind(val dslName: String) {
     DIVIDER("divider"),
     ORBITAL("orbital"),
     BRACE("brace"),
-    DOT("dot");
+    DOT("dot"),
+    TRIANGLE("triangle"),
+    DIAMOND("diamond"),
+    HEXAGON("hexagon"),
+    STAR("star"),
+    ARROW_BLOCK("arrow_block"),
+    SPEECH_BUBBLE("speech_bubble"),
+    CLOUD("cloud"),
+    WAVE("wave"),
+    AXIS("axis"),
+    ARC("arc"),
+    HIGHLIGHT_BAND("highlight_band");
 
     companion object {
         fun fromDslOrNull(value: String?): ShapeKind? = when (value?.lowercase()) {
@@ -369,6 +417,17 @@ enum class ShapeKind(val dslName: String) {
             "orbital", "shell", "rings" -> ORBITAL
             "brace", "bracket" -> BRACE
             "dot", "node" -> DOT
+            "triangle", "tri", "delta" -> TRIANGLE
+            "diamond", "rhombus", "decision" -> DIAMOND
+            "hexagon", "hex", "benzene" -> HEXAGON
+            "star", "spark", "burst" -> STAR
+            "arrow_block", "block_arrow", "chevron" -> ARROW_BLOCK
+            "speech_bubble", "bubble", "speech" -> SPEECH_BUBBLE
+            "cloud" -> CLOUD
+            "wave", "sine", "sin" -> WAVE
+            "axis", "axes" -> AXIS
+            "arc", "ring", "progress_ring" -> ARC
+            "highlight_band", "highlighter", "wash_band" -> HIGHLIGHT_BAND
             else -> null
         }
     }
@@ -421,12 +480,18 @@ data class AnchorBounds(
 enum class MaterialKind(val dslName: String) {
     FLAT("flat"),
     PAPER("paper"),
-    WATERCOLOR("watercolor");
+    WATERCOLOR("watercolor"),
+    GLASS("glass"),
+    CHALK("chalk"),
+    TORN_PAPER("torn_paper");
 
     companion object {
         fun fromDsl(value: String?): MaterialKind = when (value?.lowercase()) {
             "paper", "cardstock", "cutout" -> PAPER
             "watercolor", "wash", "felt", "felt_tip" -> WATERCOLOR
+            "glass", "frosted", "acrylic" -> GLASS
+            "chalk", "pastel" -> CHALK
+            "torn_paper", "torn", "deckled" -> TORN_PAPER
             else -> FLAT
         }
     }
@@ -436,13 +501,19 @@ enum class ShadowStyle(val dslName: String) {
     NONE("none"),
     SOFT("soft"),
     CARD("card"),
-    STACKED("stacked");
+    STACKED("stacked"),
+    HARD("hard"),
+    FLOAT("float"),
+    GLOW("glow");
 
     companion object {
         fun fromDsl(value: String?): ShadowStyle = when (value?.lowercase()) {
             "soft", "drop" -> SOFT
             "card", "elevated" -> CARD
             "stacked", "stack", "layered" -> STACKED
+            "hard", "crisp", "risograph" -> HARD
+            "float", "hero", "deep" -> FLOAT
+            "glow", "neon", "halo" -> GLOW
             else -> NONE
         }
     }
@@ -452,6 +523,9 @@ enum class BoardPattern(val dslName: String) {
     DOTS_SUBTLE("dots_subtle"),
     DOTS_DENSE("dots_dense"),
     GRID("grid"),
+    RULED("ruled"),
+    ISOMETRIC("isometric"),
+    CROSSHAIR("crosshair"),
     NONE("none");
 
     companion object {
@@ -459,6 +533,9 @@ enum class BoardPattern(val dslName: String) {
             "dots_subtle", "subtle", "dots" -> DOTS_SUBTLE
             "dots_dense", "dense", "notebook" -> DOTS_DENSE
             "grid", "square" -> GRID
+            "ruled", "lined", "notebook_lines" -> RULED
+            "isometric", "iso" -> ISOMETRIC
+            "crosshair", "blueprint" -> CROSSHAIR
             "none", "plain", "solid" -> NONE
             else -> null
         }
@@ -507,7 +584,8 @@ data class TimelineOp(
     val positionSpan: SourceSpan?,
     val hasExplicitPosition: Boolean,
     val payload: OpPayload,
-    val visualStyle: VisualStyle = VisualStyle()
+    val visualStyle: VisualStyle = VisualStyle(),
+    val parentId: String? = null
 )
 
 sealed interface OpPayload {
@@ -575,7 +653,9 @@ sealed interface OpPayload {
         val hand: CursorStyle,
         val arrowMode: String = "end",
         val routeMode: String = if (curved) "curved" else "straight",
-        val headStyle: String = "triangle"
+        val headStyle: String = "triangle",
+        val label: String? = null,
+        val flow: Boolean = false
     ) : OpPayload
 
     data class Card(
@@ -598,7 +678,13 @@ sealed interface OpPayload {
         val dashed: Boolean,
         val rings: Int,
         val showNucleus: Boolean,
-        val hand: CursorStyle
+        val hand: CursorStyle,
+        val direction: String = "right",
+        val points: Int = 5,
+        val cycles: Float = 2f,
+        val startAngleDeg: Float = -90f,
+        val sweepDeg: Float = 270f,
+        val sketch: Boolean = false
     ) : OpPayload
 
     data class Erase(
@@ -643,7 +729,10 @@ sealed interface OpPayload {
         val scale: Float = 1f,
         val rotateDeg: Float = 0f,
         val opacity: Float = 1f,
-        val pulse: Boolean = false
+        val pulse: Boolean = false,
+        val bob: Boolean = false,
+        val spin: Boolean = false,
+        val shake: Boolean = false
     ) : OpPayload
 }
 

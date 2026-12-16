@@ -423,13 +423,25 @@ object McpScriptHelper {
                 val shapeKind = args.str("shape") ?: args.str("shapeKind") ?: args.str("asset") ?: "rect"
                 val sb = StringBuilder("$timing${idPrefix}shape $shapeKind")
                 pos?.let { sb.append(" $it") }
-                args.intVal("width")?.let { sb.append(" width:${it.coerceIn(8, 3600)}") }
-                args.intVal("height")?.let { sb.append(" height:${it.coerceIn(8, 3600)}") }
+                val w = args.intVal("width")
+                val h = args.intVal("height")
+                if (w != null && h != null) {
+                    sb.append(" size:(${w.coerceIn(8, 3600)}, ${h.coerceIn(8, 3600)})")
+                } else {
+                    w?.let { sb.append(" width:${it.coerceIn(8, 3600)}") }
+                    h?.let { sb.append(" height:${it.coerceIn(8, 3600)}") }
+                }
                 args.str("fill")?.let { sb.append(" fill:${ensureHashColor(it)}") }
                 args.str("border")?.let { sb.append(" border:${ensureHashColor(it)}") }
                 args.floatVal("stroke")?.let { sb.append(" stroke:$it") }
                 args.floatVal("radius")?.let { sb.append(" radius:${it.toInt()}") }
                 args.boolVal("dashed")?.let { sb.append(" dashed:$it") }
+                args.str("direction")?.let { sb.append(" direction:${it.trim()}") }
+                args.intVal("points")?.let { sb.append(" points:${it.coerceIn(3, 12)}") }
+                args.floatVal("cycles")?.let { sb.append(" cycles:${String.format(Locale.US, "%.1f", it)}") }
+                args.floatVal("start_angle")?.let { sb.append(" start_angle:${it.toInt()}") }
+                args.floatVal("sweep")?.let { sb.append(" sweep:${it.toInt()}") }
+                args.intVal("rings")?.let { sb.append(" rings:${it.coerceIn(1, 8)}") }
                 props.forEach { sb.append(" $it") }
                 sb.append(" in ${dur ?: "0.7s"}")
                 sb.toString()
@@ -438,28 +450,31 @@ object McpScriptHelper {
                 val sb = StringBuilder("$timing${idPrefix}card")
                 pos?.let { sb.append(" $it") }
                 args.rawStr("title")?.takeIf { it.isNotBlank() }?.let { sb.append(" title:\"${escapeQuotes(it)}\"") }
-                args.intVal("width")?.let { sb.append(" width:${it.coerceIn(120, 3600)}") }
-                args.intVal("height")?.let { sb.append(" height:${it.coerceIn(80, 2400)}") }
+                val w = args.intVal("width")
+                val h = args.intVal("height")
+                if (w != null && h != null) {
+                    sb.append(" size:(${w.coerceIn(120, 3600)}, ${h.coerceIn(80, 2400)})")
+                }
                 args.intVal("padding")?.let { sb.append(" padding:${it.coerceIn(0, 200)}") }
                 args.intVal("gap")?.let { sb.append(" gap:${it.coerceIn(0, 200)}") }
-                args.intVal("columns")?.let { sb.append(" columns:${it.coerceIn(1, 8)}") }
                 args.floatVal("radius")?.let { sb.append(" radius:${it.toInt()}") }
                 args.str("fill")?.let { sb.append(" fill:${ensureHashColor(it)}") }
                 args.str("border")?.let { sb.append(" border:${ensureHashColor(it)}") }
+                args.boolVal("transparent")?.let { sb.append(" transparent:$it") }
+                args.boolVal("divider")?.let { sb.append(" divider:$it") }
                 props.forEach { sb.append(" $it") }
                 sb.append(" in ${dur ?: "0.8s"}")
                 val children = args.listVal("children")?.mapNotNull { it?.toString()?.trim() }?.filter { it.isNotEmpty() }.orEmpty()
                 val bodyText = args.rawStr("body")?.takeIf { it.isNotBlank() }
                     ?: args.rawStr("text")?.takeIf { it.isNotBlank() }
                 if (children.isNotEmpty() || bodyText != null) {
-                    sb.append(" {\n")
+                    sb.append("\n")
                     if (bodyText != null) {
                         sb.append("  text \"${escapeQuotes(bodyText)}\" in 0.5s\n")
                     }
                     children.forEach { child -> sb.append("  $child\n") }
-                    sb.append("}")
                 }
-                sb.toString()
+                sb.toString().trimEnd()
             }
             "formula" -> {
                 val expr = args.rawStr("expr") ?: args.rawStr("text") ?: args.rawStr("content")
@@ -475,10 +490,21 @@ object McpScriptHelper {
             "animate" -> {
                 val target = args.str("target")
                     ?: return Result.failure(IllegalArgumentException("'animate' requires 'target' (e.g. 'card1')"))
-                val propName = args.str("prop") ?: "scale"
-                val from = args.floatVal("from") ?: 1.0f
-                val to = args.floatVal("to") ?: 1.1f
-                val sb = StringBuilder("${timing}animate $target $propName $from to $to in ${dur ?: "0.8s"}")
+                val cleanTarget = target.removePrefix("#")
+                val sb = StringBuilder("${timing}animate #$cleanTarget")
+                val dx = args.floatVal("dx")
+                val dy = args.floatVal("dy")
+                if (dx != null || dy != null) {
+                    sb.append(" move:(${(dx ?: 0f).toInt()}, ${(dy ?: 0f).toInt()})")
+                }
+                args.floatVal("scale")?.let { sb.append(" scale:${String.format(Locale.US, "%.2f", it)}") }
+                args.floatVal("rotate")?.let { sb.append(" rotate:${String.format(Locale.US, "%.1f", it)}") }
+                args.floatVal("opacity")?.let { sb.append(" opacity:${String.format(Locale.US, "%.2f", it)}") }
+                args.boolVal("pulse")?.let { sb.append(" pulse:$it") }
+                args.boolVal("bob")?.let { sb.append(" bob:$it") }
+                args.boolVal("spin")?.let { sb.append(" spin:$it") }
+                args.boolVal("shake")?.let { sb.append(" shake:$it") }
+                sb.append(" in ${dur ?: "0.8s"}")
                 args.str("ease")?.let { sb.append(" ease:${it.trim()}") }
                 sb.toString()
             }
@@ -528,11 +554,13 @@ object McpScriptHelper {
                 val toT = args.str("toTarget")
                     ?: return Result.failure(IllegalArgumentException("'connect' requires 'toTarget'"))
                 val sb = StringBuilder("$timing${idPrefix}connect $fromT to $toT")
+                args.rawStr("label")?.takeIf { it.isNotBlank() }?.let { sb.append(" label:\"${escapeQuotes(it)}\"") }
                 args.str("style")?.let { sb.append(" style:${it.trim()}") }
                 args.str("route")?.let { sb.append(" route:${it.trim()}") }
                 args.str("arrows")?.let { sb.append(" arrows:${it.trim()}") }
                 args.str("head")?.let { sb.append(" head:${it.trim()}") }
                 args.boolVal("dashed")?.let { sb.append(" dashed:$it") }
+                args.boolVal("flow")?.let { sb.append(" flow:$it") }
                 props.forEach { sb.append(" $it") }
                 sb.append(" in ${dur ?: "0.6s"}")
                 sb.toString()

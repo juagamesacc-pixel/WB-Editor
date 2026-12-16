@@ -69,7 +69,101 @@ object SfxSynthesizer {
         SfxKind.PAPER_SLIDE -> synthPaperSlide(durationSec = 0.28f)
         SfxKind.INK_SWIPE -> synthInkSwipe(durationSec = 0.32f)
         SfxKind.SOFT_POP -> synthSoftPop(durationSec = 0.11f)
+        SfxKind.SUCCESS -> synthSuccess(durationSec = 0.52f)
+        SfxKind.ALERT -> synthAlert(durationSec = 0.32f)
+        SfxKind.FLIP -> synthFlip(durationSec = 0.16f)
+        SfxKind.THUD -> synthThud(durationSec = 0.22f)
+        SfxKind.SPARKLE -> synthSparkle(durationSec = 0.58f)
         SfxKind.AUTO, SfxKind.NONE -> ShortArray(0)
+    }
+
+    private fun synthSuccess(durationSec: Float): ShortArray {
+        val frames = (SAMPLE_RATE * durationSec).toInt()
+        val out = ShortArray(frames * 2)
+        for (i in 0 until frames) {
+            val t = i.toFloat() / frames
+            val sec = i.toFloat() / SAMPLE_RATE
+            val n1 = sin(2f * PI.toFloat() * 523.25f * sec) * exp(-sec * 7f)
+            val n2 = if (sec > 0.11f) sin(2f * PI.toFloat() * 659.25f * (sec - 0.11f)) * exp(-(sec - 0.11f) * 6f) else 0f
+            val n3 = if (sec > 0.22f) sin(2f * PI.toFloat() * 783.99f * (sec - 0.22f)) * exp(-(sec - 0.22f) * 5f) else 0f
+            val s = ((n1 + n2 + n3) * 0.24f * (1f - t * 0.15f)).coerceIn(-0.95f, 0.95f)
+            val pcm = (s * 32767f).roundToInt().toShort()
+            out[i * 2] = pcm
+            out[i * 2 + 1] = pcm
+        }
+        return out
+    }
+
+    private fun synthAlert(durationSec: Float): ShortArray {
+        val frames = (SAMPLE_RATE * durationSec).toInt()
+        val out = ShortArray(frames * 2)
+        for (i in 0 until frames) {
+            val sec = i.toFloat() / SAMPLE_RATE
+            val b1 = if (sec < 0.11f) sin(2f * PI.toFloat() * 440f * sec) * exp(-sec * 18f) else 0f
+            val b2 = if (sec >= 0.14f) sin(2f * PI.toFloat() * 392f * (sec - 0.14f)) * exp(-(sec - 0.14f) * 16f) else 0f
+            val s = ((b1 + b2) * 0.36f).coerceIn(-0.95f, 0.95f)
+            val pcm = (s * 32767f).roundToInt().toShort()
+            out[i * 2] = pcm
+            out[i * 2 + 1] = pcm
+        }
+        return out
+    }
+
+    private fun synthFlip(durationSec: Float): ShortArray {
+        val frames = (SAMPLE_RATE * durationSec).toInt()
+        val out = ShortArray(frames * 2)
+        val rng = Random(707)
+        var lp = 0f
+        for (i in 0 until frames) {
+            val t = i.toFloat() / frames
+            val env = sin(PI.toFloat() * t) * exp(-t * 5f)
+            val noise = rng.nextFloat() * 2f - 1f
+            lp = lp * 0.65f + noise * 0.35f
+            val snap = sin(2f * PI.toFloat() * (600f + 400f * t) * (i.toFloat() / SAMPLE_RATE)) * exp(-t * 22f) * 0.22f
+            val s = ((lp * 0.34f + snap) * env).coerceIn(-0.95f, 0.95f)
+            val pcm = (s * 32767f).roundToInt().toShort()
+            out[i * 2] = pcm
+            out[i * 2 + 1] = pcm
+        }
+        return out
+    }
+
+    private fun synthThud(durationSec: Float): ShortArray {
+        val frames = (SAMPLE_RATE * durationSec).toInt()
+        val out = ShortArray(frames * 2)
+        for (i in 0 until frames) {
+            val t = i.toFloat() / frames
+            val sec = i.toFloat() / SAMPLE_RATE
+            val freq = 135f * exp(-t * 4.5f) + 42f
+            val env = exp(-t * 14f)
+            val s = (tanh(sin(2f * PI.toFloat() * freq * sec) * 1.4f) * env * 0.55f).coerceIn(-0.95f, 0.95f)
+            val pcm = (s * 32767f).roundToInt().toShort()
+            out[i * 2] = pcm
+            out[i * 2 + 1] = pcm
+        }
+        return out
+    }
+
+    private fun synthSparkle(durationSec: Float): ShortArray {
+        val frames = (SAMPLE_RATE * durationSec).toInt()
+        val out = ShortArray(frames * 2)
+        val notes = floatArrayOf(880f, 1174.66f, 1396.91f, 1760f)
+        for (i in 0 until frames) {
+            val sec = i.toFloat() / SAMPLE_RATE
+            var acc = 0f
+            for (n in notes.indices) {
+                val onset = n * 0.065f
+                if (sec >= onset) {
+                    val dt = sec - onset
+                    acc += sin(2f * PI.toFloat() * notes[n] * dt) * exp(-dt * 9.5f)
+                }
+            }
+            val s = (acc * 0.18f).coerceIn(-0.95f, 0.95f)
+            val pcm = (s * 32767f).roundToInt().toShort()
+            out[i * 2] = pcm
+            out[i * 2 + 1] = pcm
+        }
+        return out
     }
 
     private fun synthPaperSlide(durationSec: Float): ShortArray {

@@ -217,25 +217,108 @@ object BundledIconCatalog {
             "M13.5 7.5l4 9",
             "M8 19h8"
         )),
-        BundledIcon("globe", "Tech", listOf(
-            "M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0-20",
-            "M2 12h20",
-            "M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"
-        )),
-        BundledIcon("lock", "Security", listOf(
-            "M5 11h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2z",
-            "M7 11V7a5 5 0 0 1 10 0v4"
-        )),
-        BundledIcon("key", "Security", listOf(
-            "M7.5 15.5a4.5 4.5 0 1 0 0-9a4.5 4.5 0 1 0 0 9z",
-            "M11.5 11.5L21 2",
-            "M18 5l2 2",
-            "M15 8l2 2"
-        )),
         BundledIcon("layers", "UI", listOf(
             "M12 2L2 7l10 5 10-5-10-5z",
             "M2 12l10 5 10-5",
             "M2 17l10 5 10-5"
+        )),
+        BundledIcon("dna", "Science", listOf(
+            "M2 15c6.667-6 13.333 0 20-6",
+            "M9 22c1.798-1.998 2.518-3.995 2.807-5.993",
+            "M15 2c-1.798 1.998-2.518 3.995-2.807 5.993",
+            "M17 6l-2.5-2.5",
+            "M14 8l-1-1",
+            "M7 18l2.5 2.5",
+            "M3.5 14.5l.5.5",
+            "M20 9l.5.5"
+        )),
+        BundledIcon("magnet", "Science", listOf(
+            "M6 15v-6a6 6 0 0 1 12 0v6",
+            "M6 15v4a2 2 0 0 0 2 2h1v-6H6z",
+            "M15 15v6h1a2 2 0 0 0 2-2v-4h-3z"
+        )),
+        BundledIcon("compass", "Science", listOf(
+            "M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0-20",
+            "M16.24 7.76l-2.12 6.36-6.36 2.12 2.12-6.36 6.36-2.12z"
+        )),
+        BundledIcon("settings", "UI", listOf(
+            "M12 9a3 3 0 1 0 0 6a3 3 0 1 0 0-6",
+            "M12 2v3", "M12 19v3", "M2 12h3", "M19 12h3",
+            "M4.93 4.93l2.12 2.12", "M16.95 16.95l2.12 2.12",
+            "M4.93 19.07l2.12-2.12", "M16.95 7.05l2.12-2.12"
+        )),
+        BundledIcon("search", "UI", listOf(
+            "M11 3a8 8 0 1 0 0 16a8 8 0 1 0 0-16",
+            "M21 21l-4.35-4.35"
+        )),
+        BundledIcon("refresh", "UI", listOf(
+            "M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8",
+            "M3 3v5h5",
+            "M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16",
+            "M16 16h5v5"
+        )),
+        BundledIcon("filter", "UI", listOf(
+            "M22 3H2l8 9.46V19l4 2v-8.54L22 3z"
+        )),
+        BundledIcon("folder", "UI", listOf(
+            "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"
+        )),
+        BundledIcon("file", "UI", listOf(
+            "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z",
+            "M14 2v6h6",
+            "M8 13h8", "M8 17h6"
+        )),
+        BundledIcon("link", "UI", listOf(
+            "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71",
+            "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"
+        )),
+        BundledIcon("bell", "UI", listOf(
+            "M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9",
+            "M13.73 21a2 2 0 0 1-3.46 0"
+        )),
+        BundledIcon("mail", "UI", listOf(
+            "M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z",
+            "M22 6l-10 7L2 6"
+        )),
+        BundledIcon("play", "Media", listOf(
+            "M5 3l14 9-14 9V3z"
+        )),
+        BundledIcon("mic", "Media", listOf(
+            "M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z",
+            "M19 10v2a7 7 0 0 1-14 0v-2",
+            "M12 19v4", "M8 23h8"
+        )),
+        BundledIcon("book", "Ideas", listOf(
+            "M4 19.5A2.5 2.5 0 0 1 6.5 17H20",
+            "M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"
+        )),
+        BundledIcon("lightbulb", "Ideas", listOf(
+            "M9 18h6", "M10 22h4",
+            "M15.09 14c.18-.98.65-1.74 1.41-2.5A4.65 4.65 0 0 0 18 8 6 6 0 0 0 6 8c0 1 .23 2.23 1.5 3.5A4.61 4.61 0 0 1 8.91 14"
+        )),
+        BundledIcon("sun", "Nature", listOf(
+            "M12 8a4 4 0 1 0 0 8a4 4 0 1 0 0-8",
+            "M12 2v2", "M12 20v2", "M4.93 4.93l1.41 1.41", "M17.66 17.66l1.41 1.41",
+            "M2 12h2", "M20 12h2", "M6.34 17.66l-1.41 1.41", "M19.07 4.93l-1.41 1.41"
+        )),
+        BundledIcon("moon", "Nature", listOf(
+            "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"
+        )),
+        BundledIcon("flame", "Energy", listOf(
+            "M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"
+        )),
+        BundledIcon("battery", "Energy", listOf(
+            "M2 7h16a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2z",
+            "M22 11v2", "M6 10v4", "M10 10v4"
+        )),
+        BundledIcon("dollar", "Business", listOf(
+            "M12 1v22",
+            "M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"
+        )),
+        BundledIcon("building", "Business", listOf(
+            "M3 21h18",
+            "M5 21V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16",
+            "M9 7h2", "M13 7h2", "M9 11h2", "M13 11h2", "M9 15h2", "M13 15h2"
         ))
     )
 

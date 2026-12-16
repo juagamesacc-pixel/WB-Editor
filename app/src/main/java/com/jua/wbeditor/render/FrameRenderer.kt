@@ -19,12 +19,15 @@ import android.text.Spanned
 import android.text.StaticLayout
 import android.text.TextPaint
 import android.text.TextUtils
+import android.text.style.BackgroundColorSpan
 import android.text.style.ForegroundColorSpan
 import android.text.style.RelativeSizeSpan
+import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
 import android.text.style.SubscriptSpan
 import android.text.style.SuperscriptSpan
 import android.text.style.TypefaceSpan
+import android.text.style.UnderlineSpan
 import android.util.LruCache
 import androidx.core.content.res.ResourcesCompat
 import com.jua.wbeditor.R
@@ -310,6 +313,22 @@ class DeterministicFrameRenderer(
                 renderSceneContent(canvas, timeline, incoming, incomingTimeNs, logW, logH, viewportScale, null)
                 canvas.restore()
             }
+            TransitionKind.WIPE_UP -> {
+                renderSceneContent(canvas, timeline, outgoing, timeNs, logW, logH, viewportScale, selectedOpId)
+                val splitY = logH * (1f - progress)
+                canvas.save()
+                canvas.clipRect(0f, splitY, logW, logH)
+                renderSceneContent(canvas, timeline, incoming, incomingTimeNs, logW, logH, viewportScale, null)
+                canvas.restore()
+            }
+            TransitionKind.WIPE_DOWN -> {
+                renderSceneContent(canvas, timeline, outgoing, timeNs, logW, logH, viewportScale, selectedOpId)
+                val splitY = logH * progress
+                canvas.save()
+                canvas.clipRect(0f, 0f, logW, splitY)
+                renderSceneContent(canvas, timeline, incoming, incomingTimeNs, logW, logH, viewportScale, null)
+                canvas.restore()
+            }
             TransitionKind.PUSH_LEFT -> {
                 canvas.save()
                 canvas.translate(-logW * progress, 0f)
@@ -331,6 +350,62 @@ class DeterministicFrameRenderer(
                 canvas.translate(-logW * (1f - progress), 0f)
                 renderSceneContent(canvas, timeline, incoming, incomingTimeNs, logW, logH, viewportScale, null)
                 canvas.restore()
+            }
+            TransitionKind.PUSH_UP -> {
+                canvas.save()
+                canvas.translate(0f, -logH * progress)
+                renderSceneContent(canvas, timeline, outgoing, timeNs, logW, logH, viewportScale, selectedOpId)
+                canvas.restore()
+
+                canvas.save()
+                canvas.translate(0f, logH * (1f - progress))
+                renderSceneContent(canvas, timeline, incoming, incomingTimeNs, logW, logH, viewportScale, null)
+                canvas.restore()
+            }
+            TransitionKind.PUSH_DOWN -> {
+                canvas.save()
+                canvas.translate(0f, logH * progress)
+                renderSceneContent(canvas, timeline, outgoing, timeNs, logW, logH, viewportScale, selectedOpId)
+                canvas.restore()
+
+                canvas.save()
+                canvas.translate(0f, -logH * (1f - progress))
+                renderSceneContent(canvas, timeline, incoming, incomingTimeNs, logW, logH, viewportScale, null)
+                canvas.restore()
+            }
+            TransitionKind.ZOOM_IN -> {
+                val outScale = lerp(1f, 1.18f, progress)
+                canvas.save()
+                canvas.translate(logW * 0.5f, logH * 0.5f)
+                canvas.scale(outScale, outScale)
+                canvas.translate(-logW * 0.5f, -logH * 0.5f)
+                renderSceneContent(canvas, timeline, outgoing, timeNs, logW, logH, viewportScale * outScale, selectedOpId)
+                canvas.restore()
+
+                val inAlpha = (255 * progress).roundToInt().coerceIn(0, 255)
+                if (inAlpha > 2) {
+                    val inScale = lerp(0.84f, 1.0f, progress)
+                    scratch.layerPaint.alpha = inAlpha
+                    canvas.saveLayer(0f, 0f, logW, logH, scratch.layerPaint)
+                    canvas.translate(logW * 0.5f, logH * 0.5f)
+                    canvas.scale(inScale, inScale)
+                    canvas.translate(-logW * 0.5f, -logH * 0.5f)
+                    renderSceneContent(canvas, timeline, incoming, incomingTimeNs, logW, logH, viewportScale * inScale, null)
+                    canvas.restore()
+                }
+            }
+            TransitionKind.IRIS -> {
+                renderSceneContent(canvas, timeline, outgoing, timeNs, logW, logH, viewportScale, selectedOpId)
+                val maxR = kotlin.math.hypot(logW * 0.5f, logH * 0.5f)
+                val r = maxR * progress
+                if (r > 1f) {
+                    scratch.scratchPath.rewind()
+                    scratch.scratchPath.addCircle(logW * 0.5f, logH * 0.5f, r, Path.Direction.CW)
+                    canvas.save()
+                    canvas.clipPath(scratch.scratchPath)
+                    renderSceneContent(canvas, timeline, incoming, incomingTimeNs, logW, logH, viewportScale, null)
+                    canvas.restore()
+                }
             }
             TransitionKind.ZOOM_OUT -> {
                 val outScale = lerp(1f, 0.84f, progress)
@@ -534,11 +609,22 @@ class DeterministicFrameRenderer(
             val motionScale = (timeline.compiled.overrideSpec.movement?.apply(1.0f) ?: 1.0f).coerceIn(0f, 3.5f)
             val vs = op.visualStyle
             val anim = animateTransforms[op.opId]
-            val styledAlpha = (eraseAlpha * vs.opacity * (anim?.opacity ?: 1f)).coerceIn(0f, 1f)
+            val parentAnim = op.parentId?.let { animateTransforms[it] }
+            val parentBounds = op.parentId?.let { pid -> sceneOps.firstOrNull { it.opId == pid }?.bounds }
+            val styledAlpha = (eraseAlpha * vs.opacity * (anim?.opacity ?: 1f) * (parentAnim?.opacity ?: 1f)).coerceIn(0f, 1f)
             val totalRot = vs.rotationDeg + (anim?.rotateDeg ?: 0f)
-            val hasTransform = anim != null || kotlin.math.abs(totalRot) > 0.05f
+            val hasTransform = anim != null || parentAnim != null || kotlin.math.abs(totalRot) > 0.05f
             if (hasTransform) {
                 canvas.save()
+                if (parentAnim != null && parentBounds != null) {
+                    canvas.translate(parentAnim.dx, parentAnim.dy)
+                    if (kotlin.math.abs(parentAnim.scale - 1f) > 0.002f) {
+                        canvas.scale(parentAnim.scale, parentAnim.scale, parentBounds.cx, parentBounds.cy)
+                    }
+                    if (kotlin.math.abs(parentAnim.rotateDeg) > 0.05f) {
+                        canvas.rotate(parentAnim.rotateDeg, parentBounds.cx, parentBounds.cy)
+                    }
+                }
                 if (anim != null) {
                     canvas.translate(anim.dx, anim.dy)
                 }
@@ -581,7 +667,7 @@ class DeterministicFrameRenderer(
                     recordOpHand(tip)
                 }
                 is OpPayload.Connect -> {
-                    val tip = drawConnectOp(canvas, p, op.easing.apply(drawProgress), styledAlpha, effectiveScale, motionScale)
+                    val tip = drawConnectOp(canvas, p, op.easing.apply(drawProgress), styledAlpha, effectiveScale, motionScale, timeNs, timeline.compiled.fontName)
                     recordOpHand(tip)
                 }
                 is OpPayload.Card -> {
@@ -759,6 +845,10 @@ class DeterministicFrameRenderer(
                     ChartKind.LINE, ChartKind.AREA -> left to (top + b.height * 0.1f)
                     ChartKind.DONUT, ChartKind.PIE -> b.cx to (b.cy - min(b.width, b.height) * 0.36f)
                     ChartKind.TABLE -> left to top
+                    ChartKind.GAUGE -> (b.cx - min(b.width, b.height) * 0.3f) to b.cy
+                    ChartKind.FUNNEL -> b.cx to top
+                    ChartKind.TIMELINE -> left to b.cy
+                    ChartKind.KPI -> left to top
                 }
             }
             is OpPayload.Callout -> p.fromX to p.fromY
@@ -795,6 +885,10 @@ class DeterministicFrameRenderer(
                     ChartKind.LINE, ChartKind.AREA -> right to (bottom - b.height * 0.14f)
                     ChartKind.DONUT, ChartKind.PIE -> b.cx to (b.cy - min(b.width, b.height) * 0.36f)
                     ChartKind.TABLE -> right to bottom
+                    ChartKind.GAUGE -> (b.cx + min(b.width, b.height) * 0.3f) to b.cy
+                    ChartKind.FUNNEL -> b.cx to bottom
+                    ChartKind.TIMELINE -> right to b.cy
+                    ChartKind.KPI -> right to bottom
                 }
             }
             is OpPayload.Callout -> p.toX to p.toY
@@ -1476,6 +1570,169 @@ class DeterministicFrameRenderer(
                     }
                 }
             }
+            ChartKind.GAUGE -> {
+                val first = entries.first()
+                val pct = (first.value / 100f).coerceIn(0f, 1f) * progress
+                val radius = (min(b.width, effectiveH) * 0.38f).coerceAtLeast(48f)
+                val gaugeCy = top + effectiveH * 0.60f
+                val strokeW = (radius * 0.22f).coerceIn(12f, 34f)
+                scratch.rectF.set(b.cx - radius, gaugeCy - radius, b.cx + radius, gaugeCy + radius)
+
+                scratch.strokePaint.reset()
+                scratch.strokePaint.isAntiAlias = true
+                scratch.strokePaint.style = Paint.Style.STROKE
+                scratch.strokePaint.strokeCap = Paint.Cap.ROUND
+                scratch.strokePaint.strokeWidth = strokeW
+                scratch.strokePaint.color = payload.textColorArgb
+                scratch.strokePaint.alpha = (38 * eraseAlpha).roundToInt()
+                canvas.drawArc(scratch.rectF, 150f, 240f, false, scratch.strokePaint)
+
+                scratch.strokePaint.color = payload.colorArgb
+                scratch.strokePaint.alpha = alphaInt
+                val sweep = 240f * pct
+                canvas.drawArc(scratch.rectF, 150f, sweep, false, scratch.strokePaint)
+
+                val endAngleRad = Math.toRadians((150f + sweep).toDouble())
+                handPt = HandSample(
+                    b.cx + cos(endAngleRad).toFloat() * radius,
+                    gaugeCy + sin(endAngleRad).toFloat() * radius,
+                    lift = 0f,
+                    velX = 0.5f
+                )
+
+                scratch.textPaint.color = payload.textColorArgb
+                scratch.textPaint.alpha = alphaInt
+                scratch.textPaint.textSize = (radius * 0.44f).coerceIn(24f, 64f)
+                scratch.textPaint.textAlign = Paint.Align.CENTER
+                canvas.drawText("${(first.value * progress).roundToInt()}%", b.cx, gaugeCy + 10f, scratch.textPaint)
+                scratch.labelPaint.color = payload.textColorArgb
+                scratch.labelPaint.alpha = (200 * eraseAlpha).roundToInt()
+                scratch.labelPaint.textSize = (radius * 0.22f).coerceIn(18f, 28f)
+                scratch.labelPaint.textAlign = Paint.Align.CENTER
+                canvas.drawText(first.label, b.cx, gaugeCy + radius * 0.58f, scratch.labelPaint)
+            }
+            ChartKind.FUNNEL -> {
+                val n = entries.size
+                val stepH = effectiveH / n
+                val padY = stepH * 0.10f
+                val sliceSpan = 1f / n
+                val palette = intArrayOf(payload.colorArgb, payload.accentArgb, 0xFF0D9488.toInt(), 0xFFD97706.toInt(), 0xFF7C3AED.toInt())
+                entries.forEachIndexed { i, e ->
+                    val localP = ((progress - i * sliceSpan) / sliceSpan).coerceIn(0f, 1f)
+                    if (localP <= 0f) return@forEachIndexed
+                    val topRatio = (e.value / maxVal).coerceIn(0.26f, 1f)
+                    val nextVal = if (i + 1 < n) entries[i + 1].value else e.value * 0.72f
+                    val botRatio = (nextVal / maxVal).coerceIn(0.22f, topRatio)
+                    val topW = b.width * 0.86f * topRatio * localP
+                    val botW = b.width * 0.86f * botRatio * localP
+                    val y1 = top + i * stepH + padY
+                    val y2 = top + (i + 1) * stepH - padY
+                    scratch.scratchPath.rewind()
+                    scratch.scratchPath.moveTo(b.cx - topW * 0.5f, y1)
+                    scratch.scratchPath.lineTo(b.cx + topW * 0.5f, y1)
+                    scratch.scratchPath.lineTo(b.cx + botW * 0.5f, y2)
+                    scratch.scratchPath.lineTo(b.cx - botW * 0.5f, y2)
+                    scratch.scratchPath.close()
+
+                    scratch.fillPaint.reset()
+                    scratch.fillPaint.isAntiAlias = true
+                    scratch.fillPaint.style = Paint.Style.FILL
+                    scratch.fillPaint.color = palette[i % palette.size]
+                    scratch.fillPaint.alpha = (225 * eraseAlpha * localP).roundToInt().coerceIn(0, 255)
+                    canvas.drawPath(scratch.scratchPath, scratch.fillPaint)
+
+                    if (localP > 0.45f) {
+                        scratch.labelPaint.color = 0xFFFFFFFF.toInt()
+                        scratch.labelPaint.alpha = (255 * eraseAlpha).roundToInt()
+                        scratch.labelPaint.textSize = (stepH * 0.34f).coerceIn(18f, 28f)
+                        scratch.labelPaint.textAlign = Paint.Align.CENTER
+                        canvas.drawText("${e.label}: ${formatCompactNumber(e.value)}", b.cx, (y1 + y2) * 0.5f + 8f, scratch.labelPaint)
+                    }
+                    if (localP < 1f) {
+                        handPt = HandSample(b.cx + topW * 0.4f, (y1 + y2) * 0.5f, lift = 0f, velX = 0.5f)
+                    }
+                }
+            }
+            ChartKind.TIMELINE -> {
+                val n = entries.size
+                val lineY = top + effectiveH * 0.44f
+                val step = b.width / n
+                val startX = left + step * 0.5f
+                val endX = right - step * 0.5f
+                val lineEnd = lerp(startX, endX, progress)
+
+                scratch.strokePaint.color = payload.colorArgb
+                scratch.strokePaint.alpha = alphaInt
+                scratch.strokePaint.strokeWidth = 5f
+                canvas.drawLine(startX, lineY, lineEnd, lineY, scratch.strokePaint)
+
+                entries.forEachIndexed { i, e ->
+                    val threshold = if (n <= 1) 0f else i.toFloat() / (n - 1).toFloat()
+                    val localP = ((progress - threshold * 0.85f) / 0.15f).coerceIn(0f, 1f)
+                    if (localP <= 0f) return@forEachIndexed
+                    val nx = left + step * i + step * 0.5f
+                    val r = 18f * localP
+                    scratch.fillPaint.reset()
+                    scratch.fillPaint.isAntiAlias = true
+                    scratch.fillPaint.style = Paint.Style.FILL
+                    scratch.fillPaint.color = if (i % 2 == 0) payload.colorArgb else payload.accentArgb
+                    scratch.fillPaint.alpha = alphaInt
+                    canvas.drawCircle(nx, lineY, r, scratch.fillPaint)
+
+                    scratch.labelPaint.color = payload.textColorArgb
+                    scratch.labelPaint.alpha = (alphaInt * localP).roundToInt()
+                    scratch.labelPaint.textSize = 24f
+                    scratch.labelPaint.textAlign = Paint.Align.CENTER
+                    canvas.drawText(e.label, nx, lineY - 34f, scratch.labelPaint)
+                    canvas.drawText(formatCompactNumber(e.value), nx, lineY + 48f, scratch.labelPaint)
+                }
+                if (progress < 1f) {
+                    handPt = HandSample(lineEnd, lineY, lift = 0f, velX = 1f)
+                }
+            }
+            ChartKind.KPI -> {
+                val cols = entries.size.coerceIn(1, 3)
+                val rows = ceil(entries.size / cols.toFloat()).toInt().coerceAtLeast(1)
+                val cellW = b.width / cols
+                val cellH = effectiveH / rows
+                val palette = intArrayOf(payload.colorArgb, payload.accentArgb, 0xFF0D9488.toInt(), 0xFFD97706.toInt())
+                entries.forEachIndexed { i, e ->
+                    val localP = ((progress - i * 0.12f) / 0.45f).coerceIn(0f, 1f)
+                    if (localP <= 0f) return@forEachIndexed
+                    val r = i / cols
+                    val c = i % cols
+                    val cxCell = left + c * cellW + cellW * 0.5f
+                    val cyCell = top + r * cellH + cellH * 0.5f
+                    val cw = cellW * 0.88f
+                    val ch = cellH * 0.82f
+                    scratch.rectF.set(cxCell - cw * 0.5f, cyCell - ch * 0.5f, cxCell + cw * 0.5f, cyCell + ch * 0.5f)
+
+                    val tileColor = palette[i % palette.size]
+                    scratch.fillPaint.reset()
+                    scratch.fillPaint.isAntiAlias = true
+                    scratch.fillPaint.style = Paint.Style.FILL
+                    scratch.fillPaint.color = tileColor
+                    scratch.fillPaint.alpha = (28 * eraseAlpha * localP).roundToInt()
+                    canvas.drawRoundRect(scratch.rectF, 18f, 18f, scratch.fillPaint)
+
+                    scratch.strokePaint.color = tileColor
+                    scratch.strokePaint.alpha = (180 * eraseAlpha * localP).roundToInt()
+                    scratch.strokePaint.strokeWidth = 2.5f
+                    canvas.drawRoundRect(scratch.rectF, 18f, 18f, scratch.strokePaint)
+
+                    scratch.textPaint.color = tileColor
+                    scratch.textPaint.alpha = (255 * eraseAlpha * localP).roundToInt()
+                    scratch.textPaint.textSize = (ch * 0.36f).coerceIn(26f, 52f)
+                    scratch.textPaint.textAlign = Paint.Align.CENTER
+                    canvas.drawText(formatCompactNumber(e.value * localP), cxCell, cyCell + 4f, scratch.textPaint)
+
+                    scratch.labelPaint.color = payload.textColorArgb
+                    scratch.labelPaint.alpha = (220 * eraseAlpha * localP).roundToInt()
+                    scratch.labelPaint.textSize = (ch * 0.16f).coerceIn(18f, 26f)
+                    scratch.labelPaint.textAlign = Paint.Align.CENTER
+                    canvas.drawText(e.label, cxCell, cyCell + ch * 0.32f, scratch.labelPaint)
+                }
+            }
         }
         return handPt
     }
@@ -1855,7 +2112,9 @@ class DeterministicFrameRenderer(
         progress: Float,
         eraseAlpha: Float,
         effectiveScale: Float,
-        motionScale: Float
+        motionScale: Float,
+        timeNs: Long,
+        fontName: String
     ): HandSample? {
         val alphaInt = (255 * eraseAlpha).roundToInt()
         scratch.measurePath.rewind()
@@ -1867,11 +2126,13 @@ class DeterministicFrameRenderer(
                 scratch.measurePath.lineTo(midX, payload.toY)
                 scratch.measurePath.lineTo(payload.toX, payload.toY)
             }
-            "curved" -> {
+            "curved", "arc" -> {
                 val dx = payload.toX - payload.fromX
                 val dy = payload.toY - payload.fromY
                 val chord = kotlin.math.hypot(dx, dy).coerceAtLeast(1f)
-                val bow = minOf(56f, chord * 0.18f) * motionScale
+                val bowFactor = if (payload.routeMode == "arc") 0.30f else 0.18f
+                val maxBow = if (payload.routeMode == "arc") 110f else 56f
+                val bow = minOf(maxBow, chord * bowFactor) * motionScale
                 if (kotlin.math.abs(dx) >= kotlin.math.abs(dy) * 0.5f) {
                     val midX = (payload.fromX + payload.toX) * 0.5f
                     val midY = (payload.fromY + payload.toY) * 0.5f - bow
@@ -1895,22 +2156,52 @@ class DeterministicFrameRenderer(
         scratch.strokePaint.color = payload.colorArgb
         scratch.strokePaint.alpha = alphaInt
         scratch.strokePaint.strokeWidth = maxOf(5f, 1.6f / effectiveScale.coerceAtLeast(0.2f))
-        if (payload.dashed) {
-            scratch.strokePaint.pathEffect = DashPathEffect(floatArrayOf(18f, 12f), 0f)
+        val useDash = payload.dashed || payload.flow
+        if (useDash) {
+            val phase = if (payload.flow) -((timeNs / 1_000_000_000.0) * 60.0).toFloat() % 30f else 0f
+            scratch.strokePaint.pathEffect = DashPathEffect(floatArrayOf(18f, 12f), phase)
         }
         canvas.drawPath(scratch.scratchPath, scratch.strokePaint)
-        if (payload.dashed) {
+        if (useDash) {
             scratch.strokePaint.pathEffect = null
         }
 
-        if (payload.arrowMode == "both" && progress > 0.12f) {
+        if ((payload.arrowMode == "both" || payload.arrowMode == "start") && progress > 0.12f) {
             scratch.pathMeasure.getPosTan(0f, scratch.pos, scratch.tan)
             drawConnectHead(canvas, scratch.pos[0], scratch.pos[1], -scratch.tan[0], -scratch.tan[1], payload.colorArgb, alphaInt, 18f, payload.headStyle)
         }
 
         scratch.pathMeasure.getPosTan(curLen, scratch.pos, scratch.tan)
-        if (payload.arrowMode != "none" && progress > 0.78f) {
+        if ((payload.arrowMode == "end" || payload.arrowMode == "both") && progress > 0.78f) {
             drawConnectHead(canvas, scratch.pos[0], scratch.pos[1], scratch.tan[0], scratch.tan[1], payload.colorArgb, alphaInt, 18f, payload.headStyle)
+        }
+
+        if (!payload.label.isNullOrBlank() && progress > 0.45f) {
+            val lblAlpha = (((progress - 0.45f) / 0.35f).coerceIn(0f, 1f) * alphaInt).roundToInt()
+            val midPos = FloatArray(2)
+            scratch.pathMeasure.getPosTan(totalLen * 0.5f, midPos, null)
+            scratch.labelPaint.reset()
+            scratch.labelPaint.isAntiAlias = true
+            scratch.labelPaint.typeface = Typeface.create(resolveTypeface(fontName, bold = true), Typeface.BOLD)
+            scratch.labelPaint.textSize = 24f
+            scratch.labelPaint.textAlign = Paint.Align.CENTER
+            val tw = scratch.labelPaint.measureText(payload.label)
+            val padX = 16f
+            val pillH = 38f
+            scratch.rectF.set(midPos[0] - tw * 0.5f - padX, midPos[1] - pillH * 0.5f, midPos[0] + tw * 0.5f + padX, midPos[1] + pillH * 0.5f)
+            scratch.fillPaint.reset()
+            scratch.fillPaint.isAntiAlias = true
+            scratch.fillPaint.style = Paint.Style.FILL
+            scratch.fillPaint.color = 0xFFFBF8F1.toInt()
+            scratch.fillPaint.alpha = lblAlpha
+            canvas.drawRoundRect(scratch.rectF, 14f, 14f, scratch.fillPaint)
+            scratch.strokePaint.color = payload.colorArgb
+            scratch.strokePaint.alpha = lblAlpha
+            scratch.strokePaint.strokeWidth = 2.2f
+            canvas.drawRoundRect(scratch.rectF, 14f, 14f, scratch.strokePaint)
+            scratch.labelPaint.color = payload.colorArgb
+            scratch.labelPaint.alpha = lblAlpha
+            canvas.drawText(payload.label, midPos[0], midPos[1] + 8f, scratch.labelPaint)
         }
         return HandSample(scratch.pos[0], scratch.pos[1], lift = 0f, velX = scratch.tan[0])
     }
@@ -1934,6 +2225,30 @@ class DeterministicFrameRenderer(
                 scratch.fillPaint.color = colorArgb
                 scratch.fillPaint.alpha = alphaInt
                 canvas.drawCircle(x, y, size * 0.42f, scratch.fillPaint)
+            }
+            "diamond" -> {
+                val len = kotlin.math.hypot(tx, ty).coerceAtLeast(1e-4f)
+                val ux = tx / len
+                val uy = ty / len
+                val px = -uy
+                val py = ux
+                val backX = x - ux * size * 0.65f
+                val backY = y - uy * size * 0.65f
+                val tailX = x - ux * size * 1.3f
+                val tailY = y - uy * size * 1.3f
+                val wing = size * 0.45f
+                scratch.scratchPath.rewind()
+                scratch.scratchPath.moveTo(x, y)
+                scratch.scratchPath.lineTo(backX + px * wing, backY + py * wing)
+                scratch.scratchPath.lineTo(tailX, tailY)
+                scratch.scratchPath.lineTo(backX - px * wing, backY - py * wing)
+                scratch.scratchPath.close()
+                scratch.fillPaint.reset()
+                scratch.fillPaint.isAntiAlias = true
+                scratch.fillPaint.style = Paint.Style.FILL
+                scratch.fillPaint.color = colorArgb
+                scratch.fillPaint.alpha = alphaInt
+                canvas.drawPath(scratch.scratchPath, scratch.fillPaint)
             }
             "open" -> {
                 val len = kotlin.math.hypot(tx, ty).coerceAtLeast(1e-4f)
@@ -1977,19 +2292,31 @@ class DeterministicFrameRenderer(
         canvas.scale(scale, scale, b.cx, b.cy)
         scratch.rectF.set(left, top, right, bottom)
 
-        if (alphaF > 0.35f) {
+        if (alphaF > 0.35f && Color.alpha(payload.fillArgb) > 10) {
             MaterialEffects.drawShadowForRect(canvas, scratch.rectF, payload.cornerRadius, op.visualStyle.shadow, payload.fillArgb, scratch.fillPaint)
         }
 
-        scratch.fillPaint.reset()
-        scratch.fillPaint.isAntiAlias = true
-        scratch.fillPaint.style = Paint.Style.FILL
-        scratch.fillPaint.color = payload.fillArgb
-        scratch.fillPaint.alpha = (Color.alpha(payload.fillArgb) * alphaF).roundToInt().coerceIn(0, 255)
-        canvas.drawRoundRect(scratch.rectF, payload.cornerRadius, payload.cornerRadius, scratch.fillPaint)
+        val isTorn = op.visualStyle.material == MaterialKind.TORN_PAPER
+        val tornPath = if (isTorn) MaterialEffects.tornPaperRectPath(scratch.rectF, op.opId.hashCode().toLong()) else null
 
-        if (op.visualStyle.material == MaterialKind.PAPER) {
-            MaterialEffects.applyPaperTextureOverlay(canvas, scratch.rectF, payload.cornerRadius, isOval = false, paint = scratch.fillPaint)
+        if (Color.alpha(payload.fillArgb) > 0) {
+            scratch.fillPaint.reset()
+            scratch.fillPaint.isAntiAlias = true
+            scratch.fillPaint.style = Paint.Style.FILL
+            scratch.fillPaint.color = payload.fillArgb
+            val matAlpha = if (op.visualStyle.material == MaterialKind.GLASS) 0.58f else 1f
+            scratch.fillPaint.alpha = (Color.alpha(payload.fillArgb) * alphaF * matAlpha).roundToInt().coerceIn(0, 255)
+            if (tornPath != null) {
+                canvas.drawPath(tornPath, scratch.fillPaint)
+            } else {
+                canvas.drawRoundRect(scratch.rectF, payload.cornerRadius, payload.cornerRadius, scratch.fillPaint)
+            }
+            when (op.visualStyle.material) {
+                MaterialKind.PAPER, MaterialKind.TORN_PAPER -> MaterialEffects.applyPaperTextureOverlay(canvas, scratch.rectF, payload.cornerRadius, isOval = false, paint = scratch.fillPaint)
+                MaterialKind.CHALK -> MaterialEffects.applyChalkTextureOverlay(canvas, scratch.rectF, payload.cornerRadius, isOval = false, paint = scratch.fillPaint)
+                MaterialKind.GLASS -> MaterialEffects.drawGlassHighlight(canvas, scratch.rectF, payload.cornerRadius, isOval = false, paint = scratch.strokePaint)
+                else -> Unit
+            }
         }
 
         if (payload.borderWidth > 0.1f) {
@@ -1999,7 +2326,11 @@ class DeterministicFrameRenderer(
             scratch.strokePaint.strokeWidth = payload.borderWidth
             scratch.strokePaint.color = payload.borderArgb
             scratch.strokePaint.alpha = (255 * alphaF).roundToInt()
-            canvas.drawRoundRect(scratch.rectF, payload.cornerRadius, payload.cornerRadius, scratch.strokePaint)
+            if (tornPath != null) {
+                canvas.drawPath(tornPath, scratch.strokePaint)
+            } else {
+                canvas.drawRoundRect(scratch.rectF, payload.cornerRadius, payload.cornerRadius, scratch.strokePaint)
+            }
         }
 
         if (!payload.title.isNullOrBlank()) {
@@ -2071,6 +2402,9 @@ class DeterministicFrameRenderer(
         when (payload.kind) {
             ShapeKind.RECT, ShapeKind.PILL -> {
                 val r = if (payload.kind == ShapeKind.PILL) minOf(b.width, b.height) * 0.5f else payload.cornerRadius
+                val tornPath = if (op.visualStyle.material == MaterialKind.TORN_PAPER) {
+                    MaterialEffects.tornPaperRectPath(scratch.rectF, op.opId.hashCode().toLong())
+                } else null
                 payload.fillArgb?.let { fc ->
                     if (op.visualStyle.material == MaterialKind.WATERCOLOR) {
                         MaterialEffects.drawWatercolorWash(canvas, scratch.rectF, fc, op.opId.hashCode().toLong(), scratch.fillPaint, progress)
@@ -2079,15 +2413,27 @@ class DeterministicFrameRenderer(
                         scratch.fillPaint.isAntiAlias = true
                         scratch.fillPaint.style = Paint.Style.FILL
                         scratch.fillPaint.color = fc
-                        scratch.fillPaint.alpha = (Color.alpha(fc) * alphaF).roundToInt().coerceIn(0, 255)
-                        canvas.drawRoundRect(scratch.rectF, r, r, scratch.fillPaint)
-                        if (op.visualStyle.material == MaterialKind.PAPER) {
-                            MaterialEffects.applyPaperTextureOverlay(canvas, scratch.rectF, r, isOval = false, paint = scratch.fillPaint)
+                        val matAlpha = if (op.visualStyle.material == MaterialKind.GLASS) 0.58f else 1f
+                        scratch.fillPaint.alpha = (Color.alpha(fc) * alphaF * matAlpha).roundToInt().coerceIn(0, 255)
+                        if (tornPath != null) {
+                            canvas.drawPath(tornPath, scratch.fillPaint)
+                        } else {
+                            canvas.drawRoundRect(scratch.rectF, r, r, scratch.fillPaint)
+                        }
+                        when (op.visualStyle.material) {
+                            MaterialKind.PAPER, MaterialKind.TORN_PAPER -> MaterialEffects.applyPaperTextureOverlay(canvas, scratch.rectF, r, isOval = false, paint = scratch.fillPaint)
+                            MaterialKind.CHALK -> MaterialEffects.applyChalkTextureOverlay(canvas, scratch.rectF, r, isOval = false, paint = scratch.fillPaint)
+                            MaterialKind.GLASS -> MaterialEffects.drawGlassHighlight(canvas, scratch.rectF, r, isOval = false, paint = scratch.strokePaint)
+                            else -> Unit
                         }
                     }
                 }
                 if (payload.strokeWidth > 0.1f) {
-                    canvas.drawRoundRect(scratch.rectF, r, r, scratch.strokePaint)
+                    if (tornPath != null) {
+                        canvas.drawPath(tornPath, scratch.strokePaint)
+                    } else {
+                        canvas.drawRoundRect(scratch.rectF, r, r, scratch.strokePaint)
+                    }
                 }
             }
             ShapeKind.CIRCLE, ShapeKind.ELLIPSE, ShapeKind.DOT -> {
@@ -2096,10 +2442,14 @@ class DeterministicFrameRenderer(
                     scratch.fillPaint.isAntiAlias = true
                     scratch.fillPaint.style = Paint.Style.FILL
                     scratch.fillPaint.color = fc
-                    scratch.fillPaint.alpha = (Color.alpha(fc) * alphaF).roundToInt().coerceIn(0, 255)
+                    val matAlpha = if (op.visualStyle.material == MaterialKind.GLASS) 0.58f else 1f
+                    scratch.fillPaint.alpha = (Color.alpha(fc) * alphaF * matAlpha).roundToInt().coerceIn(0, 255)
                     canvas.drawOval(scratch.rectF, scratch.fillPaint)
-                    if (op.visualStyle.material == MaterialKind.PAPER) {
-                        MaterialEffects.applyPaperTextureOverlay(canvas, scratch.rectF, 0f, isOval = true, paint = scratch.fillPaint)
+                    when (op.visualStyle.material) {
+                        MaterialKind.PAPER, MaterialKind.TORN_PAPER -> MaterialEffects.applyPaperTextureOverlay(canvas, scratch.rectF, 0f, isOval = true, paint = scratch.fillPaint)
+                        MaterialKind.CHALK -> MaterialEffects.applyChalkTextureOverlay(canvas, scratch.rectF, 0f, isOval = true, paint = scratch.fillPaint)
+                        MaterialKind.GLASS -> MaterialEffects.drawGlassHighlight(canvas, scratch.rectF, 0f, isOval = true, paint = scratch.strokePaint)
+                        else -> Unit
                     }
                 }
                 if (payload.kind != ShapeKind.DOT && payload.strokeWidth > 0.1f) {
@@ -2143,19 +2493,246 @@ class DeterministicFrameRenderer(
             }
             ShapeKind.BRACE -> {
                 scratch.measurePath.rewind()
-                val midY = b.cy
-                val w = b.width
-                scratch.measurePath.moveTo(left, top)
-                scratch.measurePath.cubicTo(b.cx, top, b.cx, midY - b.height * 0.12f, right, midY)
-                scratch.measurePath.cubicTo(b.cx, midY + b.height * 0.12f, b.cx, bottom, left, bottom)
+                when (payload.direction) {
+                    "left" -> {
+                        scratch.measurePath.moveTo(right, top)
+                        scratch.measurePath.cubicTo(b.cx, top, b.cx, b.cy - b.height * 0.12f, left, b.cy)
+                        scratch.measurePath.cubicTo(b.cx, b.cy + b.height * 0.12f, b.cx, bottom, right, bottom)
+                    }
+                    "up" -> {
+                        scratch.measurePath.moveTo(left, bottom)
+                        scratch.measurePath.cubicTo(left, b.cy, b.cx - b.width * 0.12f, b.cy, b.cx, top)
+                        scratch.measurePath.cubicTo(b.cx + b.width * 0.12f, b.cy, right, b.cy, right, bottom)
+                    }
+                    "down" -> {
+                        scratch.measurePath.moveTo(left, top)
+                        scratch.measurePath.cubicTo(left, b.cy, b.cx - b.width * 0.12f, b.cy, b.cx, bottom)
+                        scratch.measurePath.cubicTo(b.cx + b.width * 0.12f, b.cy, right, b.cy, right, top)
+                    }
+                    else -> {
+                        scratch.measurePath.moveTo(left, top)
+                        scratch.measurePath.cubicTo(b.cx, top, b.cx, b.cy - b.height * 0.12f, right, b.cy)
+                        scratch.measurePath.cubicTo(b.cx, b.cy + b.height * 0.12f, b.cx, bottom, left, bottom)
+                    }
+                }
                 scratch.pathMeasure.setPath(scratch.measurePath, false)
                 scratch.scratchPath.rewind()
                 scratch.pathMeasure.getSegment(0f, scratch.pathMeasure.length * progress, scratch.scratchPath, true)
                 canvas.drawPath(scratch.scratchPath, scratch.strokePaint)
             }
+            ShapeKind.TRIANGLE, ShapeKind.DIAMOND, ShapeKind.HEXAGON, ShapeKind.STAR,
+            ShapeKind.ARROW_BLOCK, ShapeKind.SPEECH_BUBBLE, ShapeKind.CLOUD -> {
+                val path = buildCustomShapePath(payload, left, top, right, bottom, b.cx, b.cy, b.width, b.height)
+                payload.fillArgb?.let { fc ->
+                    scratch.fillPaint.reset()
+                    scratch.fillPaint.isAntiAlias = true
+                    scratch.fillPaint.style = Paint.Style.FILL
+                    scratch.fillPaint.color = fc
+                    val matAlpha = if (op.visualStyle.material == MaterialKind.GLASS) 0.58f else 1f
+                    scratch.fillPaint.alpha = (Color.alpha(fc) * alphaF * matAlpha).roundToInt().coerceIn(0, 255)
+                    canvas.drawPath(path, scratch.fillPaint)
+                }
+                if (payload.strokeWidth > 0.1f) {
+                    if (progress < 0.999f) {
+                        scratch.pathMeasure.setPath(path, false)
+                        scratch.scratchPath.rewind()
+                        scratch.pathMeasure.getSegment(0f, scratch.pathMeasure.length * progress, scratch.scratchPath, true)
+                        canvas.drawPath(scratch.scratchPath, scratch.strokePaint)
+                    } else {
+                        canvas.drawPath(path, scratch.strokePaint)
+                    }
+                }
+            }
+            ShapeKind.WAVE -> {
+                val steps = 64
+                val amp = b.height * 0.42f
+                val cycles = payload.cycles.coerceIn(0.5f, 12f)
+                scratch.measurePath.rewind()
+                for (i in 0..steps) {
+                    val t = i.toFloat() / steps
+                    val x = left + b.width * t
+                    val y = b.cy - sin(t * cycles * 2.0 * Math.PI).toFloat() * amp
+                    if (i == 0) scratch.measurePath.moveTo(x, y) else scratch.measurePath.lineTo(x, y)
+                }
+                scratch.pathMeasure.setPath(scratch.measurePath, false)
+                scratch.scratchPath.rewind()
+                scratch.pathMeasure.getSegment(0f, scratch.pathMeasure.length * progress, scratch.scratchPath, true)
+                canvas.drawPath(scratch.scratchPath, scratch.strokePaint)
+            }
+            ShapeKind.AXIS -> {
+                val axisX = left + b.width * 0.12f
+                val axisY = bottom - b.height * 0.14f
+                scratch.measurePath.rewind()
+                scratch.measurePath.moveTo(axisX, top + 12f)
+                scratch.measurePath.lineTo(axisX, axisY)
+                scratch.measurePath.lineTo(right - 12f, axisY)
+                scratch.pathMeasure.setPath(scratch.measurePath, false)
+                scratch.scratchPath.rewind()
+                scratch.pathMeasure.getSegment(0f, scratch.pathMeasure.length * progress, scratch.scratchPath, true)
+                canvas.drawPath(scratch.scratchPath, scratch.strokePaint)
+                if (progress > 0.25f) {
+                    drawArrowHead(canvas, axisX, top + 8f, 0f, -1f, payload.strokeArgb, alphaInt, 16f)
+                }
+                if (progress > 0.9f) {
+                    drawArrowHead(canvas, right - 8f, axisY, 1f, 0f, payload.strokeArgb, alphaInt, 16f)
+                }
+            }
+            ShapeKind.ARC -> {
+                val pad = payload.strokeWidth * 0.5f
+                scratch.rectF.set(left + pad, top + pad, right - pad, bottom - pad)
+                scratch.strokePaint.strokeCap = Paint.Cap.ROUND
+                canvas.drawArc(scratch.rectF, payload.startAngleDeg, payload.sweepDeg * progress, false, scratch.strokePaint)
+            }
+            ShapeKind.HIGHLIGHT_BAND -> {
+                val bandColor = payload.fillArgb ?: payload.strokeArgb
+                MaterialEffects.drawWatercolorWash(canvas, scratch.rectF, bandColor, op.opId.hashCode().toLong(), scratch.fillPaint, progress)
+            }
         }
         scratch.strokePaint.pathEffect = null
         return if (progress < 1f) HandSample(b.cx + b.width * 0.35f, b.cy, lift = 0f, velX = 0.5f) else null
+    }
+
+    private fun buildCustomShapePath(
+        payload: OpPayload.Shape,
+        left: Float,
+        top: Float,
+        right: Float,
+        bottom: Float,
+        cx: Float,
+        cy: Float,
+        w: Float,
+        h: Float
+    ): Path {
+        val path = Path()
+        when (payload.kind) {
+            ShapeKind.TRIANGLE -> {
+                when (payload.direction) {
+                    "down" -> {
+                        path.moveTo(left, top)
+                        path.lineTo(right, top)
+                        path.lineTo(cx, bottom)
+                    }
+                    "left" -> {
+                        path.moveTo(right, top)
+                        path.lineTo(right, bottom)
+                        path.lineTo(left, cy)
+                    }
+                    "right" -> {
+                        path.moveTo(left, top)
+                        path.lineTo(left, bottom)
+                        path.lineTo(right, cy)
+                    }
+                    else -> {
+                        path.moveTo(cx, top)
+                        path.lineTo(right, bottom)
+                        path.lineTo(left, bottom)
+                    }
+                }
+                path.close()
+            }
+            ShapeKind.DIAMOND -> {
+                path.moveTo(cx, top)
+                path.lineTo(right, cy)
+                path.lineTo(cx, bottom)
+                path.lineTo(left, cy)
+                path.close()
+            }
+            ShapeKind.HEXAGON -> {
+                val rx = w * 0.5f
+                val ry = h * 0.5f
+                for (i in 0 until 6) {
+                    val angle = Math.toRadians(60.0 * i - 30.0)
+                    val px = cx + (cos(angle) * rx).toFloat()
+                    val py = cy + (sin(angle) * ry).toFloat()
+                    if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                }
+                path.close()
+            }
+            ShapeKind.STAR -> {
+                val pts = payload.points.coerceIn(3, 12)
+                val outerR = minOf(w, h) * 0.5f
+                val innerR = outerR * 0.44f
+                for (i in 0 until pts * 2) {
+                    val r = if (i % 2 == 0) outerR else innerR
+                    val angle = Math.toRadians((180.0 / pts) * i - 90.0)
+                    val px = cx + (cos(angle) * r).toFloat()
+                    val py = cy + (sin(angle) * r).toFloat()
+                    if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                }
+                path.close()
+            }
+            ShapeKind.ARROW_BLOCK -> {
+                when (payload.direction) {
+                    "left" -> {
+                        val headX = left + w * 0.36f
+                        val shaftTop = top + h * 0.26f
+                        val shaftBot = bottom - h * 0.26f
+                        path.moveTo(left, cy)
+                        path.lineTo(headX, top)
+                        path.lineTo(headX, shaftTop)
+                        path.lineTo(right, shaftTop)
+                        path.lineTo(right, shaftBot)
+                        path.lineTo(headX, shaftBot)
+                        path.lineTo(headX, bottom)
+                    }
+                    "up" -> {
+                        val headY = top + h * 0.36f
+                        val shaftL = left + w * 0.26f
+                        val shaftR = right - w * 0.26f
+                        path.moveTo(cx, top)
+                        path.lineTo(right, headY)
+                        path.lineTo(shaftR, headY)
+                        path.lineTo(shaftR, bottom)
+                        path.lineTo(shaftL, bottom)
+                        path.lineTo(shaftL, headY)
+                        path.lineTo(left, headY)
+                    }
+                    "down" -> {
+                        val headY = bottom - h * 0.36f
+                        val shaftL = left + w * 0.26f
+                        val shaftR = right - w * 0.26f
+                        path.moveTo(cx, bottom)
+                        path.lineTo(right, headY)
+                        path.lineTo(shaftR, headY)
+                        path.lineTo(shaftR, top)
+                        path.lineTo(shaftL, top)
+                        path.lineTo(shaftL, headY)
+                        path.lineTo(left, headY)
+                    }
+                    else -> {
+                        val headX = right - w * 0.36f
+                        val shaftTop = top + h * 0.26f
+                        val shaftBot = bottom - h * 0.26f
+                        path.moveTo(right, cy)
+                        path.lineTo(headX, top)
+                        path.lineTo(headX, shaftTop)
+                        path.lineTo(left, shaftTop)
+                        path.lineTo(left, shaftBot)
+                        path.lineTo(headX, shaftBot)
+                        path.lineTo(headX, bottom)
+                    }
+                }
+                path.close()
+            }
+            ShapeKind.SPEECH_BUBBLE -> {
+                val bodyBot = bottom - h * 0.18f
+                val r = payload.cornerRadius.coerceIn(10f, minOf(w, bodyBot - top) * 0.4f)
+                path.addRoundRect(RectF(left, top, right, bodyBot), r, r, Path.Direction.CW)
+                val tailBaseX = left + w * 0.24f
+                path.moveTo(tailBaseX, bodyBot - 2f)
+                path.lineTo(tailBaseX - 14f, bottom)
+                path.lineTo(tailBaseX + 26f, bodyBot - 2f)
+                path.close()
+            }
+            ShapeKind.CLOUD -> {
+                path.addOval(RectF(left + w * 0.04f, top + h * 0.34f, left + w * 0.52f, bottom - h * 0.08f), Path.Direction.CW)
+                path.addOval(RectF(left + w * 0.22f, top + h * 0.08f, left + w * 0.72f, top + h * 0.68f), Path.Direction.CW)
+                path.addOval(RectF(left + w * 0.48f, top + h * 0.28f, right - w * 0.04f, bottom - h * 0.08f), Path.Direction.CW)
+                path.addRoundRect(RectF(left + w * 0.16f, top + h * 0.44f, right - w * 0.16f, bottom - h * 0.08f), 20f, 20f, Path.Direction.CW)
+            }
+            else -> path.addRect(left, top, right, bottom, Path.Direction.CW)
+        }
+        return path
     }
 
     private fun drawArrowHead(
@@ -2201,6 +2778,15 @@ class DeterministicFrameRenderer(
             if (payload.pulse) {
                 val pulseWave = sin(t * Math.PI * 2.0).toFloat()
                 state.scale *= (1f + (payload.scale - 1f) * pulseWave)
+            } else if (payload.bob) {
+                val wave = sin(t * Math.PI * 4.0).toFloat()
+                state.dy += wave * (if (kotlin.math.abs(payload.dy) > 1f) payload.dy else 14f)
+            } else if (payload.spin) {
+                state.rotateDeg += (if (kotlin.math.abs(payload.rotateDeg) > 1f) payload.rotateDeg else 360f) * t
+            } else if (payload.shake) {
+                val damp = 1f - t
+                state.dx += sin(t * Math.PI * 10.0).toFloat() * 14f * damp
+                state.rotateDeg += sin(t * Math.PI * 10.0).toFloat() * 4f * damp
             } else {
                 state.dx += payload.dx * eased
                 state.dy += payload.dy * eased
@@ -2243,6 +2829,15 @@ class DeterministicFrameRenderer(
             }
             run.colorArgb?.let { c ->
                 sb.setSpan(ForegroundColorSpan(c), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            if (run.strike) {
+                sb.setSpan(StrikethroughSpan(), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            if (run.underline) {
+                sb.setSpan(UnderlineSpan(), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            run.highlightArgb?.let { bg ->
+                sb.setSpan(BackgroundColorSpan(bg), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
         }
         return sb
@@ -2294,6 +2889,54 @@ class DeterministicFrameRenderer(
                 val desc = maxOf(bm.descent, if (subM != null) bm.descent + subM.height * 0.45f else 0f)
                 FormulaMetrics(bm.width + scriptW, asc, desc)
             }
+            is FormulaNode.Sqrt -> {
+                val rm = measureFormulaNode(node.radicand, fontSize, paint)
+                val idxW = node.index?.let { measureFormulaNode(it, fontSize * 0.52f, paint).width } ?: 0f
+                val radPrefix = fontSize * 0.52f + idxW
+                FormulaMetrics(radPrefix + rm.width + fontSize * 0.14f, rm.ascent + fontSize * 0.22f, rm.descent + 4f)
+            }
+            is FormulaNode.BigOp -> {
+                paint.textSize = fontSize * 1.25f
+                val symW = paint.measureText(node.symbol)
+                val scriptSize = fontSize * 0.58f
+                val subM = node.sub?.let { measureFormulaNode(it, scriptSize, paint) }
+                val supM = node.sup?.let { measureFormulaNode(it, scriptSize, paint) }
+                val w = maxOf(symW, subM?.width ?: 0f, supM?.width ?: 0f) + fontSize * 0.16f
+                val asc = fontSize * 0.9f + (supM?.height ?: 0f)
+                val desc = fontSize * 0.28f + (subM?.height ?: 0f)
+                FormulaMetrics(w, asc, desc)
+            }
+            is FormulaNode.Accent -> {
+                val bm = measureFormulaNode(node.body, fontSize, paint)
+                FormulaMetrics(bm.width, bm.ascent + fontSize * 0.26f, bm.descent)
+            }
+            is FormulaNode.Matrix -> {
+                val cellSize = fontSize * 0.82f
+                val colCount = node.rows.maxOfOrNull { it.size } ?: 1
+                val colWidths = FloatArray(colCount)
+                var totalH = 0f
+                val rowGap = fontSize * 0.22f
+                for (row in node.rows) {
+                    var rowH = cellSize
+                    row.forEachIndexed { c, cell ->
+                        val m = measureFormulaNode(cell, cellSize, paint)
+                        if (m.width > colWidths[c]) colWidths[c] = m.width
+                        if (m.height > rowH) rowH = m.height
+                    }
+                    totalH += rowH + rowGap
+                }
+                val colGap = fontSize * 0.36f
+                val innerW = colWidths.sum() + colGap * (colCount - 1).coerceAtLeast(0)
+                val bracketW = fontSize * 0.35f
+                val halfH = totalH * 0.5f
+                FormulaMetrics(innerW + bracketW * 2f, halfH + fontSize * 0.25f, halfH - fontSize * 0.10f)
+            }
+            is FormulaNode.Boxed -> {
+                val bm = measureFormulaNode(node.body, fontSize, paint)
+                val pad = fontSize * 0.22f
+                FormulaMetrics(bm.width + pad * 2f, bm.ascent + pad, bm.descent + pad)
+            }
+            is FormulaNode.Colored -> measureFormulaNode(node.body, fontSize, paint)
         }
     }
 
@@ -2364,6 +3007,165 @@ class DeterministicFrameRenderer(
                 }
                 bw + maxScriptW
             }
+            is FormulaNode.Sqrt -> {
+                val rm = measureFormulaNode(node.radicand, fontSize, paint)
+                val idxM = node.index?.let { measureFormulaNode(it, fontSize * 0.52f, paint) }
+                val idxW = idxM?.width ?: 0f
+                val radPrefix = fontSize * 0.52f + idxW
+                val totalW = radPrefix + rm.width + fontSize * 0.14f
+                val topY = baselineY - rm.ascent - fontSize * 0.14f
+                val botY = baselineY + rm.descent * 0.6f
+
+                if (node.index != null && idxM != null) {
+                    drawFormulaNode(canvas, node.index, x, baselineY - fontSize * 0.42f, fontSize * 0.52f, colorArgb, alphaInt, paint)
+                }
+
+                scratch.strokePaint.reset()
+                scratch.strokePaint.isAntiAlias = true
+                scratch.strokePaint.style = Paint.Style.STROKE
+                scratch.strokePaint.strokeCap = Paint.Cap.ROUND
+                scratch.strokePaint.strokeJoin = Paint.Join.ROUND
+                scratch.strokePaint.strokeWidth = (fontSize * 0.068f).coerceIn(2.2f, 6f)
+                scratch.strokePaint.color = colorArgb
+                scratch.strokePaint.alpha = alphaInt
+                scratch.scratchPath.rewind()
+                scratch.scratchPath.moveTo(x + idxW, baselineY - fontSize * 0.20f)
+                scratch.scratchPath.lineTo(x + idxW + fontSize * 0.16f, botY)
+                scratch.scratchPath.lineTo(x + radPrefix - fontSize * 0.06f, topY)
+                scratch.scratchPath.lineTo(x + totalW, topY)
+                canvas.drawPath(scratch.scratchPath, scratch.strokePaint)
+
+                drawFormulaNode(canvas, node.radicand, x + radPrefix, baselineY, fontSize, colorArgb, alphaInt, paint)
+                totalW
+            }
+            is FormulaNode.BigOp -> {
+                paint.textSize = fontSize * 1.25f
+                val symW = paint.measureText(node.symbol)
+                val scriptSize = fontSize * 0.58f
+                val subM = node.sub?.let { measureFormulaNode(it, scriptSize, paint) }
+                val supM = node.sup?.let { measureFormulaNode(it, scriptSize, paint) }
+                val w = maxOf(symW, subM?.width ?: 0f, supM?.width ?: 0f) + fontSize * 0.16f
+                paint.color = colorArgb
+                paint.alpha = alphaInt
+                paint.textAlign = Paint.Align.CENTER
+                canvas.drawText(node.symbol, x + w * 0.5f, baselineY + fontSize * 0.08f, paint)
+                paint.textAlign = Paint.Align.LEFT
+                node.sup?.let { sup ->
+                    val sw = supM?.width ?: 0f
+                    drawFormulaNode(canvas, sup, x + (w - sw) * 0.5f, baselineY - fontSize * 0.85f, scriptSize, colorArgb, alphaInt, paint)
+                }
+                node.sub?.let { sub ->
+                    val sw = subM?.width ?: 0f
+                    drawFormulaNode(canvas, sub, x + (w - sw) * 0.5f, baselineY + fontSize * 0.52f, scriptSize, colorArgb, alphaInt, paint)
+                }
+                w
+            }
+            is FormulaNode.Accent -> {
+                val bm = measureFormulaNode(node.body, fontSize, paint)
+                drawFormulaNode(canvas, node.body, x, baselineY, fontSize, colorArgb, alphaInt, paint)
+                val topY = baselineY - bm.ascent - fontSize * 0.10f
+                scratch.strokePaint.reset()
+                scratch.strokePaint.isAntiAlias = true
+                scratch.strokePaint.style = Paint.Style.STROKE
+                scratch.strokePaint.strokeCap = Paint.Cap.ROUND
+                scratch.strokePaint.strokeWidth = (fontSize * 0.06f).coerceIn(2f, 5f)
+                scratch.strokePaint.color = colorArgb
+                scratch.strokePaint.alpha = alphaInt
+                when (node.kind) {
+                    "vec" -> {
+                        canvas.drawLine(x + 2f, topY, x + bm.width - 2f, topY, scratch.strokePaint)
+                        drawArrowHead(canvas, x + bm.width, topY, 1f, 0f, colorArgb, alphaInt, fontSize * 0.18f)
+                    }
+                    "hat" -> {
+                        scratch.scratchPath.rewind()
+                        scratch.scratchPath.moveTo(x + 2f, topY + fontSize * 0.08f)
+                        scratch.scratchPath.lineTo(x + bm.width * 0.5f, topY - fontSize * 0.10f)
+                        scratch.scratchPath.lineTo(x + bm.width - 2f, topY + fontSize * 0.08f)
+                        canvas.drawPath(scratch.scratchPath, scratch.strokePaint)
+                    }
+                    "dot" -> {
+                        scratch.fillPaint.reset()
+                        scratch.fillPaint.isAntiAlias = true
+                        scratch.fillPaint.style = Paint.Style.FILL
+                        scratch.fillPaint.color = colorArgb
+                        scratch.fillPaint.alpha = alphaInt
+                        canvas.drawCircle(x + bm.width * 0.5f, topY, (fontSize * 0.07f).coerceAtLeast(3f), scratch.fillPaint)
+                    }
+                    else -> canvas.drawLine(x + 2f, topY, x + bm.width - 2f, topY, scratch.strokePaint)
+                }
+                bm.width
+            }
+            is FormulaNode.Matrix -> {
+                val m = measureFormulaNode(node, fontSize, paint)
+                val cellSize = fontSize * 0.82f
+                val colCount = node.rows.maxOfOrNull { it.size } ?: 1
+                val colWidths = FloatArray(colCount)
+                val rowHeights = FloatArray(node.rows.size)
+                val rowGap = fontSize * 0.22f
+                val colGap = fontSize * 0.36f
+                node.rows.forEachIndexed { r, row ->
+                    var rh = cellSize
+                    row.forEachIndexed { c, cell ->
+                        val cm = measureFormulaNode(cell, cellSize, paint)
+                        if (cm.width > colWidths[c]) colWidths[c] = cm.width
+                        if (cm.height > rh) rh = cm.height
+                    }
+                    rowHeights[r] = rh
+                }
+                val bracketW = fontSize * 0.35f
+                val topY = baselineY - m.ascent
+                val botY = baselineY + m.descent
+                scratch.strokePaint.reset()
+                scratch.strokePaint.isAntiAlias = true
+                scratch.strokePaint.style = Paint.Style.STROKE
+                scratch.strokePaint.strokeWidth = (fontSize * 0.065f).coerceIn(2f, 5f)
+                scratch.strokePaint.color = colorArgb
+                scratch.strokePaint.alpha = alphaInt
+                // Left & right brackets
+                if (node.bracket == "(") {
+                    canvas.drawArc(RectF(x, topY, x + bracketW * 1.4f, botY), 100f, 160f, false, scratch.strokePaint)
+                    canvas.drawArc(RectF(x + m.width - bracketW * 1.4f, topY, x + m.width, botY), -80f, 160f, false, scratch.strokePaint)
+                } else {
+                    scratch.scratchPath.rewind()
+                    scratch.scratchPath.moveTo(x + bracketW * 0.65f, topY)
+                    scratch.scratchPath.lineTo(x + 4f, topY)
+                    scratch.scratchPath.lineTo(x + 4f, botY)
+                    scratch.scratchPath.lineTo(x + bracketW * 0.65f, botY)
+                    scratch.scratchPath.moveTo(x + m.width - bracketW * 0.65f, topY)
+                    scratch.scratchPath.lineTo(x + m.width - 4f, topY)
+                    scratch.scratchPath.lineTo(x + m.width - 4f, botY)
+                    scratch.scratchPath.lineTo(x + m.width - bracketW * 0.65f, botY)
+                    canvas.drawPath(scratch.scratchPath, scratch.strokePaint)
+                }
+                var curY = topY + rowGap * 0.5f
+                node.rows.forEachIndexed { r, row ->
+                    var curX = x + bracketW
+                    val rh = rowHeights[r]
+                    row.forEachIndexed { c, cell ->
+                        val cm = measureFormulaNode(cell, cellSize, paint)
+                        val cxCell = curX + (colWidths[c] - cm.width) * 0.5f
+                        drawFormulaNode(canvas, cell, cxCell, curY + cm.ascent, cellSize, colorArgb, alphaInt, paint)
+                        curX += colWidths[c] + colGap
+                    }
+                    curY += rh + rowGap
+                }
+                m.width
+            }
+            is FormulaNode.Boxed -> {
+                val bm = measureFormulaNode(node.body, fontSize, paint)
+                val pad = fontSize * 0.22f
+                scratch.rectF.set(x, baselineY - bm.ascent - pad, x + bm.width + pad * 2f, baselineY + bm.descent + pad)
+                scratch.strokePaint.reset()
+                scratch.strokePaint.isAntiAlias = true
+                scratch.strokePaint.style = Paint.Style.STROKE
+                scratch.strokePaint.strokeWidth = (fontSize * 0.06f).coerceIn(2f, 5f)
+                scratch.strokePaint.color = colorArgb
+                scratch.strokePaint.alpha = alphaInt
+                canvas.drawRoundRect(scratch.rectF, 10f, 10f, scratch.strokePaint)
+                drawFormulaNode(canvas, node.body, x + pad, baselineY, fontSize, colorArgb, alphaInt, paint)
+                bm.width + pad * 2f
+            }
+            is FormulaNode.Colored -> drawFormulaNode(canvas, node.body, x, baselineY, fontSize, node.colorArgb, alphaInt, paint)
         }
     }
 

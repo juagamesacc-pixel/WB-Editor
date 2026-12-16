@@ -94,13 +94,26 @@ object DslCompiler {
             val voiceText = scene.props["voice"]?.takeIf { it.isNotBlank() }
             val voiceFile = scene.props["voice_file"]?.takeIf { it.isNotBlank() }
             val musicPath = scene.props["music"]?.takeIf { it.isNotBlank() }
-            val isNotebookTheme = ast.themeName == "notebook_paper" || ast.themeName == "notebook_dark"
+            val isNotebookTheme = effectiveThemeName == "notebook_paper" || effectiveThemeName == "notebook_dark"
             val scenePattern = BoardPattern.fromDslOrNull(scene.props["pattern"])
-                ?: if (isNotebookTheme) BoardPattern.DOTS_DENSE else BoardPattern.DOTS_SUBTLE
+                ?: when (effectiveThemeName) {
+                    "notebook_paper", "notebook_dark" -> BoardPattern.DOTS_DENSE
+                    "blueprint" -> BoardPattern.CROSSHAIR
+                    "chalkboard", "kraft_paper", "midnight_oled" -> BoardPattern.NONE
+                    else -> BoardPattern.DOTS_SUBTLE
+                }
             val sceneGrain = scene.props["grain"]?.toFloatOrNull()?.coerceIn(0f, 1f)
-                ?: if (ast.themeName == "notebook_paper") 0.38f else if (ast.themeName == "notebook_dark") 0.30f else 0f
+                ?: when (effectiveThemeName) {
+                    "notebook_paper", "kraft_paper" -> 0.38f
+                    "notebook_dark", "chalkboard" -> 0.32f
+                    else -> 0f
+                }
             val sceneVignette = scene.props["vignette"]?.toFloatOrNull()?.coerceIn(0f, 1f)
-                ?: if (ast.themeName == "notebook_paper") 0.14f else if (ast.themeName == "notebook_dark") 0.22f else 0f
+                ?: when (effectiveThemeName) {
+                    "notebook_paper", "kraft_paper" -> 0.14f
+                    "notebook_dark", "chalkboard", "blueprint" -> 0.24f
+                    else -> 0f
+                }
 
             var sceneLocalCursorNs = 0L
             var prevLocalStartNs = 0L
@@ -126,7 +139,8 @@ object DslCompiler {
                 stmt: StatementAst,
                 cmd: CommandAst,
                 slotBounds: AnchorBounds? = null,
-                explicitTimingStart: Long? = null
+                explicitTimingStart: Long? = null,
+                parentId: String? = null
             ) {
                 stmt.idTag?.let { tag ->
                     if (opsById.containsKey(tag)) {
@@ -219,18 +233,20 @@ object DslCompiler {
 
                         val dur = applyDurationConstraint(cmd.durationNs, minNs = 100_000_000L)
                         val title = cmd.props["title"]?.takeIf { it.isNotBlank() }
-                        val defaultFill = if (isNotebookTheme && ast.themeName == "notebook_dark" || ast.themeName == "dark_slate") 0xFF1E293B.toInt() else 0xFFFBF8F1.toInt()
-                        val fillArgb = parseColorOrDefault(cmd.props["fill"] ?: cmd.props["bg"], defaultFill)
-                        val borderArgb = overrideSpec.colorArgb ?: parseColorOrDefault(cmd.props["border"] ?: cmd.props["color"], theme.accentArgb)
-                        val titleColorArgb = parseColorOrDefault(cmd.props["title_color"], borderArgb)
+                        val isDarkTheme = effectiveThemeName in listOf("notebook_dark", "dark_slate", "chalkboard", "blueprint", "midnight_oled")
+                        val isTransparent = cmd.props["transparent"]?.equals("true", ignoreCase = true) == true
+                        val defaultFill = if (isTransparent) 0x00000000 else if (isDarkTheme) 0xFF1E293B.toInt() else 0xFFFBF8F1.toInt()
+                        val fillArgb = if (isTransparent) 0x00000000 else parseColorOrDefault(cmd.props["fill"] ?: cmd.props["bg"], defaultFill)
+                        val borderArgb = if (isTransparent) 0x00000000 else (overrideSpec.colorArgb ?: parseColorOrDefault(cmd.props["border"] ?: cmd.props["color"], theme.accentArgb))
+                        val titleColorArgb = parseColorOrDefault(cmd.props["title_color"], if (isTransparent) theme.inkArgb else borderArgb)
                         val radius = cmd.props["radius"]?.toFloatOrNull()?.coerceIn(0f, 100f) ?: 22f
-                        val borderW = cmd.props["stroke"]?.toFloatOrNull()?.coerceIn(0f, 16f) ?: 2.5f
+                        val borderW = if (isTransparent) 0f else (cmd.props["stroke"]?.toFloatOrNull()?.coerceIn(0f, 16f) ?: 2.5f)
                         val headerDivider = cmd.props["divider"]?.equals("true", ignoreCase = true) == true
                         val hand = overrideSpec.hand ?: cmd.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: CursorStyle.NONE
                         val easing = overrideSpec.easing ?: EasingType.fromDsl(cmd.props["ease"])
                         val sfxProp = overrideSpec.sfx ?: SfxKind.fromDsl(cmd.props["sfx"])
                         val rawVs = parseVisualStyle(cmd.props)
-                        val cardVs = if (cmd.props.containsKey("shadow")) rawVs else rawVs.copy(shadow = ShadowStyle.CARD)
+                        val cardVs = if (isTransparent || cmd.props.containsKey("shadow")) rawVs else rawVs.copy(shadow = ShadowStyle.CARD)
 
                         val cardOp = TimelineOp(
                             opId = opId,
@@ -254,7 +270,8 @@ object DslCompiler {
                                 headerDivider = headerDivider,
                                 hand = hand
                             ),
-                            visualStyle = cardVs
+                            visualStyle = cardVs,
+                            parentId = parentId
                         )
                         ops.add(cardOp)
                         opsById[opId] = cardOp
@@ -281,7 +298,7 @@ object DslCompiler {
                                     is TimingPrefix.Absolute -> (child.timing.timeNs / effectiveSpeed).toLong()
                                     is TimingPrefix.Sequential -> sceneLocalCursorNs
                                 }
-                                emitOp(child, child.command, childBounds, childStart)
+                                emitOp(child, child.command, childBounds, childStart, parentId = opId)
                             }
                         }
                     }
@@ -364,6 +381,12 @@ object DslCompiler {
                             val dashed = cmd.props["dashed"]?.equals("true", ignoreCase = true) == true
                             val rings = cmd.props["rings"]?.toIntOrNull()?.coerceIn(1, 8) ?: 3
                             val showNucleus = cmd.props["nucleus"]?.equals("false", ignoreCase = true) != true
+                            val direction = cmd.props["direction"]?.lowercase() ?: cmd.props["dir"]?.lowercase() ?: "right"
+                            val points = (cmd.props["points"] ?: cmd.props["sides"])?.toIntOrNull()?.coerceIn(3, 12) ?: 5
+                            val cycles = cmd.props["cycles"]?.toFloatOrNull()?.coerceIn(0.5f, 12f) ?: 2f
+                            val startAngle = cmd.props["start_angle"]?.toFloatOrNull() ?: -90f
+                            val sweep = cmd.props["sweep"]?.toFloatOrNull()?.coerceIn(-360f, 360f) ?: 270f
+                            val sketch = cmd.props["sketch"]?.equals("true", ignoreCase = true) == true
                             OpPayload.Shape(
                                 kind = shapeKind,
                                 fillArgb = fillColor,
@@ -373,7 +396,13 @@ object DslCompiler {
                                 dashed = dashed,
                                 rings = rings,
                                 showNucleus = showNucleus,
-                                hand = hand
+                                hand = hand,
+                                direction = direction,
+                                points = points,
+                                cycles = cycles,
+                                startAngleDeg = startAngle,
+                                sweepDeg = sweep,
+                                sketch = sketch
                             )
                         } else {
                             OpPayload.DrawSvg(
@@ -392,10 +421,16 @@ object DslCompiler {
                                 ShapeKind.DIVIDER -> 460f to 16f
                                 ShapeKind.DOT -> 36f to 36f
                                 ShapeKind.PILL -> 220f to 56f
-                                ShapeKind.BRACE -> 64f to 220f
+                                ShapeKind.BRACE -> if (cmd.props["direction"]?.lowercase() in listOf("up", "down")) 220f to 64f else 64f to 220f
                                 ShapeKind.ELLIPSE -> 280f to 160f
                                 ShapeKind.ORBITAL -> 240f to 240f
-                                ShapeKind.RECT, ShapeKind.CIRCLE -> 220f to 220f
+                                ShapeKind.WAVE -> 420f to 110f
+                                ShapeKind.AXIS -> 420f to 280f
+                                ShapeKind.HIGHLIGHT_BAND -> 380f to 54f
+                                ShapeKind.ARROW_BLOCK -> 240f to 110f
+                                ShapeKind.SPEECH_BUBBLE -> 320f to 180f
+                                ShapeKind.CLOUD -> 280f to 180f
+                                ShapeKind.RECT, ShapeKind.CIRCLE, ShapeKind.TRIANGLE, ShapeKind.DIAMOND, ShapeKind.HEXAGON, ShapeKind.STAR, ShapeKind.ARC -> 220f to 220f
                             }
                             val sb = AnchorBounds(bounds.cx, bounds.cy, defW * scale, defH * scale)
                             anchors[opId] = sb
@@ -417,7 +452,8 @@ object DslCompiler {
                             positionSpan = cmd.position?.span ?: cmd.atKeywordSpan,
                             hasExplicitPosition = cmd.position != null,
                             payload = payload,
-                            visualStyle = parseVisualStyle(cmd.props)
+                            visualStyle = parseVisualStyle(cmd.props),
+                            parentId = parentId
                         )
                         ops.add(drawOp)
                         opsById[opId] = drawOp
@@ -486,7 +522,8 @@ object DslCompiler {
                                 title = cmd.props["title"],
                                 hand = hand
                             ),
-                            visualStyle = parseVisualStyle(cmd.props)
+                            visualStyle = parseVisualStyle(cmd.props),
+                            parentId = parentId
                         )
                         ops.add(chartOp)
                         opsById[opId] = chartOp
@@ -545,7 +582,8 @@ object DslCompiler {
                                 colorArgb = color,
                                 fontSize = fontSize
                             ),
-                            visualStyle = parseVisualStyle(cmd.props)
+                            visualStyle = parseVisualStyle(cmd.props),
+                            parentId = parentId
                         )
                         ops.add(counterOp)
                         opsById[opId] = counterOp
@@ -608,7 +646,8 @@ object DslCompiler {
                                 maxWidth = maxW,
                                 hand = hand
                             ),
-                            visualStyle = parseVisualStyle(cmd.props)
+                            visualStyle = parseVisualStyle(cmd.props),
+                            parentId = parentId
                         )
                         ops.add(textOp)
                         opsById[opId] = textOp
@@ -733,7 +772,8 @@ object DslCompiler {
                                 colorArgb = color,
                                 hand = hand
                             ),
-                            visualStyle = parseVisualStyle(cmd.props)
+                            visualStyle = parseVisualStyle(cmd.props),
+                            parentId = parentId
                         )
                         ops.add(calloutOp)
                         opsById[opId] = calloutOp
@@ -761,20 +801,25 @@ object DslCompiler {
                         val routeMode = when ((cmd.props["route"] ?: cmd.props["style"])?.lowercase()) {
                             "straight" -> "straight"
                             "elbow", "ortho", "step" -> "elbow"
+                            "arc" -> "arc"
                             else -> "curved"
                         }
-                        val curved = routeMode == "curved"
+                        val curved = routeMode == "curved" || routeMode == "arc"
                         val arrowMode = when (cmd.props["arrows"]?.lowercase()) {
                             "both", "double" -> "both"
+                            "start" -> "start"
                             "none", "off" -> "none"
                             else -> "end"
                         }
                         val headStyle = when (cmd.props["head"]?.lowercase()) {
                             "open" -> "open"
                             "dot", "circle" -> "dot"
+                            "diamond" -> "diamond"
                             else -> "triangle"
                         }
                         val dashed = cmd.props["dashed"]?.equals("true", ignoreCase = true) ?: false
+                        val flow = cmd.props["flow"]?.equals("true", ignoreCase = true) == true || cmd.props["animated"]?.equals("true", ignoreCase = true) == true
+                        val connLabel = cmd.props["label"]?.takeIf { it.isNotBlank() }
                         val hand = overrideSpec.hand ?: cmd.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: sceneHand
                         val easing = overrideSpec.easing ?: EasingType.CUBIC_IN_OUT
                         val sfxProp = overrideSpec.sfx ?: SfxKind.fromDsl(cmd.props["sfx"])
@@ -802,9 +847,12 @@ object DslCompiler {
                                 hand = hand,
                                 arrowMode = arrowMode,
                                 routeMode = routeMode,
-                                headStyle = headStyle
+                                headStyle = headStyle,
+                                label = connLabel,
+                                flow = flow
                             ),
-                            visualStyle = parseVisualStyle(cmd.props)
+                            visualStyle = parseVisualStyle(cmd.props),
+                            parentId = parentId
                         )
                         ops.add(connOp)
                         opsById[opId] = connOp
@@ -934,7 +982,8 @@ object DslCompiler {
                                 style = style,
                                 hand = hand
                             ),
-                            visualStyle = parseVisualStyle(cmd.props)
+                            visualStyle = parseVisualStyle(cmd.props),
+                            parentId = parentId
                         )
                         ops.add(formulaOp)
                         opsById[opId] = formulaOp
@@ -958,6 +1007,9 @@ object DslCompiler {
                         val rotateDeg = cmd.props["rotate"]?.toFloatOrNull()?.coerceIn(-1080f, 1080f) ?: 0f
                         val opacity = cmd.props["opacity"]?.toFloatOrNull()?.coerceIn(0f, 1f) ?: 1f
                         val pulse = cmd.props["pulse"]?.equals("true", ignoreCase = true) == true
+                        val bob = cmd.props["bob"]?.equals("true", ignoreCase = true) == true
+                        val spin = cmd.props["spin"]?.equals("true", ignoreCase = true) == true
+                        val shake = cmd.props["shake"]?.equals("true", ignoreCase = true) == true
 
                         ops.add(
                             TimelineOp(
@@ -981,7 +1033,10 @@ object DslCompiler {
                                     scale = scale,
                                     rotateDeg = rotateDeg,
                                     opacity = opacity,
-                                    pulse = pulse
+                                    pulse = pulse,
+                                    bob = bob,
+                                    spin = spin,
+                                    shake = shake
                                 )
                             )
                         )
@@ -1354,6 +1409,36 @@ object DslCompiler {
                     AnchorBounds(cx, ry + rowH / 2f, w * 0.9f, rowH)
                 }
             }
+            ChartKind.GAUGE -> {
+                listOf(AnchorBounds(cx, top + effectiveH * 0.55f, minOf(w, effectiveH) * 0.65f, minOf(w, effectiveH) * 0.65f))
+            }
+            ChartKind.FUNNEL -> {
+                val stepH = effectiveH / entries.size.coerceAtLeast(1)
+                entries.mapIndexed { i, e ->
+                    val ratio = (e.value / maxVal).coerceIn(0.25f, 1f)
+                    val fy = top + stepH * i + stepH * 0.5f
+                    AnchorBounds(cx, fy, w * 0.85f * ratio, stepH * 0.82f)
+                }
+            }
+            ChartKind.TIMELINE -> {
+                val step = w / entries.size.coerceAtLeast(1)
+                val nodeY = top + effectiveH * 0.45f
+                entries.mapIndexed { i, _ ->
+                    val nx = left + step * i + step * 0.5f
+                    AnchorBounds(nx, nodeY, 44f, 44f)
+                }
+            }
+            ChartKind.KPI -> {
+                val cols = entries.size.coerceIn(1, 3)
+                val rows = kotlin.math.ceil(entries.size / cols.toFloat()).toInt().coerceAtLeast(1)
+                val cellW = w / cols
+                val cellH = effectiveH / rows
+                entries.mapIndexed { i, _ ->
+                    val r = i / cols
+                    val c = i % cols
+                    AnchorBounds(left + c * cellW + cellW * 0.5f, top + r * cellH + cellH * 0.5f, cellW * 0.9f, cellH * 0.85f)
+                }
+            }
         }
     }
 
@@ -1543,17 +1628,35 @@ object DslCompiler {
     }
 
     private fun resolveTheme(name: String): ThemeDefaults = when (name.lowercase()) {
-        "dark_slate", "blueprint" -> ThemeDefaults(
+        "dark_slate" -> ThemeDefaults(
             bgArgb = 0xFF0F172A.toInt(),
             inkArgb = 0xFFF8FAFC.toInt(),
             accentArgb = 0xFF38BDF8.toInt(),
             secondaryArgb = 0xFFFB7185.toInt()
         )
+        "blueprint" -> ThemeDefaults(
+            bgArgb = 0xFF0C2D48.toInt(),
+            inkArgb = 0xFFF0F9FF.toInt(),
+            accentArgb = 0xFF38BDF8.toInt(),
+            secondaryArgb = 0xFFFDE047.toInt()
+        )
         "chalkboard" -> ThemeDefaults(
-            bgArgb = 0xFF1A2E22.toInt(),
-            inkArgb = 0xFFF8FAFC.toInt(),
+            bgArgb = 0xFF1B2D24.toInt(),
+            inkArgb = 0xFFF1F5F9.toInt(),
             accentArgb = 0xFF34D399.toInt(),
             secondaryArgb = 0xFFFBBF24.toInt()
+        )
+        "kraft_paper" -> ThemeDefaults(
+            bgArgb = 0xFFE6D5B8.toInt(),
+            inkArgb = 0xFF292524.toInt(),
+            accentArgb = 0xFFB45309.toInt(),
+            secondaryArgb = 0xFF15803D.toInt()
+        )
+        "midnight_oled" -> ThemeDefaults(
+            bgArgb = 0xFF090D16.toInt(),
+            inkArgb = 0xFFF8FAFC.toInt(),
+            accentArgb = 0xFF818CF8.toInt(),
+            secondaryArgb = 0xFF2DD4BF.toInt()
         )
         "warm_paper" -> ThemeDefaults(
             bgArgb = 0xFFFBF7EE.toInt(),

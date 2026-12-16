@@ -25,7 +25,7 @@ Rules: 2-space indent under @scene; sequential by default; +0.3s overlaps previo
 Headers:
 @canvas 1920x1080   # or 1080x1920 (9:16), 1080x1080 (1:1)
 @fps 30
-@theme notebook_paper      # whiteboard_modern | warm_paper | dark_slate | notebook_paper | notebook_dark
+@theme notebook_paper      # whiteboard_modern | warm_paper | dark_slate | notebook_paper | notebook_dark | chalkboard | blueprint | kraft_paper | midnight_oled
 @hand marker               # marker | stylus | none
 @font sans                 # sans | serif | mono | hand | condensed
 
@@ -33,28 +33,30 @@ Scene & Commands:
 @scene intro | pattern:dots_dense | grain:0.4 | vignette:0.15 | voice:"..." | voice_file:"narration.wav" | music:"track.mp3"
   #id:hero draw icon:rocket "Launch" at (380, 540) scale:1.3 in 1.2s color:#3B5BDB shadow:card material:paper
   #id:orb shape orbital at (640, 540) size:(240, 240) fill:#60A5FA color:#2C5282 rings:3 in 0.8s
-  #id:card1 card at (1360, 520) size:(540, 320) fill:#FBF8F1 border:#2C5282 radius:20 shadow:card title:"Key Principle" divider:true
-    text "**Hund's Rule**: fill orbitals _{singly} first." size:30 color:#1E242B
-    formula "\\frac{1}{2}(10 - 6) = 2" size:46 sticker:true sticker_color:#FFFFFF
+  #id:wave1 shape wave at (640, 540) size:(420, 100) cycles:3 color:#3B5BDB in 0.8s
+  #id:card1 card at (1360, 520) size:(540, 320) fill:#FBF8F1 border:#2C5282 radius:20 shadow:card material:paper title:"Key Principle" divider:true
+    text "**Hund's Rule**: fill orbitals _{singly} first [bg:#FEF08A|important]." size:30 color:#1E242B
+    formula "\\sum_{i=1}^{n} \\sqrt{x_i} = \\boxed{E}" size:46 sticker:true sticker_color:#FFFFFF
   +0.3s #id:bars chart bar [Q1:20, Q2:48, Q3:85] title:"Growth" at (1220, 540) size:(760, 460) in 1.4s
   callout "4.2x!" to bars.item[2] color:#E03131 in 0.6s
-  connect hero to bars color:#475569 route:elbow arrows:both head:open dashed:true in 0.6s
-  animate #orb move:(120, -20) scale:1.15 rotate:15 in 0.8s ease:cubic_in_out
+  connect hero to bars label:"HTTP/2" color:#475569 route:elbow arrows:both head:diamond dashed:true flow:true in 0.6s
+  animate #orb move:(120, -20) scale:1.15 rotate:15 bob:false spin:false shake:false in 0.8s ease:cubic_in_out
   counter 0 to 85 "Growth" at (420, 820) suffix:"%" in 1.1s
   text "Headline **Bold** \\sigma_{1s}" at (960, 140) size:64 style:highlight material:watercolor in 0.8s
   row gap:40 margin:140
     draw icon:server "API"
     draw icon:database "Data"
-  camera zoom:1.25 tilt_x:12 tilt_y:-6 roll:2 to bars.item[2] in 0.8s ease:cubic_out
-  sfx paper_slide   # whoosh | pop | soft_pop | chime | tick | scribble | swipe | ink_swipe | paper_slide | erase | none
+  camera zoom:1.25 tilt_x:12 tilt_y:-6 roll:2 to bars.item[2] in 0.8s ease:expo_out
+  sfx paper_slide   # whoosh | pop | soft_pop | chime | tick | scribble | swipe | ink_swipe | paper_slide | erase | success | alert | flip | thud | sparkle | none
   wait 0.5s
-  transition push_left in 0.5s   # wipe_left | wipe_right | push_left | push_right | fade | zoom_out
+  transition push_left in 0.5s   # wipe_left/right/up/down | push_left/right/up/down | fade | zoom_out | zoom_in | iris
 
 # Universal Overrides (can be placed at bottom of script to set fixed values or min..max bounds):
 override icon_scale:0.5..2.0 font_size:24..96 speed:0.4..2.5 move:0.5..1.5 zoom:0.7..2.2
 
-Charts: bar, hbar, donut, pie, line, area, table
-SFX: whoosh, pop, chime, tick, scribble, swipe, erase, none
+Charts: bar, hbar, donut, pie, line, area, table, gauge, funnel, timeline, kpi
+Shapes: rect, circle, ellipse, pill, divider, orbital, brace, dot, triangle, diamond, hexagon, star, arrow_block, speech_bubble, cloud, wave, axis, arc, highlight_band
+Materials: flat, paper, watercolor, glass, chalk, torn_paper | Shadows: none, soft, card, stacked, hard, float, glow | Patterns: dots_subtle, dots_dense, grid, ruled, isometric, crosshair, none
 Icons: $iconList
 Imported SVGs/Images (svg:"name" or img:"name"): $customList
 MCP Workflow: 1) Follow syntax/icons above -> 2) Call get_overlaps / check overlaps[].culpritSegments -> 3) Adjust at (x,y), scale:/size:, or erase to clear overlaps -> 4) Use 'override ...' at end for global size/speed/motion limits -> 5) Call render_screenshot(showOpBounds:true) before export.

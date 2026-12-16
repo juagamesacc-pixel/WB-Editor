@@ -1669,11 +1669,41 @@ class DeterministicFrameRenderer(
         motionScale: Float
     ): HandSample? {
         val alphaInt = (255 * eraseAlpha).roundToInt()
-        val ctrlX = (payload.fromX + payload.toX) * 0.5f + (payload.toY - payload.fromY) * 0.15f * motionScale
-        val ctrlY = (payload.fromY + payload.toY) * 0.5f - 40f * motionScale
+
+        // Measure badge pill first so the arrow tail begins cleanly outside the pill border
+        scratch.labelPaint.textSize = 32f
+        val tw = scratch.labelPaint.measureText(payload.content) + 42f
+        val pillHalfW = tw * 0.5f
+        val pillHalfH = 28f
+        val pillPad = 6f
+
+        val rawDx = payload.toX - payload.fromX
+        val rawDy = payload.toY - payload.fromY
+        val rawDist = kotlin.math.hypot(rawDx, rawDy)
+        val (startX, startY) = if (rawDist > 1f) {
+            val ux = rawDx / rawDist
+            val uy = rawDy / rawDist
+            val tx = if (kotlin.math.abs(ux) > 1e-5f) (pillHalfW + pillPad) / kotlin.math.abs(ux) else Float.POSITIVE_INFINITY
+            val ty = if (kotlin.math.abs(uy) > 1e-5f) (pillHalfH + pillPad) / kotlin.math.abs(uy) else Float.POSITIVE_INFINITY
+            val exitDist = minOf(tx, ty).coerceAtMost((rawDist - 20f).coerceAtLeast(0f))
+            (payload.fromX + ux * exitDist) to (payload.fromY + uy * exitDist)
+        } else {
+            payload.fromX to payload.fromY
+        }
+
+        val dx = payload.toX - startX
+        val dy = payload.toY - startY
+        val chord = kotlin.math.hypot(dx, dy).coerceAtLeast(1f)
+        val bow = minOf(36f, chord * 0.20f) * motionScale
+        val (ctrlX, ctrlY) = if (kotlin.math.abs(dx) >= kotlin.math.abs(dy)) {
+            ((startX + payload.toX) * 0.5f) to ((startY + payload.toY) * 0.5f - bow)
+        } else {
+            val sideSign = if (dx >= 0f) 1f else -1f
+            ((startX + payload.toX) * 0.5f + sideSign * bow) to ((startY + payload.toY) * 0.5f)
+        }
 
         scratch.measurePath.rewind()
-        scratch.measurePath.moveTo(payload.fromX, payload.fromY)
+        scratch.measurePath.moveTo(startX, startY)
         scratch.measurePath.quadTo(ctrlX, ctrlY, payload.toX, payload.toY)
 
         val arrowProg = ((progress - 0.15f) / 0.85f).coerceIn(0f, 1f)
@@ -1696,11 +1726,9 @@ class DeterministicFrameRenderer(
         // Badge pill at callout origin
         val badgeProg = (progress / 0.35f).coerceIn(0f, 1f)
         val badgeAlpha = (alphaInt * badgeProg).roundToInt()
-        scratch.labelPaint.textSize = 32f
-        val tw = scratch.labelPaint.measureText(payload.content) + 42f
         scratch.fillPaint.color = payload.colorArgb
         scratch.fillPaint.alpha = badgeAlpha
-        scratch.rectF.set(payload.fromX - tw / 2f, payload.fromY - 28f, payload.fromX + tw / 2f, payload.fromY + 28f)
+        scratch.rectF.set(payload.fromX - pillHalfW, payload.fromY - pillHalfH, payload.fromX + pillHalfW, payload.fromY + pillHalfH)
         canvas.drawRoundRect(scratch.rectF, 24f, 24f, scratch.fillPaint)
 
         scratch.labelPaint.color = Color.WHITE
@@ -1722,9 +1750,20 @@ class DeterministicFrameRenderer(
         scratch.measurePath.rewind()
         scratch.measurePath.moveTo(payload.fromX, payload.fromY)
         if (payload.curved) {
-            val midX = (payload.fromX + payload.toX) * 0.5f
-            val midY = (payload.fromY + payload.toY) * 0.5f - 60f * motionScale
-            scratch.measurePath.quadTo(midX, midY, payload.toX, payload.toY)
+            val dx = payload.toX - payload.fromX
+            val dy = payload.toY - payload.fromY
+            val chord = kotlin.math.hypot(dx, dy).coerceAtLeast(1f)
+            val bow = minOf(56f, chord * 0.18f) * motionScale
+            if (kotlin.math.abs(dx) >= kotlin.math.abs(dy) * 0.5f) {
+                val midX = (payload.fromX + payload.toX) * 0.5f
+                val midY = (payload.fromY + payload.toY) * 0.5f - bow
+                scratch.measurePath.quadTo(midX, midY, payload.toX, payload.toY)
+            } else {
+                val sideSign = if (dx >= 0f) 1f else -1f
+                val midX = (payload.fromX + payload.toX) * 0.5f + sideSign * bow
+                val midY = (payload.fromY + payload.toY) * 0.5f
+                scratch.measurePath.quadTo(midX, midY, payload.toX, payload.toY)
+            }
         } else {
             scratch.measurePath.lineTo(payload.toX, payload.toY)
         }

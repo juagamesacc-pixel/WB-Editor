@@ -23,11 +23,21 @@ import com.example.svg.SvgAssetRepository
 import java.util.Locale
 import kotlin.math.roundToInt
 
+data class OverrideSettingsSnapshot(
+    val script: String,
+    val parseResult: com.example.dsl.OverrideParseResult
+)
+
 interface McpBackend {
     suspend fun listProjects(): List<ProjectEntity>
     suspend fun getProject(id: String): ProjectEntity?
     suspend fun createProject(title: String, script: String): ProjectEntity
-    suspend fun updateProjectScript(projectId: String, newScript: String, newTitle: String? = null): ProjectEntity?
+    suspend fun updateProjectScript(
+        projectId: String,
+        newScript: String,
+        newTitle: String? = null,
+        defaultCursor: CursorStyle? = null
+    ): ProjectEntity?
     suspend fun duplicateProject(projectId: String): ProjectEntity?
     suspend fun renameProject(projectId: String, newTitle: String): ProjectEntity?
     suspend fun deleteProject(projectId: String): Boolean
@@ -53,6 +63,9 @@ interface McpBackend {
     ): Map<String, Any?>
     fun getExportStatus(): Map<String, Any?>
     fun getDefaultOverrideSource(): String? = null
+    fun getDefaultOverrides(): OverrideSettingsSnapshot? = null
+    fun setDefaultOverrides(script: String): OverrideSettingsSnapshot? = null
+    fun resetDefaultOverrides(): OverrideSettingsSnapshot? = null
 }
 
 class AndroidMcpBackend(
@@ -63,6 +76,22 @@ class AndroidMcpBackend(
     val overrideSettingsRepo: com.example.data.OverrideSettingsRepository? = null
 ) : McpBackend {
     override fun getDefaultOverrideSource(): String? = overrideSettingsRepo?.currentScript()
+
+    override fun getDefaultOverrides(): OverrideSettingsSnapshot? =
+        overrideSettingsRepo?.let { OverrideSettingsSnapshot(it.currentScript(), it.parsedResult.value) }
+
+    override fun setDefaultOverrides(script: String): OverrideSettingsSnapshot? =
+        overrideSettingsRepo?.let {
+            val parsed = it.saveScript(script)
+            OverrideSettingsSnapshot(it.currentScript(), parsed)
+        }
+
+    override fun resetDefaultOverrides(): OverrideSettingsSnapshot? =
+        overrideSettingsRepo?.let {
+            val def = it.resetToDefault()
+            OverrideSettingsSnapshot(def, it.parsedResult.value)
+        }
+
     override suspend fun listProjects(): List<ProjectEntity> {
         projectRepo.ensureSeeded()
         return projectRepo.getAllProjectsOnce()
@@ -76,8 +105,9 @@ class AndroidMcpBackend(
     override suspend fun updateProjectScript(
         projectId: String,
         newScript: String,
-        newTitle: String?
-    ): ProjectEntity? = projectRepo.updateScriptFromAgent(projectId, newScript, newTitle)
+        newTitle: String?,
+        defaultCursor: CursorStyle?
+    ): ProjectEntity? = projectRepo.updateScriptFromAgent(projectId, newScript, newTitle, defaultCursor)
 
     override suspend fun duplicateProject(projectId: String): ProjectEntity? {
         val src = projectRepo.getProject(projectId) ?: return null
@@ -249,7 +279,8 @@ class McpToolRegistry(private val backend: McpBackend) {
                         resourceDesc("scribeforge://dsl-spec", "ScribeForge DSL Spec", "Compact .sf syntax, headers, SFX, transitions, and chart types", "text/markdown"),
                         resourceDesc("scribeforge://icons", "Bundled Vector Icons", "All built-in drawable vector icons by category", "application/json"),
                         resourceDesc("scribeforge://templates", "Starter Video Templates", "Ready-to-use explainer templates", "application/json"),
-                        resourceDesc("scribeforge://projects", "Projects Index", "Current studio projects summary", "application/json")
+                        resourceDesc("scribeforge://projects", "Projects Index", "Current studio projects summary", "application/json"),
+                        resourceDesc("scribeforge://default-overrides", "Global Default Overrides", "Global override rules and min/max bounds applied across all projects", "application/json")
                     )
                 )
                 "resources/read" -> {
@@ -276,6 +307,13 @@ class McpToolRegistry(private val backend: McpBackend) {
             "scribeforge://projects" -> "application/json" to McpJson.stringify(
                 backend.listProjects().map { projectSummaryJson(it) }
             )
+            "scribeforge://default-overrides" -> {
+                val snap = backend.getDefaultOverrides() ?: run {
+                    val raw = backend.getDefaultOverrideSource() ?: com.example.dsl.OverrideScriptHelper.DEFAULT_SETTINGS_SCRIPT
+                    OverrideSettingsSnapshot(raw, com.example.dsl.OverrideScriptHelper.parseOverrideOnly(raw))
+                }
+                "application/json" to McpJson.stringify(defaultOverridesJson(snap))
+            }
             else -> throw IllegalArgumentException("Unknown resource URI: $uri")
         }
         return McpJson.obj(
@@ -298,8 +336,9 @@ class McpToolRegistry(private val backend: McpBackend) {
                         "5. Visually verify composition with render_screenshot or render_storyboard (showOpBounds:true).",
                         "6. Export final MP4 via export_project_video and poll get_export_status."
                     ),
-                    "overrideGuide" to "Universal override directive: place 'override <key:val|min..max> ...' anywhere or at the bottom of the script to override/clamp icon_scale, font_size, counter_size, size, stroke, speed, duration, move, zoom, theme, bg, color, accent, font, hand, anim, ease, sfx, outline.",
+                    "overrideGuide" to "Universal override directive: place 'override <key:val|min..max> ...' anywhere or at the bottom of the script to override/clamp icon_scale, icon_size, font_size, counter_size, size, stroke, chart_scale, chart_size, speed, duration, in, move, zoom, theme, bg, color, accent, font, hand, anim, ease, sfx, outline. Manage global defaults across all projects via get_default_overrides, set_default_overrides, and reset_default_overrides.",
                     "defaultOverrides" to (backend.getDefaultOverrideSource() ?: ""),
+                    "defaultOverrideBadges" to (backend.getDefaultOverrides()?.parseResult?.summaryBadges ?: emptyList<String>()),
                     "overlapCheckHint" to "Every compile/edit tool returns overlapCount and overlaps[].culpritSegments showing the exact offending tokens (at (x,y), scale:, or colliding caption).",
                     "themes" to listOf("whiteboard_modern", "warm_paper", "dark_slate"),
                     "fonts" to listOf("sans", "serif", "mono", "hand", "condensed"),
@@ -311,6 +350,28 @@ class McpToolRegistry(private val backend: McpBackend) {
                     "easings" to listOf("linear", "cubic_out", "cubic_in_out", "back_out", "spring")
                 )
             )
+
+            "get_default_overrides" -> {
+                val snap = backend.getDefaultOverrides()
+                    ?: return toolError("Global override settings are not available on this backend")
+                textToolResult(defaultOverridesJson(snap))
+            }
+
+            "set_default_overrides" -> {
+                val snap = if (args.boolVal("reset") == true) {
+                    backend.resetDefaultOverrides()
+                } else {
+                    val script = args.rawStr("script") ?: return toolError("Missing 'script' (or pass reset:true)")
+                    backend.setDefaultOverrides(script)
+                } ?: return toolError("Global override settings are not available on this backend")
+                textToolResult(defaultOverridesJson(snap))
+            }
+
+            "reset_default_overrides" -> {
+                val snap = backend.resetDefaultOverrides()
+                    ?: return toolError("Global override settings are not available on this backend")
+                textToolResult(defaultOverridesJson(snap))
+            }
 
             "list_icons" -> {
                 val category = args.str("category")
@@ -472,24 +533,30 @@ class McpToolRegistry(private val backend: McpBackend) {
             "update_project_settings" -> {
                 val pid = args.str("projectId") ?: return toolError("Missing 'projectId'")
                 val project = backend.getProject(pid) ?: return toolError("Project '$pid' not found")
-                val (w, h) = when (args.str("aspectRatio")) {
+                val (w, h) = when (args.str("aspectRatio")?.trim()) {
                     "16:9" -> 1920 to 1080
                     "9:16" -> 1080 to 1920
                     "1:1" -> 1080 to 1080
+                    "4:5" -> 1080 to 1350
                     else -> args.intVal("width") to args.intVal("height")
                 }
+                val handArg = args.str("hand")
                 val updatedScript = McpScriptHelper.updateSettings(
                     script = project.scriptContent,
                     width = w,
                     height = h,
                     fps = args.intVal("fps"),
                     theme = args.str("theme"),
-                    hand = args.str("hand"),
+                    hand = handArg,
                     font = args.str("font")
                 )
-                val updated = backend.updateProjectScript(pid, updatedScript, args.str("title"))
-                    ?: return toolError("Update failed")
-                val compiled = compileScript(updated.scriptContent)
+                val updated = backend.updateProjectScript(
+                    projectId = pid,
+                    newScript = updatedScript,
+                    newTitle = args.str("title"),
+                    defaultCursor = handArg?.let { CursorStyle.fromDsl(it) }
+                ) ?: return toolError("Update failed")
+                val compiled = compileScript(updated.scriptContent, CursorStyle.fromDsl(updated.defaultCursor))
                 textToolResult(compiledProjectDetailJson(updated, compiled, includeScript = false))
             }
 
@@ -769,6 +836,7 @@ class McpToolRegistry(private val backend: McpBackend) {
         map["fps"] = c.fps
         map["theme"] = c.themeName
         map["font"] = c.fontName
+        map["hand"] = c.scenes.firstOrNull()?.defaultHand?.dslName ?: p.defaultCursor
         map["totalDurationMs"] = c.totalDurationNs / 1_000_000L
         map["scenes"] = c.scenes.map { sc ->
             McpJson.obj(
@@ -788,6 +856,14 @@ class McpToolRegistry(private val backend: McpBackend) {
         if (includeScript) map["script"] = p.scriptContent
         return map
     }
+
+    private fun defaultOverridesJson(snap: OverrideSettingsSnapshot): Map<String, Any?> = McpJson.obj(
+        "valid" to snap.parseResult.diagnostics.none { it.severity == com.example.dsl.DiagnosticSeverity.ERROR },
+        "script" to snap.script,
+        "summaryBadges" to snap.parseResult.summaryBadges,
+        "diagnostics" to snap.parseResult.diagnostics.map { diagToJson(it) },
+        "defaultScript" to com.example.dsl.OverrideScriptHelper.DEFAULT_SETTINGS_SCRIPT
+    )
 
     private fun opToJson(op: TimelineOp): Map<String, Any?> = McpJson.obj(
         "opId" to op.opId,
@@ -876,7 +952,13 @@ class McpToolRegistry(private val backend: McpBackend) {
     )
 
     private fun toolDefinitions(): List<Map<String, Any?>> = listOf(
-        toolDef("get_dsl_spec", "Get the compact ScribeForge .sf script specification, themes, fonts, charts, SFX, and transitions.", emptyMap()),
+        toolDef("get_dsl_spec", "Get the compact ScribeForge .sf script specification, themes, fonts, charts, SFX, transitions, and current global overrides.", emptyMap()),
+        toolDef("get_default_overrides", "Get the global default 'override' rules script, parsed summaryBadges, and diagnostics applied across all projects.", emptyMap()),
+        toolDef("set_default_overrides", "Update and persist the global default 'override' rules applied across all projects (or pass reset:true to restore defaults).", mapOf(
+            "script" to prop("string", "Override settings script (e.g. 'override icon_scale:0.6..1.8 font_size:28..72 speed:0.8..1.5')"),
+            "reset" to prop("boolean", "Set true to reset global overrides back to factory defaults")
+        )),
+        toolDef("reset_default_overrides", "Reset the global default 'override' rules back to factory defaults.", emptyMap()),
         toolDef("list_icons", "List bundled vector icons available for draw icon:<name>.", mapOf(
             "category" to prop("string", "Optional category filter"),
             "query" to prop("string", "Optional keyword filter")
@@ -928,7 +1010,7 @@ class McpToolRegistry(private val backend: McpBackend) {
         ), listOf("projectId")),
         toolDef("update_project_settings", "Update global @canvas, @fps, @theme, @hand, or @font headers on a project.", mapOf(
             "projectId" to prop("string", "Project ID"),
-            "aspectRatio" to prop("string", "16:9, 9:16, or 1:1"),
+            "aspectRatio" to prop("string", "16:9, 9:16, 1:1, or 4:5"),
             "width" to prop("integer", "Custom logical canvas width"),
             "height" to prop("integer", "Custom logical canvas height"),
             "fps" to prop("integer", "Frames per second"),
@@ -974,6 +1056,9 @@ class McpToolRegistry(private val backend: McpBackend) {
             "y" to prop("number", "Logical canvas Y coordinate"),
             "text" to prop("string", "Text or callout content"),
             "icon" to prop("string", "Bundled icon name for draw_icon"),
+            "svg" to prop("string", "Imported SVG filename for draw_svg"),
+            "image" to prop("string", "Imported image filename for draw_image"),
+            "shape" to prop("string", "Built-in shape name for draw_shape"),
             "label" to prop("string", "Caption below icon/counter/image"),
             "chartKind" to prop("string", "bar | hbar | donut | pie | line | area | table"),
             "entries" to prop("string", "Chart entries e.g. 'Q1:20, Q2:50, Q3:90' or array of {label,value}"),
@@ -982,16 +1067,24 @@ class McpToolRegistry(private val backend: McpBackend) {
             "to" to prop("number", "Counter end value"),
             "prefix" to prop("string", "Counter prefix e.g. '$'"),
             "suffix" to prop("string", "Counter suffix e.g. '%'"),
+            "decimals" to prop("integer", "Counter decimal places (0..4)"),
             "target" to prop("string", "Target #id or bars.item[2] for callout/camera/erase"),
             "fromTarget" to prop("string", "Start #id for connect"),
             "toTarget" to prop("string", "End #id for connect"),
+            "offsetX" to prop("integer", "Callout badge horizontal offset"),
+            "offsetY" to prop("integer", "Callout badge vertical offset"),
             "dashed" to prop("boolean", "Dashed line for connect"),
             "color" to prop("string", "Primary hex color"),
             "accent" to prop("string", "Accent hex color"),
+            "bg" to prop("string", "Highlight background hex color for text"),
             "scale" to prop("number", "Scale multiplier (0.2..5.0)"),
             "size" to prop("integer", "Font size in logical px"),
             "width" to prop("integer", "Width for chart/text"),
             "height" to prop("integer", "Height for chart"),
+            "align" to prop("string", "Text alignment: center | left"),
+            "outline" to prop("string", "SVG fill mode: auto | keep | fade | wipe"),
+            "stroke" to prop("number", "Stroke width (1..32)"),
+            "radius" to prop("number", "Image corner radius (0..80)"),
             "style" to prop("string", "Animation style (write|type|pop|highlight|fade) or connector/transition style"),
             "hand" to prop("string", "marker | stylus | none"),
             "sfx" to prop("string", "whoosh | pop | chime | tick | scribble | swipe | erase | none"),
@@ -999,16 +1092,45 @@ class McpToolRegistry(private val backend: McpBackend) {
             "zoom" to prop("number", "Camera zoom factor (0.4..4.0)"),
             "durationSec" to prop("number", "Animation duration in seconds")
         ), listOf("projectId", "kind")),
-        toolDef("update_element", "Edit properties (x, y, text, scale, size, color, durationSec, hand, style, ease, sfx) of an existing element by opId.", mapOf(
+        toolDef("update_element", "Edit any properties (timing, coordinates/pan, text/label, asset, chart data, counter bounds, targets, style, sizing, colors, duration, hand, ease, sfx) of an existing element by opId.", mapOf(
             "projectId" to prop("string", "Project ID"),
             "opId" to prop("string", "Element #id from get_project or render_screenshot"),
-            "x" to prop("number", "New X coordinate"),
-            "y" to prop("number", "New Y coordinate"),
-            "text" to prop("string", "Updated quoted text/label"),
-            "scale" to prop("number", "New scale"),
-            "size" to prop("integer", "New font size"),
+            "timing" to prop("string", "Timing prefix e.g. '+0.3s', '@1.5s', '->', or 'sequential' to clear"),
+            "x" to prop("number", "New X coordinate (or camera pan X)"),
+            "y" to prop("number", "New Y coordinate (or camera pan Y)"),
+            "text" to prop("string", "Updated quoted text, callout message, or caption label"),
+            "label" to prop("string", "Updated caption label on draw/counter (pass empty string to clear)"),
+            "icon" to prop("string", "New bundled icon name for draw elements"),
+            "svg" to prop("string", "New imported SVG filename for draw elements"),
+            "image" to prop("string", "New imported image filename for draw elements"),
+            "shape" to prop("string", "New built-in shape name for draw elements"),
+            "chartKind" to prop("string", "New chart kind: bar | hbar | donut | pie | line | area | table"),
+            "entries" to prop("string", "Updated chart entries e.g. 'Q1:20, Q2:50' or array of {label,value}"),
+            "title" to prop("string", "Updated chart title"),
+            "from" to prop("number", "Updated counter start value"),
+            "to" to prop("number", "Updated counter end value"),
+            "prefix" to prop("string", "Updated counter prefix"),
+            "suffix" to prop("string", "Updated counter suffix"),
+            "decimals" to prop("integer", "Updated counter decimal places (0..4)"),
+            "target" to prop("string", "Updated target #id or chart.item[i] for callout/camera/erase"),
+            "fromTarget" to prop("string", "Updated start #id for connect"),
+            "toTarget" to prop("string", "Updated end #id for connect"),
+            "offsetX" to prop("integer", "Updated callout horizontal offset"),
+            "offsetY" to prop("integer", "Updated callout vertical offset"),
+            "dashed" to prop("boolean", "Dashed line toggle for connect"),
+            "zoom" to prop("number", "Updated camera zoom factor (0.4..4.0)"),
+            "scale" to prop("number", "New scale multiplier (0.2..5.0)"),
+            "size" to prop("integer", "New font/counter size in logical px"),
+            "width" to prop("integer", "New width for text or chart"),
+            "height" to prop("integer", "New height for chart"),
             "color" to prop("string", "New hex color"),
             "accent" to prop("string", "New accent hex color"),
+            "bg" to prop("string", "New highlight background hex color for text"),
+            "align" to prop("string", "Text alignment: center | left"),
+            "outline" to prop("string", "SVG fill mode: auto | keep | fade | wipe"),
+            "stroke" to prop("number", "Stroke width (1..32)"),
+            "order" to prop("string", "SVG stroke order: natural | default"),
+            "radius" to prop("number", "Image corner radius (0..80)"),
             "durationSec" to prop("number", "New duration in seconds"),
             "hand" to prop("string", "marker | stylus | none"),
             "style" to prop("string", "New text/connector style"),

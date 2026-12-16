@@ -139,13 +139,21 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             projectRepo.projectUpdates.collect { updatedId ->
                 if (updatedId == loadedProjectId) {
                     val fresh = projectRepo.getProject(updatedId)
-                    if (fresh != null && fresh.scriptContent != _uiState.value.scriptField.text) {
+                    val cur = _uiState.value
+                    if (fresh != null && (
+                            fresh.scriptContent != cur.scriptField.text ||
+                            fresh.title != cur.title ||
+                            fresh.defaultCursor != cur.defaultCursor.dslName
+                        )
+                    ) {
                         val imgs = projectRepo.listProjectImages(updatedId)
                         val audio = projectRepo.listProjectAudio(updatedId)
+                        val scriptChanged = fresh.scriptContent != cur.scriptField.text
                         _uiState.update {
                             it.copy(
                                 title = fresh.title,
-                                scriptField = TextFieldValue(fresh.scriptContent),
+                                defaultCursor = CursorStyle.fromDsl(fresh.defaultCursor),
+                                scriptField = if (scriptChanged) TextFieldValue(fresh.scriptContent) else it.scriptField,
                                 importedImages = imgs,
                                 importedAudio = audio
                             )

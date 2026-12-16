@@ -2,6 +2,9 @@ package com.example.mcp
 
 import com.example.data.ProjectEntity
 import com.example.dsl.CursorStyle
+import com.example.dsl.DslCompiler
+import com.example.dsl.OpPayload
+import com.example.dsl.OverrideScriptHelper
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -262,13 +265,20 @@ class McpServerTest {
     // 3. McpToolRegistry JSON-RPC 2.0 Dispatch & Tool Execution
     // =========================================================================
 
-    private fun createTestRegistry(): McpToolRegistry {
+    private fun createTestRegistry(
+        initialProjects: List<ProjectEntity> = emptyList(),
+        initialOverrideScript: String = OverrideScriptHelper.DEFAULT_SETTINGS_SCRIPT
+    ): McpToolRegistry {
+        val projects = LinkedHashMap<String, ProjectEntity>()
+        initialProjects.forEach { projects[it.id] = it }
+        var overrideScript = initialOverrideScript
+
         val dummyBackend = object : McpBackend {
-            override suspend fun listProjects(): List<ProjectEntity> = emptyList()
-            override suspend fun getProject(id: String): ProjectEntity? = null
-            override suspend fun createProject(title: String, script: String): ProjectEntity =
-                ProjectEntity(
-                    id = "test_1",
+            override suspend fun listProjects(): List<ProjectEntity> = projects.values.toList()
+            override suspend fun getProject(id: String): ProjectEntity? = projects[id]
+            override suspend fun createProject(title: String, script: String): ProjectEntity {
+                val created = ProjectEntity(
+                    id = "test_${projects.size + 1}",
                     title = title,
                     scriptContent = script,
                     aspectRatio = "16:9",
@@ -278,10 +288,35 @@ class McpServerTest {
                     sceneCount = 1,
                     updatedAt = System.currentTimeMillis()
                 )
-            override suspend fun updateProjectScript(projectId: String, newScript: String, newTitle: String?): ProjectEntity? = null
+                projects[created.id] = created
+                return created
+            }
+
+            override suspend fun updateProjectScript(
+                projectId: String,
+                newScript: String,
+                newTitle: String?,
+                defaultCursor: CursorStyle?
+            ): ProjectEntity? {
+                val existing = projects[projectId] ?: return null
+                val compiled = DslCompiler.compile(newScript, defaultCursorOverride = defaultCursor, defaultOverrideSource = overrideScript)
+                val updated = existing.copy(
+                    title = newTitle ?: existing.title,
+                    scriptContent = newScript,
+                    aspectRatio = "${compiled.logicalWidth}x${compiled.logicalHeight}",
+                    fps = compiled.fps,
+                    defaultCursor = (defaultCursor ?: compiled.scenes.firstOrNull()?.defaultHand)?.dslName ?: existing.defaultCursor,
+                    durationMs = compiled.totalDurationNs / 1_000_000L,
+                    sceneCount = compiled.scenes.size,
+                    updatedAt = System.currentTimeMillis()
+                )
+                projects[projectId] = updated
+                return updated
+            }
+
             override suspend fun duplicateProject(projectId: String): ProjectEntity? = null
             override suspend fun renameProject(projectId: String, newTitle: String): ProjectEntity? = null
-            override suspend fun deleteProject(projectId: String): Boolean = true
+            override suspend fun deleteProject(projectId: String): Boolean = projects.remove(projectId) != null
             override suspend fun listProjectAssets(projectId: String): Map<String, List<String>> = emptyMap()
             override suspend fun renderScreenshot(
                 projectId: String,
@@ -305,6 +340,7 @@ class McpServerTest {
                 activeSceneIndex = 0,
                 visibleOps = emptyList()
             )
+
             override suspend fun startExport(
                 projectId: String,
                 resolution: String,
@@ -312,7 +348,21 @@ class McpServerTest {
                 includeAudio: Boolean,
                 sceneIndex: Int?
             ): Map<String, Any?> = McpJson.obj("started" to true)
+
             override fun getExportStatus(): Map<String, Any?> = McpJson.obj("status" to "idle")
+            override fun getDefaultOverrideSource(): String = overrideScript
+            override fun getDefaultOverrides(): OverrideSettingsSnapshot =
+                OverrideSettingsSnapshot(overrideScript, OverrideScriptHelper.parseOverrideOnly(overrideScript))
+
+            override fun setDefaultOverrides(script: String): OverrideSettingsSnapshot {
+                overrideScript = script.replace("\r\n", "\n")
+                return OverrideSettingsSnapshot(overrideScript, OverrideScriptHelper.parseOverrideOnly(overrideScript))
+            }
+
+            override fun resetDefaultOverrides(): OverrideSettingsSnapshot {
+                overrideScript = OverrideScriptHelper.DEFAULT_SETTINGS_SCRIPT
+                return OverrideSettingsSnapshot(overrideScript, OverrideScriptHelper.parseOverrideOnly(overrideScript))
+            }
         }
         return McpToolRegistry(dummyBackend)
     }
@@ -350,7 +400,7 @@ class McpServerTest {
     }
 
     @Test
-    fun `McpToolRegistry lists all 26 tools with schemas`() = runBlocking {
+    fun `McpToolRegistry lists all 29 tools with schemas`() = runBlocking {
         val registry = createTestRegistry()
 
         val reqJson = McpJson.stringify(
@@ -371,11 +421,14 @@ class McpServerTest {
 
         val tools = result!!.listVal("tools")
         assertNotNull(tools)
-        assertEquals(26, tools!!.size)
+        assertEquals(29, tools!!.size)
 
         @Suppress("UNCHECKED_CAST")
         val toolNames = tools.mapNotNull { (it as? Map<String, Any?>)?.str("name") }
         assertTrue(toolNames.contains("get_dsl_spec"))
+        assertTrue(toolNames.contains("get_default_overrides"))
+        assertTrue(toolNames.contains("set_default_overrides"))
+        assertTrue(toolNames.contains("reset_default_overrides"))
         assertTrue(toolNames.contains("list_icons"))
         assertTrue(toolNames.contains("list_templates"))
         assertTrue(toolNames.contains("validate_script"))
@@ -520,6 +573,225 @@ class McpServerTest {
         assertNotNull(error)
         assertEquals(-32601L, error!!.longVal("code"))
         assertTrue(error.str("message")?.contains("Method not found") == true)
+    }
+
+    @Test
+    fun `McpToolRegistry reads, sets, and resets global default overrides and exposes resource`() = runBlocking {
+        val registry = createTestRegistry()
+
+        suspend fun callTool(id: Long, name: String, args: Map<String, Any?> = emptyMap()): Map<String, Any?> {
+            val req = McpJson.stringify(
+                McpJson.obj(
+                    "jsonrpc" to "2.0",
+                    "id" to id,
+                    "method" to "tools/call",
+                    "params" to McpJson.obj("name" to name, "arguments" to args)
+                )
+            )
+            val res = McpJson.parseObject(registry.handleJsonRpc(req)!!)!!
+            val text = (res.objVal("result")?.listVal("content")?.get(0) as Map<*, *>)["text"] as String
+            return McpJson.parseObject(text)!!
+        }
+
+        // 1. Initial get_default_overrides
+        val initial = callTool(20L, "get_default_overrides")
+        assertTrue(initial.boolVal("valid") ?: false)
+        assertEquals(OverrideScriptHelper.DEFAULT_SETTINGS_SCRIPT, initial.str("script"))
+
+        // 2. set_default_overrides updates rule script & summaryBadges
+        val customOverride = "override speed:1.2x in:0.4..1.5 icon_scale:0.7..1.4"
+        val updated = callTool(21L, "set_default_overrides", McpJson.obj("script" to customOverride))
+        assertTrue(updated.boolVal("valid") ?: false)
+        assertEquals(customOverride, updated.str("script"))
+        val badges = updated.listVal("summaryBadges")?.map { it.toString() } ?: emptyList()
+        assertTrue("Expected speed badge in $badges", badges.any { it.contains("speed") })
+
+        // 3. set_default_overrides reports diagnostics on unknown key
+        val invalid = callTool(22L, "set_default_overrides", McpJson.obj("script" to "override bogus_key:123"))
+        val diagList = invalid.listVal("diagnostics")
+        assertNotNull(diagList)
+        assertTrue(diagList!!.isNotEmpty())
+        @Suppress("UNCHECKED_CAST")
+        val firstDiag = diagList[0] as Map<String, Any?>
+        assertEquals("WARNING", firstDiag.str("severity"))
+
+        // 4. resources/read scribeforge://default-overrides returns current state
+        val resReadReq = McpJson.stringify(
+            McpJson.obj(
+                "jsonrpc" to "2.0",
+                "id" to 23L,
+                "method" to "resources/read",
+                "params" to McpJson.obj("uri" to "scribeforge://default-overrides")
+            )
+        )
+        val resRead = McpJson.parseObject(registry.handleJsonRpc(resReadReq)!!)!!
+        val resText = (resRead.objVal("result")?.listVal("contents")?.get(0) as Map<*, *>)["text"] as String
+        assertTrue(resText.contains("bogus_key:123"))
+
+        // 5. reset_default_overrides restores defaults
+        val reset = callTool(24L, "reset_default_overrides")
+        assertTrue(reset.boolVal("valid") ?: false)
+        assertEquals(OverrideScriptHelper.DEFAULT_SETTINGS_SCRIPT, reset.str("script"))
+
+        // 6. set_default_overrides with reset:true also restores defaults
+        callTool(25L, "set_default_overrides", McpJson.obj("script" to customOverride))
+        val resetViaSet = callTool(26L, "set_default_overrides", McpJson.obj("reset" to true))
+        assertEquals(OverrideScriptHelper.DEFAULT_SETTINGS_SCRIPT, resetViaSet.str("script"))
+    }
+
+    @Test
+    fun `McpToolRegistry update_project_settings supports 4_5 aspect ratio and syncs hand`() = runBlocking {
+        val initialProject = ProjectEntity(
+            id = "p_ratio",
+            title = "Portrait Demo",
+            scriptContent = """
+                @canvas 1920x1080
+                @fps 30
+                @hand marker
+                @scene s1
+                  draw icon:rocket at (540, 540) in 1.0s
+            """.trimIndent(),
+            aspectRatio = "16:9",
+            fps = 30,
+            defaultCursor = "marker",
+            durationMs = 1500L,
+            sceneCount = 1,
+            updatedAt = 1L
+        )
+        val registry = createTestRegistry(initialProjects = listOf(initialProject))
+
+        val req = McpJson.stringify(
+            McpJson.obj(
+                "jsonrpc" to "2.0",
+                "id" to 30L,
+                "method" to "tools/call",
+                "params" to McpJson.obj(
+                    "name" to "update_project_settings",
+                    "arguments" to McpJson.obj(
+                        "projectId" to "p_ratio",
+                        "aspectRatio" to "4:5",
+                        "hand" to "stylus",
+                        "fps" to 60
+                    )
+                )
+            )
+        )
+        val res = McpJson.parseObject(registry.handleJsonRpc(req)!!)!!
+        val payloadText = (res.objVal("result")?.listVal("content")?.get(0) as Map<*, *>)["text"] as String
+        val payload = McpJson.parseObject(payloadText)!!
+        assertEquals(1080, payload.intVal("logicalWidth"))
+        assertEquals(1350, payload.intVal("logicalHeight"))
+        assertEquals(60, payload.intVal("fps"))
+        assertEquals("stylus", payload.str("hand"))
+    }
+
+    @Test
+    fun `McpScriptHelper updateElementById supports all payload properties without clobbering assets`() {
+        val baseScript = """
+            @canvas 1920x1080
+            @fps 30
+
+            @scene s1
+              #id:logo draw svg:"assets/brand.svg" "Old Brand" at (300, 300) scale:1.0 in 1.0s
+              #id:headline text "Old Title" at (960, 140) size:48 color:#111111 in 0.8s
+              #id:sales chart bar [Q1:10, Q2:20] at (600, 620) size:(500, 320) title:"Old Chart" in 1.2s
+              #id:metric counter 0 to 100 "Old Label" at (1400, 420) prefix:"${'$'}" suffix:"k" decimals:0 in 1.0s
+              #id:tip callout "Old Tip" to sales.item[0] at (900, 400) offset:(10, -20) in 0.6s
+              #id:link connect logo to sales style:arrow in 0.7s
+              #id:cam camera zoom:1.1 pan:(0, 0) in 0.8s
+        """.trimIndent()
+
+        fun findOp(script: String, opId: String) =
+            DslCompiler.compile(script).ops.first { it.opId == opId }
+
+        var script = baseScript
+
+        // 1. DrawSvg: update label, timing, partial x, asset swap via icon, without corrupting syntax
+        script = McpScriptHelper.updateElementById(
+            script,
+            findOp(script, "logo"),
+            mapOf("label" to "New Brand", "x" to 350, "timing" to "+0.3s")
+        )
+        assertTrue("Expected svg path preserved in:\n$script", script.contains("draw svg:\"assets/brand.svg\" \"New Brand\""))
+        assertTrue("Expected +0.3s timing in:\n$script", script.contains("+0.3s #id:logo"))
+
+        // 2. Text: update text (with $ sign), bg, align, width
+        script = McpScriptHelper.updateElementById(
+            script,
+            findOp(script, "headline"),
+            mapOf("text" to "Revenue \$100M", "bg" to "#FEF08A", "align" to "left", "width" to 900)
+        )
+        val compiledHeadline = findOp(script, "headline").payload as OpPayload.Text
+        assertEquals("Revenue \$100M", compiledHeadline.content)
+        assertTrue(script.contains("bg:#FEF08A"))
+        assertTrue(script.contains("align:left"))
+        assertTrue(script.contains("width:900"))
+
+        // 3. Chart: update chartKind, entries, title, width, height
+        script = McpScriptHelper.updateElementById(
+            script,
+            findOp(script, "sales"),
+            mapOf(
+                "chartKind" to "line",
+                "entries" to listOf(mapOf("label" to "Jan", "value" to 42), mapOf("label" to "Feb", "value" to 88)),
+                "title" to "Monthly Trend",
+                "width" to 640,
+                "height" to 380
+            )
+        )
+        val compiledChart = findOp(script, "sales").payload as OpPayload.Chart
+        assertEquals("line", compiledChart.kind.dslName)
+        assertEquals(2, compiledChart.entries.size)
+        assertEquals("Monthly Trend", compiledChart.title)
+        assertTrue(script.contains("size:(640, 380)"))
+
+        // 4. Counter: update from, to, prefix, suffix, decimals, and label cleanly
+        script = McpScriptHelper.updateElementById(
+            script,
+            findOp(script, "metric"),
+            mapOf("from" to 12.5, "to" to 99.5, "prefix" to "€", "suffix" to "M", "decimals" to 1, "label" to "ARR")
+        )
+        val compiledCounter = findOp(script, "metric").payload as OpPayload.Counter
+        assertEquals(12.5f, compiledCounter.fromValue, 0.01f)
+        assertEquals(99.5f, compiledCounter.toValue, 0.01f)
+        assertEquals("€", compiledCounter.prefix)
+        assertEquals("M", compiledCounter.suffix)
+        assertEquals(1, compiledCounter.decimals)
+        assertEquals("ARR", compiledCounter.label)
+
+        // 5. Callout: update text, target, offsetX/offsetY
+        script = McpScriptHelper.updateElementById(
+            script,
+            findOp(script, "tip"),
+            mapOf("text" to "Peak", "target" to "sales.item[1]", "offsetX" to 25)
+        )
+        assertTrue(script.contains("callout \"Peak\" to sales.item[1]"))
+        assertTrue(script.contains("offset:(25, -20)"))
+
+        // 6. Connect: update fromTarget, toTarget, dashed, style
+        script = McpScriptHelper.updateElementById(
+            script,
+            findOp(script, "link"),
+            mapOf("fromTarget" to "headline", "toTarget" to "metric", "dashed" to true, "style" to "curved")
+        )
+        assertTrue(script.contains("connect headline to metric"))
+        assertTrue(script.contains("dashed:true"))
+        assertTrue(script.contains("style:curved"))
+
+        // 7. Camera: update pan:(x, y) and zoom without appending at (x, y)
+        script = McpScriptHelper.updateElementById(
+            script,
+            findOp(script, "cam"),
+            mapOf("x" to 120, "y" to -40, "zoom" to 1.6)
+        )
+        assertTrue(script.contains("pan:(120, -40)"))
+        assertTrue(script.contains("zoom:1.6"))
+        assertFalse(script.contains("camera zoom:1.6 pan:(120, -40) at"))
+
+        // Verify entire edited script compiles with zero ERROR diagnostics
+        val finalCompiled = DslCompiler.compile(script)
+        val errors = finalCompiled.diagnostics.filter { it.severity == com.example.dsl.DiagnosticSeverity.ERROR }
+        assertTrue("Expected zero errors, got $errors\nScript:\n$script", errors.isEmpty())
     }
 
     @Test

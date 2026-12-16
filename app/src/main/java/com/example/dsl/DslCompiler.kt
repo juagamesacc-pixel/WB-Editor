@@ -55,6 +55,7 @@ object DslCompiler {
         val ops = mutableListOf<TimelineOp>()
         val sfxEvents = mutableListOf<SfxEvent>()
         val anchors = mutableMapOf<String, AnchorBounds>()
+        val opsById = mutableMapOf<String, TimelineOp>()
 
         var timelineCursorNs = 0L
         var opCounter = 0
@@ -227,22 +228,22 @@ object DslCompiler {
                             )
                         }
 
-                        ops.add(
-                            TimelineOp(
-                                opId = opId,
-                                sceneIndex = sceneIndex,
-                                startNs = absStart,
-                                endNs = absEnd,
-                                zIndex = zCounter++,
-                                easing = easing,
-                                bounds = bounds,
-                                line = stmt.line,
-                                sourceSpan = stmt.lineSpan,
-                                positionSpan = cmd.position?.span ?: cmd.atKeywordSpan,
-                                hasExplicitPosition = cmd.position != null,
-                                payload = payload
-                            )
+                        val drawOp = TimelineOp(
+                            opId = opId,
+                            sceneIndex = sceneIndex,
+                            startNs = absStart,
+                            endNs = absEnd,
+                            zIndex = zCounter++,
+                            easing = easing,
+                            bounds = bounds,
+                            line = stmt.line,
+                            sourceSpan = stmt.lineSpan,
+                            positionSpan = cmd.position?.span ?: cmd.atKeywordSpan,
+                            hasExplicitPosition = cmd.position != null,
+                            payload = payload
                         )
+                        ops.add(drawOp)
+                        opsById[opId] = drawOp
                         val drawSfx = when (sfxProp) {
                             SfxKind.AUTO -> if (cmd.asset is AssetRef.Image) SfxKind.POP else SfxKind.SCRIBBLE
                             else -> sfxProp
@@ -275,7 +276,8 @@ object DslCompiler {
                             slotBounds?.cx ?: (logicalW * 0.56f),
                             slotBounds?.cy ?: (logicalH * 0.52f)
                         )
-                        val subAnchors = computeChartSubAnchors(cmd.kind, cmd.entries, cx, cy, w, h)
+                        val hasTitle = !cmd.props["title"].isNullOrBlank()
+                        val subAnchors = computeChartSubAnchors(cmd.kind, cmd.entries, cx, cy, w, h, hasTitle)
                         val bounds = AnchorBounds(cx, cy, w, h, subAnchors)
                         anchors[opId] = bounds
 
@@ -286,30 +288,30 @@ object DslCompiler {
                         val easing = overrideSpec.easing ?: EasingType.fromDsl(cmd.props["ease"])
                         val sfxProp = overrideSpec.sfx ?: SfxKind.fromDsl(cmd.props["sfx"])
 
-                        ops.add(
-                            TimelineOp(
-                                opId = opId,
-                                sceneIndex = sceneIndex,
-                                startNs = absStart,
-                                endNs = absStart + dur,
-                                zIndex = zCounter++,
-                                easing = easing,
-                                bounds = bounds,
-                                line = stmt.line,
-                                sourceSpan = stmt.lineSpan,
-                                positionSpan = cmd.position?.span ?: cmd.atKeywordSpan,
-                                hasExplicitPosition = cmd.position != null,
-                                payload = OpPayload.Chart(
-                                    kind = cmd.kind,
-                                    entries = cmd.entries,
-                                    colorArgb = color,
-                                    accentArgb = accent,
-                                    textColorArgb = theme.inkArgb,
-                                    title = cmd.props["title"],
-                                    hand = hand
-                                )
+                        val chartOp = TimelineOp(
+                            opId = opId,
+                            sceneIndex = sceneIndex,
+                            startNs = absStart,
+                            endNs = absStart + dur,
+                            zIndex = zCounter++,
+                            easing = easing,
+                            bounds = bounds,
+                            line = stmt.line,
+                            sourceSpan = stmt.lineSpan,
+                            positionSpan = cmd.position?.span ?: cmd.atKeywordSpan,
+                            hasExplicitPosition = cmd.position != null,
+                            payload = OpPayload.Chart(
+                                kind = cmd.kind,
+                                entries = cmd.entries,
+                                colorArgb = color,
+                                accentArgb = accent,
+                                textColorArgb = theme.inkArgb,
+                                title = cmd.props["title"],
+                                hand = hand
                             )
                         )
+                        ops.add(chartOp)
+                        opsById[opId] = chartOp
                         val chartSfx = if (sfxProp == SfxKind.AUTO) SfxKind.SCRIBBLE else sfxProp
                         if (chartSfx != SfxKind.NONE) {
                             sfxEvents.add(SfxEvent(absStart, chartSfx, dur, gain = 0.66f))
@@ -343,31 +345,31 @@ object DslCompiler {
                         val easing = overrideSpec.easing ?: EasingType.fromDsl(cmd.props["ease"])
                         val sfxProp = overrideSpec.sfx ?: SfxKind.fromDsl(cmd.props["sfx"])
 
-                        ops.add(
-                            TimelineOp(
-                                opId = opId,
-                                sceneIndex = sceneIndex,
-                                startNs = absStart,
-                                endNs = absStart + dur,
-                                zIndex = zCounter++,
-                                easing = easing,
-                                bounds = bounds,
-                                line = stmt.line,
-                                sourceSpan = stmt.lineSpan,
-                                positionSpan = cmd.position?.span ?: cmd.atKeywordSpan,
-                                hasExplicitPosition = cmd.position != null,
-                                payload = OpPayload.Counter(
-                                    fromValue = cmd.fromValue,
-                                    toValue = cmd.toValue,
-                                    label = cmd.label,
-                                    prefix = prefix,
-                                    suffix = suffix,
-                                    decimals = decimals,
-                                    colorArgb = color,
-                                    fontSize = fontSize
-                                )
+                        val counterOp = TimelineOp(
+                            opId = opId,
+                            sceneIndex = sceneIndex,
+                            startNs = absStart,
+                            endNs = absStart + dur,
+                            zIndex = zCounter++,
+                            easing = easing,
+                            bounds = bounds,
+                            line = stmt.line,
+                            sourceSpan = stmt.lineSpan,
+                            positionSpan = cmd.position?.span ?: cmd.atKeywordSpan,
+                            hasExplicitPosition = cmd.position != null,
+                            payload = OpPayload.Counter(
+                                fromValue = cmd.fromValue,
+                                toValue = cmd.toValue,
+                                label = cmd.label,
+                                prefix = prefix,
+                                suffix = suffix,
+                                decimals = decimals,
+                                colorArgb = color,
+                                fontSize = fontSize
                             )
                         )
+                        ops.add(counterOp)
+                        opsById[opId] = counterOp
                         val counterSfx = if (sfxProp == SfxKind.AUTO) SfxKind.TICK else sfxProp
                         if (counterSfx != SfxKind.NONE) {
                             sfxEvents.add(SfxEvent(absStart, counterSfx, (dur - 120_000_000L).coerceAtLeast(150_000_000L), gain = 0.65f))
@@ -405,31 +407,31 @@ object DslCompiler {
                         val easing = overrideSpec.easing ?: EasingType.fromDsl(cmd.props["ease"])
                         val sfxProp = overrideSpec.sfx ?: SfxKind.fromDsl(cmd.props["sfx"])
 
-                        ops.add(
-                            TimelineOp(
-                                opId = opId,
-                                sceneIndex = sceneIndex,
-                                startNs = absStart,
-                                endNs = absStart + dur,
-                                zIndex = zCounter++,
-                                easing = easing,
-                                bounds = bounds,
-                                line = stmt.line,
-                                sourceSpan = stmt.lineSpan,
-                                positionSpan = cmd.position?.span ?: cmd.atKeywordSpan,
-                                hasExplicitPosition = cmd.position != null,
-                                payload = OpPayload.Text(
-                                    content = cmd.content,
-                                    colorArgb = color,
-                                    highlightArgb = highlight,
-                                    fontSize = fontSize,
-                                    style = style,
-                                    alignCenter = alignCenter,
-                                    maxWidth = maxW,
-                                    hand = hand
-                                )
+                        val textOp = TimelineOp(
+                            opId = opId,
+                            sceneIndex = sceneIndex,
+                            startNs = absStart,
+                            endNs = absStart + dur,
+                            zIndex = zCounter++,
+                            easing = easing,
+                            bounds = bounds,
+                            line = stmt.line,
+                            sourceSpan = stmt.lineSpan,
+                            positionSpan = cmd.position?.span ?: cmd.atKeywordSpan,
+                            hasExplicitPosition = cmd.position != null,
+                            payload = OpPayload.Text(
+                                content = cmd.content,
+                                colorArgb = color,
+                                highlightArgb = highlight,
+                                fontSize = fontSize,
+                                style = style,
+                                alignCenter = alignCenter,
+                                maxWidth = maxW,
+                                hand = hand
                             )
                         )
+                        ops.add(textOp)
+                        opsById[opId] = textOp
                         val textSfx = when (sfxProp) {
                             SfxKind.AUTO -> when (style) {
                                 TextAnimStyle.POP -> SfxKind.POP
@@ -449,13 +451,77 @@ object DslCompiler {
                     }
                     is CommandAst.Callout -> {
                         val opId = stmt.idTag ?: "callout_${++opCounter}"
-                        val targetAnchor = resolveTargetAnchor(cmd.target, anchors, diagnostics, stmt.line)
-                        val offsetPair = parseSizePair(cmd.props["offset"]) ?: (0f to -140f)
-                        val toX = targetAnchor.cx
-                        val toY = targetAnchor.cy - (targetAnchor.height * 0.35f)
-                        val fromX = (toX + offsetPair.first * motionScale).coerceIn(120f, logicalW - 120f)
-                        val fromY = (toY + offsetPair.second * motionScale).coerceIn(80f, logicalH - 80f)
-                        val bounds = AnchorBounds(fromX, fromY, 260f, 80f)
+                        val targetBox = resolveTargetBox(
+                            ref = cmd.target,
+                            anchors = anchors,
+                            opsById = opsById,
+                            diagnostics = diagnostics,
+                            line = stmt.line,
+                            includeBarValueClearance = true
+                        )
+                        val targetRect = targetBox.rect
+                        val badgeW = (cmd.content.length * 18f + 46f).coerceAtLeast(90f)
+                        val badgeHalfW = badgeW * 0.5f
+                        val badgeHalfH = 28f
+                        val minX = (badgeHalfW + 24f).coerceAtMost(logicalW * 0.5f)
+                        val maxX = (logicalW - badgeHalfW - 24f).coerceAtLeast(minX)
+                        val minY = (badgeHalfH + 24f).coerceAtMost(logicalH * 0.5f)
+                        val maxY = (logicalH - badgeHalfH - 24f).coerceAtLeast(minY)
+
+                        val explicitOffset = parseSizePair(cmd.props["offset"])
+                        val badgeGap = 78f * motionScale.coerceAtLeast(0.55f)
+                        var fromX: Float
+                        var fromY: Float
+                        if (explicitOffset == null) {
+                            fromX = targetBox.aimX.coerceIn(minX, maxX)
+                            val aboveY = targetRect.top - badgeHalfH - badgeGap
+                            fromY = if (aboveY >= minY) {
+                                aboveY
+                            } else {
+                                (targetRect.bottom + badgeHalfH + badgeGap).coerceIn(minY, maxY)
+                            }
+                        } else {
+                            val ox = explicitOffset.first * motionScale
+                            val oy = explicitOffset.second * motionScale
+                            fromX = (targetBox.aimX + ox).coerceIn(minX, maxX)
+                            fromY = (targetBox.aimY + oy).coerceIn(minY, maxY)
+                            val safePadX = badgeHalfW + 28f
+                            val safePadY = badgeHalfH + 28f
+                            val overlapsTarget =
+                                fromX > targetRect.left - safePadX &&
+                                    fromX < targetRect.right + safePadX &&
+                                    fromY > targetRect.top - safePadY &&
+                                    fromY < targetRect.bottom + safePadY
+                            if (overlapsTarget) {
+                                val dirLen = kotlin.math.hypot(ox, oy)
+                                val (ux, uy) = if (dirLen > 1f) (ox / dirLen) to (oy / dirLen) else 0f to -1f
+                                val pushRect = VisualRect(
+                                    targetRect.left - badgeHalfW,
+                                    targetRect.top - badgeHalfH,
+                                    targetRect.right + badgeHalfW,
+                                    targetRect.bottom + badgeHalfH
+                                )
+                                val pushDist = rayRectExitDistance(targetBox.aimX, targetBox.aimY, ux, uy, pushRect, 28f)
+                                fromX = (targetBox.aimX + ux * pushDist).coerceIn(minX, maxX)
+                                fromY = (targetBox.aimY + uy * pushDist).coerceIn(minY, maxY)
+                            }
+                        }
+
+                        val dxToTarget = targetBox.aimX - fromX
+                        val dyToTarget = targetBox.aimY - fromY
+                        val distToTarget = kotlin.math.hypot(dxToTarget, dyToTarget)
+                        val (toX, toY) = if (distToTarget > 1f) {
+                            val ux = -dxToTarget / distToTarget
+                            val uy = -dyToTarget / distToTarget
+                            val targetPad = 10f
+                            val exitTarget = rayRectExitDistance(targetBox.aimX, targetBox.aimY, ux, uy, targetRect, targetPad)
+                                .coerceAtMost((distToTarget - (badgeHalfH + 26f)).coerceAtLeast(0f))
+                            (targetBox.aimX + ux * exitTarget) to (targetBox.aimY + uy * exitTarget)
+                        } else {
+                            targetBox.aimX to targetBox.aimY
+                        }
+
+                        val bounds = AnchorBounds(fromX, fromY, badgeW, 58f)
                         anchors[opId] = bounds
 
                         val dur = applyDurationConstraint(cmd.durationNs, minNs = 120_000_000L)
@@ -464,30 +530,30 @@ object DslCompiler {
                         val easing = overrideSpec.easing ?: EasingType.CUBIC_OUT
                         val sfxProp = overrideSpec.sfx ?: SfxKind.fromDsl(cmd.props["sfx"])
 
-                        ops.add(
-                            TimelineOp(
-                                opId = opId,
-                                sceneIndex = sceneIndex,
-                                startNs = absStart,
-                                endNs = absStart + dur,
-                                zIndex = zCounter++,
-                                easing = easing,
-                                bounds = bounds,
-                                line = stmt.line,
-                                sourceSpan = stmt.lineSpan,
-                                positionSpan = null,
-                                hasExplicitPosition = false,
-                                payload = OpPayload.Callout(
-                                    content = cmd.content,
-                                    fromX = fromX,
-                                    fromY = fromY,
-                                    toX = toX,
-                                    toY = toY,
-                                    colorArgb = color,
-                                    hand = hand
-                                )
+                        val calloutOp = TimelineOp(
+                            opId = opId,
+                            sceneIndex = sceneIndex,
+                            startNs = absStart,
+                            endNs = absStart + dur,
+                            zIndex = zCounter++,
+                            easing = easing,
+                            bounds = bounds,
+                            line = stmt.line,
+                            sourceSpan = stmt.lineSpan,
+                            positionSpan = null,
+                            hasExplicitPosition = false,
+                            payload = OpPayload.Callout(
+                                content = cmd.content,
+                                fromX = fromX,
+                                fromY = fromY,
+                                toX = toX,
+                                toY = toY,
+                                colorArgb = color,
+                                hand = hand
                             )
                         )
+                        ops.add(calloutOp)
+                        opsById[opId] = calloutOp
                         val calloutSfx = if (sfxProp == SfxKind.AUTO) SfxKind.WHOOSH else sfxProp
                         if (calloutSfx != SfxKind.NONE) {
                             sfxEvents.add(SfxEvent(absStart, calloutSfx, dur.coerceAtMost(420_000_000L), gain = 0.75f))
@@ -497,9 +563,15 @@ object DslCompiler {
                     }
                     is CommandAst.Connect -> {
                         val opId = stmt.idTag ?: "conn_${++opCounter}"
-                        val a = resolveTargetAnchor(cmd.fromTarget, anchors, diagnostics, stmt.line)
-                        val b = resolveTargetAnchor(cmd.toTarget, anchors, diagnostics, stmt.line)
-                        val bounds = AnchorBounds((a.cx + b.cx) / 2f, (a.cy + b.cy) / 2f, kotlin.math.abs(b.cx - a.cx), kotlin.math.abs(b.cy - a.cy))
+                        val boxA = resolveTargetBox(cmd.fromTarget, anchors, opsById, diagnostics, stmt.line)
+                        val boxB = resolveTargetBox(cmd.toTarget, anchors, opsById, diagnostics, stmt.line)
+                        val endpoints = clipConnectEndpoints(boxA, boxB, pad = 14f)
+                        val bounds = AnchorBounds(
+                            cx = (endpoints.fromX + endpoints.toX) * 0.5f,
+                            cy = (endpoints.fromY + endpoints.toY) * 0.5f,
+                            width = kotlin.math.abs(endpoints.toX - endpoints.fromX).coerceAtLeast(40f),
+                            height = kotlin.math.abs(endpoints.toY - endpoints.fromY).coerceAtLeast(40f)
+                        )
                         val dur = applyDurationConstraint(cmd.durationNs, minNs = 120_000_000L)
                         val color = overrideSpec.colorArgb ?: parseColorOrDefault(cmd.props["color"], theme.inkArgb)
                         val curved = cmd.props["style"]?.lowercase() != "straight"
@@ -522,10 +594,10 @@ object DslCompiler {
                                 positionSpan = null,
                                 hasExplicitPosition = false,
                                 payload = OpPayload.Connect(
-                                    fromX = a.cx,
-                                    fromY = a.cy,
-                                    toX = b.cx,
-                                    toY = b.cy,
+                                    fromX = endpoints.fromX,
+                                    fromY = endpoints.fromY,
+                                    toX = endpoints.toX,
+                                    toY = endpoints.toY,
                                     colorArgb = color,
                                     curved = curved,
                                     dashed = dashed,
@@ -691,9 +763,10 @@ object DslCompiler {
         val span = op.sourceSpan
         if (span.startOffset !in 0..script.length || span.endOffset !in span.startOffset..script.length) return script
         val lineText = script.substring(span.startOffset, span.endOffset)
-        val regex = Regex("\\b${Regex.escape(propName)}:(?:\"[^\"]*\"|\\([^)]*\\)|\\S+)", RegexOption.IGNORE_CASE)
+        val regex = Regex("\\b${Regex.escape(propName)}:(?:\"(?:[^\"\\\\]|\\\\.)*\"|\\([^)]*\\)|\\S+)", RegexOption.IGNORE_CASE)
+        val escapedReplacement = Regex.escapeReplacement("$propName:$propValue")
         val updatedLine = if (regex.containsMatchIn(lineText)) {
-            regex.replaceFirst(lineText, "$propName:$propValue")
+            regex.replaceFirst(lineText, escapedReplacement)
         } else {
             "$lineText $propName:$propValue"
         }
@@ -705,7 +778,12 @@ object DslCompiler {
         val span = op.sourceSpan
         if (span.startOffset !in 0..script.length || span.endOffset !in span.startOffset..script.length) return script
         val lineText = script.substring(span.startOffset, span.endOffset)
-        val formatted = String.format(java.util.Locale.US, "%.1fs", durationSec.coerceIn(0.2f, 10f))
+        val clamped = durationSec.coerceIn(0.15f, 20f)
+        val formatted = if (kotlin.math.abs(clamped * 10f - (clamped * 10f).roundToInt()) < 0.01f) {
+            String.format(java.util.Locale.US, "%.1fs", clamped)
+        } else {
+            String.format(java.util.Locale.US, "%.2fs", clamped)
+        }
         val regex = Regex("\\bin\\s+\\d+(?:\\.\\d+)?(?:ms|s)\\b", RegexOption.IGNORE_CASE)
         val updatedLine = if (regex.containsMatchIn(lineText)) {
             regex.replaceFirst(lineText, "in $formatted")
@@ -726,6 +804,19 @@ object DslCompiler {
         else if (start > 0 && script[start - 1] == '\n') start--
         return script.substring(0, start) + script.substring(end)
     }
+
+    private data class EndpointPair(
+        val fromX: Float,
+        val fromY: Float,
+        val toX: Float,
+        val toY: Float
+    )
+
+    private data class ResolvedTargetBox(
+        val rect: VisualRect,
+        val aimX: Float,
+        val aimY: Float
+    )
 
     private fun resolveTargetAnchor(
         ref: TargetRef,
@@ -754,60 +845,181 @@ object DslCompiler {
         return base
     }
 
+    private fun resolveTargetBox(
+        ref: TargetRef,
+        anchors: Map<String, AnchorBounds>,
+        opsById: Map<String, TimelineOp>,
+        diagnostics: MutableList<Diagnostic>,
+        line: Int,
+        includeBarValueClearance: Boolean = false
+    ): ResolvedTargetBox {
+        val base = anchors[ref.id]
+        if (base == null) {
+            resolveTargetAnchor(ref, anchors, diagnostics, line)
+            return ResolvedTargetBox(VisualRect(900f, 480f, 1020f, 600f), 960f, 540f)
+        }
+        val targetOp = opsById[ref.id]
+        val subIdx = ref.index
+        if (subIdx != null && base.subAnchors.isNotEmpty()) {
+            val sub = base.subAnchors.getOrElse(subIdx.coerceIn(0, base.subAnchors.lastIndex)) { base }
+            val chartKind = (targetOp?.payload as? OpPayload.Chart)?.kind
+            val barValueClearance = if (includeBarValueClearance && chartKind == ChartKind.BAR) 30f else 0f
+            val rect = VisualRect(
+                left = sub.cx - sub.width * 0.5f,
+                top = sub.cy - sub.height * 0.5f - barValueClearance,
+                right = sub.cx + sub.width * 0.5f,
+                bottom = sub.cy + sub.height * 0.5f
+            )
+            return ResolvedTargetBox(rect, sub.cx, sub.cy)
+        }
+        val visual = targetOp?.let { computeVisualRect(it, includeCaption = true) }
+            ?: VisualRect(
+                left = base.cx - base.width * 0.5f,
+                top = base.cy - base.height * 0.5f,
+                right = base.cx + base.width * 0.5f,
+                bottom = base.cy + base.height * 0.5f
+            )
+        return ResolvedTargetBox(visual, visual.centerX, visual.centerY)
+    }
+
+    private fun rayRectExitDistance(
+        ox: Float,
+        oy: Float,
+        ux: Float,
+        uy: Float,
+        rect: VisualRect,
+        pad: Float
+    ): Float {
+        val l = rect.left - pad
+        val r = rect.right + pad
+        val t = rect.top - pad
+        val b = rect.bottom + pad
+        val tx = when {
+            ux > 1e-5f -> ((r - ox) / ux).coerceAtLeast(0f)
+            ux < -1e-5f -> ((l - ox) / ux).coerceAtLeast(0f)
+            else -> Float.POSITIVE_INFINITY
+        }
+        val ty = when {
+            uy > 1e-5f -> ((b - oy) / uy).coerceAtLeast(0f)
+            uy < -1e-5f -> ((t - oy) / uy).coerceAtLeast(0f)
+            else -> Float.POSITIVE_INFINITY
+        }
+        return minOf(tx, ty)
+    }
+
+    private fun clipConnectEndpoints(
+        fromBox: ResolvedTargetBox,
+        toBox: ResolvedTargetBox,
+        pad: Float
+    ): EndpointPair {
+        val dx = toBox.aimX - fromBox.aimX
+        val dy = toBox.aimY - fromBox.aimY
+        val dist = kotlin.math.hypot(dx, dy)
+        if (dist <= 1f) {
+            return EndpointPair(fromBox.aimX, fromBox.aimY, toBox.aimX, toBox.aimY)
+        }
+        val ux = dx / dist
+        val uy = dy / dist
+        val rawExitA = rayRectExitDistance(fromBox.aimX, fromBox.aimY, ux, uy, fromBox.rect, pad)
+        val rawExitB = rayRectExitDistance(toBox.aimX, toBox.aimY, -ux, -uy, toBox.rect, pad)
+        val minShaft = 24f
+        val (exitA, exitB) = if (rawExitA + rawExitB <= dist - minShaft) {
+            rawExitA to rawExitB
+        } else {
+            val available = (dist - minShaft).coerceAtLeast(0f)
+            val sum = (rawExitA + rawExitB).coerceAtLeast(1f)
+            (rawExitA * (available / sum)) to (rawExitB * (available / sum))
+        }
+        return EndpointPair(
+            fromX = fromBox.aimX + ux * exitA,
+            fromY = fromBox.aimY + uy * exitA,
+            toX = toBox.aimX - ux * exitB,
+            toY = toBox.aimY - uy * exitB
+        )
+    }
+
     private fun computeChartSubAnchors(
         kind: ChartKind,
         entries: List<ChartEntry>,
         cx: Float,
         cy: Float,
         w: Float,
-        h: Float
+        h: Float,
+        hasTitle: Boolean = false
     ): List<AnchorBounds> {
         if (entries.isEmpty()) return emptyList()
         val maxVal = (entries.maxOfOrNull { it.value } ?: 1f).coerceAtLeast(0.001f)
         val left = cx - w / 2f
+        val titleReserve = if (hasTitle) 46f else 0f
+        val top = cy - h / 2f + titleReserve
+        val effectiveH = (h - titleReserve).coerceAtLeast(120f)
         val bottom = cy + h / 2f
-        val top = cy - h / 2f
 
         return when (kind) {
-            ChartKind.BAR, ChartKind.LINE, ChartKind.AREA -> {
+            ChartKind.BAR -> {
+                val baseY = bottom - effectiveH * 0.14f
+                val chartH = effectiveH * 0.74f
                 val step = w / entries.size
+                val barW = step * 0.56f
                 entries.mapIndexed { i, e ->
                     val ratio = (e.value / maxVal).coerceIn(0f, 1f)
-                    val barH = (h * 0.78f) * ratio
+                    val fullH = chartH * ratio
                     val barCx = left + step * i + step / 2f
-                    val barTopY = bottom - (h * 0.12f) - barH
-                    AnchorBounds(barCx, barTopY + barH / 2f, step * 0.65f, barH)
+                    val barTopY = baseY - fullH
+                    AnchorBounds(barCx, barTopY + fullH / 2f, barW, fullH.coerceAtLeast(8f))
+                }
+            }
+            ChartKind.LINE, ChartKind.AREA -> {
+                val baseY = bottom - effectiveH * 0.14f
+                val chartH = effectiveH * 0.72f
+                val step = w / (entries.size - 1).coerceAtLeast(1)
+                entries.mapIndexed { i, e ->
+                    val ratio = (e.value / maxVal).coerceIn(0f, 1f)
+                    val px = left + step * i
+                    val py = baseY - ratio * chartH
+                    AnchorBounds(px, py, 22f, 22f)
                 }
             }
             ChartKind.HBAR -> {
-                val step = (h * 0.85f) / entries.size
+                val labelW = w * 0.24f
+                val maxBarW = w * 0.64f
+                val step = (effectiveH * 0.86f) / entries.size
+                val barH = step * 0.55f
                 entries.mapIndexed { i, e ->
                     val ratio = (e.value / maxVal).coerceIn(0f, 1f)
-                    val barW = (w * 0.65f) * ratio
-                    val barCy = top + (h * 0.1f) + step * i + step / 2f
-                    AnchorBounds(left + (w * 0.25f) + barW, barCy, barW, step * 0.6f)
+                    val bw = maxBarW * ratio
+                    val by = top + effectiveH * 0.08f + step * i + (step - barH) / 2f
+                    AnchorBounds(left + labelW + bw / 2f, by + barH / 2f, bw.coerceAtLeast(8f), barH)
                 }
             }
             ChartKind.DONUT, ChartKind.PIE -> {
                 val total = entries.sumOf { it.value.toDouble() }.toFloat().coerceAtLeast(0.001f)
-                val r = minOf(w, h) * 0.34f
+                val cols = entries.size.coerceIn(1, 3)
+                val legendRows = kotlin.math.ceil(entries.size / cols.toFloat()).toInt().coerceAtLeast(1)
+                val legendSpace = legendRows * 34f + 22f
+                val pieCenterY = top + (effectiveH - legendSpace) * 0.5f
+                val radius = minOf(w, (effectiveH - legendSpace).coerceAtLeast(80f)) * 0.40f
+                val anchorR = if (kind == ChartKind.DONUT) radius else radius * 0.68f
+                val boxDim = (radius * 0.36f).coerceAtLeast(36f)
                 var angleDeg = -90f
                 entries.map { e ->
                     val sweep = (e.value / total) * 360f
                     val midRad = Math.toRadians((angleDeg + sweep / 2f).toDouble())
                     angleDeg += sweep
                     AnchorBounds(
-                        cx + (kotlin.math.cos(midRad) * r).toFloat(),
-                        cy + (kotlin.math.sin(midRad) * r).toFloat(),
-                        48f,
-                        48f
+                        cx + (kotlin.math.cos(midRad) * anchorR).toFloat(),
+                        pieCenterY + (kotlin.math.sin(midRad) * anchorR).toFloat(),
+                        boxDim,
+                        boxDim
                     )
                 }
             }
             ChartKind.TABLE -> {
-                val rowH = h / (entries.size + 1)
+                val totalRows = entries.size + 1
+                val rowH = effectiveH / totalRows
                 entries.mapIndexed { i, _ ->
-                    AnchorBounds(cx, top + rowH * (i + 1.5f), w * 0.9f, rowH)
+                    val ry = top + (i + 1) * rowH
+                    AnchorBounds(cx, ry + rowH / 2f, w * 0.9f, rowH)
                 }
             }
         }
@@ -894,6 +1106,8 @@ object DslCompiler {
     ) {
         val width: Float get() = (right - left).coerceAtLeast(0f)
         val height: Float get() = (bottom - top).coerceAtLeast(0f)
+        val centerX: Float get() = (left + right) * 0.5f
+        val centerY: Float get() = (top + bottom) * 0.5f
         val area: Float get() = width * height
     }
 

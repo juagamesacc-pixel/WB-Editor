@@ -247,7 +247,11 @@ object DslLexer {
                                 val lex = source.substring(start, pos)
                                 tokens.add(Token(TokenKind.DURATION, lex, lineNum, colStart, pos - lineStartOffset + 1, start, pos))
                             }
-                            pos < rawEnd && source[pos] == 's' && (pos + 1 >= rawEnd || !isIdentChar(source[pos + 1])) -> {
+                            pos < rawEnd && source[pos] == 's' && (
+                                pos + 1 >= rawEnd ||
+                                    !isIdentChar(source[pos + 1]) ||
+                                    (source[pos + 1] == '-' && pos + 2 < rawEnd && source[pos + 2].isDigit())
+                                ) -> {
                                 pos++
                                 val lex = source.substring(start, pos)
                                 tokens.add(Token(TokenKind.DURATION, lex, lineNum, colStart, pos - lineStartOffset + 1, start, pos))

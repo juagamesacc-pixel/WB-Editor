@@ -365,4 +365,93 @@ class DslCompilerTest {
         assertTrue(badges.contains("move:0.5..1.5"))
         assertTrue(badges.contains("zoom:0.8..1.3"))
     }
+
+    @Test
+    fun `area and line chart sub-anchors match endpoint dots and callout arrow stays outside items`() {
+        val script = """
+            @canvas 1920x1080
+            @fps 30
+            @theme dark_slate
+            @scene infra | bg:#0F172A
+              #id:trend chart area [W1:68, W2:42, W3:21, W4:11] at (600, 560) size:(780, 480) color:#38BDF8 in 1.5s
+              callout "84% Faster" to trend.item[3] color:#FB7185 in 0.6s
+        """.trimIndent()
+
+        val timeline = DslCompiler.compile(script)
+        val trend = timeline.ops.first { it.opId == "trend" }
+        assertEquals(4, trend.bounds.subAnchors.size)
+
+        // First dot is on the chart's left edge (600 - 390 = 210), fourth dot is on the right edge (600 + 390 = 990)
+        assertEquals(210f, trend.bounds.subAnchors[0].cx, 0.5f)
+        assertEquals(990f, trend.bounds.subAnchors[3].cx, 0.5f)
+
+        val callout = timeline.ops.first { it.payload is OpPayload.Callout }.payload as OpPayload.Callout
+        val w4 = trend.bounds.subAnchors[3]
+        // Arrow points straight at W4's X coordinate (990f), not between W3 and W4
+        assertEquals(w4.cx, callout.toX, 0.5f)
+        // Arrow head stops cleanly above W4 dot without overlapping it
+        assertTrue("Expected callout.toY (${callout.toY}) < w4 top (${w4.cy - w4.height * 0.5f})", callout.toY < w4.cy - w4.height * 0.5f)
+        // Callout badge sits cleanly above the arrow tip
+        assertTrue("Expected callout.fromY (${callout.fromY}) < callout.toY (${callout.toY})", callout.fromY + 28f < callout.toY)
+    }
+
+    @Test
+    fun `connect arrow tail and head clip outside from and to item bounds without overlapping`() {
+        val script = """
+            @canvas 1920x1080
+            @scene s1
+              #id:hero draw icon:rocket "Launch" at (400, 560) scale:1.4 in 1.0s
+              #id:bars chart bar [Jul:20, Aug:45, Sep:82] at (1240, 560) size:(780, 480) in 1.0s
+              connect hero to bars color:#475569 in 0.5s
+        """.trimIndent()
+
+        val timeline = DslCompiler.compile(script)
+        val hero = timeline.ops.first { it.opId == "hero" }
+        val bars = timeline.ops.first { it.opId == "bars" }
+        val conn = timeline.ops.first { it.payload is OpPayload.Connect }.payload as OpPayload.Connect
+
+        val heroRight = hero.bounds.cx + hero.bounds.width * 0.5f
+        val barsLeft = bars.bounds.cx - bars.bounds.width * 0.5f
+        assertTrue("Expected tail (${conn.fromX}) strictly right of hero ($heroRight)", conn.fromX > heroRight)
+        assertTrue("Expected head (${conn.toX}) strictly left of bars ($barsLeft)", conn.toX < barsLeft)
+        assertTrue("Expected positive arrow shaft length", conn.toX > conn.fromX)
+    }
+
+    @Test
+    fun `override supports in key with both dot-dot and hyphen min-max ranges`() {
+        val script = """
+            @canvas 1920x1080
+            @scene s1
+              draw icon:rocket at (400, 500) in 0.4s
+              text "Long" at (960, 200) in 5.0s
+
+            override icon_scale:0.5..2.0 move:0.5..1.5 zoom:0.7..2.2 in:1-3
+        """.trimIndent()
+
+        val timeline = DslCompiler.compile(script)
+        assertTrue("Expected zero diagnostics, got ${timeline.diagnostics}", timeline.diagnostics.isEmpty())
+        val durConstraint = timeline.overrideSpec.durationSec
+        assertNotNull(durConstraint)
+        assertEquals(1.0f, durConstraint?.min ?: 0f, 0.001f)
+        assertEquals(3.0f, durConstraint?.max ?: 0f, 0.001f)
+
+        val iconOp = timeline.ops.first { it.payload is OpPayload.DrawSvg }
+        val textOp = timeline.ops.first { it.payload is OpPayload.Text }
+        assertEquals(1_000_000_000L, iconOp.endNs - iconOp.startNs)
+        assertEquals(3_000_000_000L, textOp.endNs - textOp.startNs)
+
+        val parsedHyphen = OverrideScriptHelper.parseOverrideOnly("override in:0.5s-2.5s speed:0.8-2.0x")
+        assertTrue("Expected zero diagnostics for hyphen range, got ${parsedHyphen.diagnostics}", parsedHyphen.diagnostics.isEmpty())
+        assertEquals(0.5f, parsedHyphen.spec.durationSec?.min ?: 0f, 0.001f)
+        assertEquals(2.5f, parsedHyphen.spec.durationSec?.max ?: 0f, 0.001f)
+        assertEquals(0.8f, parsedHyphen.spec.speed?.min ?: 0f, 0.001f)
+        assertEquals(2.0f, parsedHyphen.spec.speed?.max ?: 0f, 0.001f)
+
+        val parsedMinMax = OverrideScriptHelper.parseOverrideOnly("override in_min:0.4s in_max:2.2s")
+        assertTrue("Expected zero diagnostics for in_min/in_max, got ${parsedMinMax.diagnostics}", parsedMinMax.diagnostics.isEmpty())
+        assertEquals(0.4f, parsedMinMax.spec.durationSec?.min ?: 0f, 0.001f)
+        assertEquals(2.2f, parsedMinMax.spec.durationSec?.max ?: 0f, 0.001f)
+    }
 }
+
+

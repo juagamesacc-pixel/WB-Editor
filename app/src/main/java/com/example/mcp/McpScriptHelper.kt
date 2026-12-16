@@ -1,8 +1,10 @@
 package com.example.mcp
 
 import com.example.dsl.DslCompiler
+import com.example.dsl.OpPayload
 import com.example.dsl.TimelineOp
 import java.util.Locale
+import kotlin.math.roundToInt
 
 data class ParsedSceneBlock(
     val index: Int,
@@ -386,22 +388,7 @@ object McpScriptHelper {
             }
             "chart" -> {
                 val chartKind = (args.str("chartKind") ?: args.str("chartType") ?: "bar").lowercase(Locale.US)
-                val entriesList = args.listVal("entries") ?: args.listVal("data")
-                val entriesText = if (entriesList != null) {
-                    entriesList.mapNotNull { item ->
-                        when (item) {
-                            is Map<*, *> -> {
-                                val lbl = item["label"]?.toString()?.ifBlank { "Item" } ?: "Item"
-                                val v = (item["value"] as? Number)?.toFloat() ?: 0f
-                                "$lbl:$v"
-                            }
-                            is String -> item
-                            else -> null
-                        }
-                    }.joinToString(", ")
-                } else {
-                    args.str("entries") ?: args.str("data") ?: "A:25, B:55, C:85"
-                }
+                val entriesText = formatChartEntries(args) ?: "A:25, B:55, C:85"
                 val sb = StringBuilder("$timing${idPrefix}chart $chartKind [$entriesText]")
                 args.rawStr("title")?.takeIf { it.isNotBlank() }?.let { sb.append(" title:\"${escapeQuotes(it)}\"") }
                 pos?.let { sb.append(" $it") }
@@ -489,65 +476,342 @@ object McpScriptHelper {
         args: Map<String, Any?>
     ): String {
         var current = script
-        val newX = args.floatVal("x")
-        val newY = args.floatVal("y")
-        if (newX != null && newY != null) {
-            current = DslCompiler.patchPositionInScript(current, op, newX, newY)
-        }
-        val recompile = { s: String ->
+        fun recompile(s: String): TimelineOp =
             DslCompiler.compile(s).ops.firstOrNull { it.opId == op.opId } ?: op
-        }
-        args.floatVal("durationSec")?.let { dur ->
-            val freshOp = recompile(current)
-            current = DslCompiler.patchDurationInScript(current, freshOp, dur)
-        }
-        args.str("color")?.let { col ->
-            val freshOp = recompile(current)
-            current = DslCompiler.patchPropertyInScript(current, freshOp, "color", ensureHashColor(col))
-        }
-        args.str("accent")?.let { acc ->
-            val freshOp = recompile(current)
-            current = DslCompiler.patchPropertyInScript(current, freshOp, "accent", ensureHashColor(acc))
-        }
-        args.floatVal("scale")?.let { sc ->
-            val freshOp = recompile(current)
-            current = DslCompiler.patchPropertyInScript(current, freshOp, "scale", String.format(Locale.US, "%.2f", sc.coerceIn(0.2f, 5f)))
-        }
-        args.intVal("size")?.let { sz ->
-            val freshOp = recompile(current)
-            current = DslCompiler.patchPropertyInScript(current, freshOp, "size", sz.toString())
-        }
-        args.str("hand")?.let { h ->
-            val freshOp = recompile(current)
-            current = DslCompiler.patchPropertyInScript(current, freshOp, "hand", h.trim())
-        }
-        args.str("style")?.let { st ->
-            val freshOp = recompile(current)
-            current = DslCompiler.patchPropertyInScript(current, freshOp, "style", st.trim())
-        }
-        args.str("ease")?.let { ea ->
-            val freshOp = recompile(current)
-            current = DslCompiler.patchPropertyInScript(current, freshOp, "ease", ea.trim())
-        }
-        args.str("sfx")?.let { sfx ->
-            val freshOp = recompile(current)
-            current = DslCompiler.patchPropertyInScript(current, freshOp, "sfx", sfx.trim())
-        }
-        val newText = args.rawStr("text") ?: args.rawStr("content")
-        if (newText != null) {
+
+        fun patchSpan(transform: (String) -> String) {
             val freshOp = recompile(current)
             val span = freshOp.sourceSpan
             if (span.startOffset in 0..current.length && span.endOffset in span.startOffset..current.length) {
                 val line = current.substring(span.startOffset, span.endOffset)
-                val quoted = Regex("\"([^\"\\\\]|\\\\.)*\"")
-                if (quoted.containsMatchIn(line)) {
-                    val replacedLine = quoted.replaceFirst(line, Regex.escapeReplacement("\"${escapeQuotes(newText)}\""))
-                    current = current.substring(0, span.startOffset) + replacedLine + current.substring(span.endOffset)
+                val updated = transform(line)
+                if (updated != line) {
+                    current = current.substring(0, span.startOffset) + updated + current.substring(span.endOffset)
                 }
             }
         }
+
+        // 1. Timing prefix (e.g. "+0.3s", "@1.5s", "->", or "sequential"/"none" to clear)
+        args.str("timing")?.let { rawTiming ->
+            patchSpan { line ->
+                val stripped = line.replace(Regex("^(?:->|[+@]\\d+(?:\\.\\d+)?(?:ms|s))\\s*"), "")
+                val t = rawTiming.trim()
+                if (t.isEmpty() || t.equals("sequential", true) || t.equals("none", true)) {
+                    stripped
+                } else {
+                    "$t $stripped"
+                }
+            }
+        }
+
+        // 2. Position (x, y) — supports partial x or y, and maps camera to pan:(x, y)
+        val reqX = args.floatVal("x")
+        val reqY = args.floatVal("y")
+        if (reqX != null || reqY != null) {
+            val freshOp = recompile(current)
+            if (freshOp.payload is OpPayload.Camera) {
+                val nx = (reqX ?: freshOp.bounds.cx).roundToInt()
+                val ny = (reqY ?: freshOp.bounds.cy).roundToInt()
+                patchSpan { line ->
+                    val panRegex = Regex("\\bpan:\\([^)]*\\)", RegexOption.IGNORE_CASE)
+                    val targetRegex = Regex("\\bto\\s+[A-Za-z0-9_.-]+(?:\\.[A-Za-z0-9_.-]+(?:\\[\\d+\\])?)?", RegexOption.IGNORE_CASE)
+                    when {
+                        panRegex.containsMatchIn(line) -> panRegex.replaceFirst(line, "pan:($nx, $ny)")
+                        targetRegex.containsMatchIn(line) -> targetRegex.replaceFirst(line, "pan:($nx, $ny)")
+                        else -> insertBeforeInClause(line, "pan:($nx, $ny)")
+                    }
+                }
+            } else if (freshOp.payload !is OpPayload.Callout &&
+                freshOp.payload !is OpPayload.Connect &&
+                freshOp.payload !is OpPayload.Erase
+            ) {
+                val nx = reqX ?: freshOp.bounds.cx
+                val ny = reqY ?: freshOp.bounds.cy
+                current = DslCompiler.patchPositionInScript(current, freshOp, nx, ny)
+            }
+        }
+
+        // 3. Asset / structural updates
+        val currentPayload = recompile(current).payload
+        if (currentPayload is OpPayload.DrawSvg || currentPayload is OpPayload.DrawImage) {
+            val newAssetToken = when {
+                args.str("icon") != null -> "icon:${args.str("icon")!!.trim()}"
+                args.str("shape") != null -> "shape:${args.str("shape")!!.trim()}"
+                args.str("svg") != null -> "svg:\"${escapeQuotes(args.str("svg")!!.trim())}\""
+                args.str("image") != null -> "img:\"${escapeQuotes(args.str("image")!!.trim())}\""
+                else -> null
+            }
+            if (newAssetToken != null) {
+                patchSpan { line ->
+                    val regex = Regex("\\bdraw\\s+(?:icon|svg|shape|img|image|photo):(?:\"(?:[^\"\\\\]|\\\\.)*\"|\\S+)", RegexOption.IGNORE_CASE)
+                    regex.replaceFirst(line, Regex.escapeReplacement("draw $newAssetToken"))
+                }
+            }
+        }
+
+        if (currentPayload is OpPayload.Chart) {
+            (args.str("chartKind") ?: args.str("chartType"))?.let { ck ->
+                patchSpan { line ->
+                    Regex("\\bchart\\s+\\S+", RegexOption.IGNORE_CASE)
+                        .replaceFirst(line, Regex.escapeReplacement("chart ${ck.trim().lowercase(Locale.US)}"))
+                }
+            }
+            formatChartEntries(args)?.let { entriesText ->
+                patchSpan { line ->
+                    Regex("\\[[^\\]]*\\]")
+                        .replaceFirst(line, Regex.escapeReplacement("[$entriesText]"))
+                }
+            }
+        }
+
+        if (currentPayload is OpPayload.Counter) {
+            val newFrom = args.floatVal("from")
+            val newTo = args.floatVal("to")
+            if (newFrom != null || newTo != null) {
+                val f = newFrom ?: currentPayload.fromValue
+                val t = newTo ?: currentPayload.toValue
+                patchSpan { line ->
+                    val regex = Regex("\\bcounter\\s+[-+]?\\d+(?:\\.\\d+)?(?:\\s+to\\s+[-+]?\\d+(?:\\.\\d+)?)?", RegexOption.IGNORE_CASE)
+                    regex.replaceFirst(line, "counter ${fmtNum(f)} to ${fmtNum(t)}")
+                }
+            }
+        }
+
+        args.str("target")?.let { rawTarget ->
+            val t = rawTarget.trim()
+            if (t.isNotEmpty()) {
+                when (recompile(current).payload) {
+                    is OpPayload.Callout -> patchSpan { line ->
+                        Regex("\\bto\\s+[A-Za-z0-9_.-]+(?:\\.[A-Za-z0-9_.-]+(?:\\[\\d+\\])?)?", RegexOption.IGNORE_CASE)
+                            .replaceFirst(line, Regex.escapeReplacement("to $t"))
+                    }
+                    is OpPayload.Erase -> patchSpan { line ->
+                        Regex("\\berase\\s+(?:all|[A-Za-z0-9_.-]+(?:\\.[A-Za-z0-9_.-]+(?:\\[\\d+\\])?)?)", RegexOption.IGNORE_CASE)
+                            .replaceFirst(line, Regex.escapeReplacement("erase $t"))
+                    }
+                    is OpPayload.Camera -> patchSpan { line ->
+                        val targetRegex = Regex("\\bto\\s+[A-Za-z0-9_.-]+(?:\\.[A-Za-z0-9_.-]+(?:\\[\\d+\\])?)?", RegexOption.IGNORE_CASE)
+                        val panRegex = Regex("\\bpan:\\([^)]*\\)", RegexOption.IGNORE_CASE)
+                        when {
+                            targetRegex.containsMatchIn(line) -> targetRegex.replaceFirst(line, Regex.escapeReplacement("to $t"))
+                            panRegex.containsMatchIn(line) -> panRegex.replaceFirst(line, Regex.escapeReplacement("to $t"))
+                            else -> insertBeforeInClause(line, "to $t")
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+        }
+
+        val newFromT = args.str("fromTarget")
+        val newToT = args.str("toTarget")
+        if ((newFromT != null || newToT != null) && recompile(current).payload is OpPayload.Connect) {
+            patchSpan { line ->
+                val regex = Regex("\\bconnect\\s+(\\S+)\\s+to\\s+(\\S+)", RegexOption.IGNORE_CASE)
+                val match = regex.find(line)
+                if (match != null) {
+                    val f = newFromT?.trim()?.takeIf { it.isNotEmpty() } ?: match.groupValues[1]
+                    val t = newToT?.trim()?.takeIf { it.isNotEmpty() } ?: match.groupValues[2]
+                    regex.replaceFirst(line, Regex.escapeReplacement("connect $f to $t"))
+                } else {
+                    line
+                }
+            }
+        }
+
+        // 4. Text / caption / label update (safe across draw svg:"..." and counter prefix/suffix)
+        val newText = args.rawStr("text") ?: args.rawStr("content") ?: args.rawStr("label")
+        if (newText != null) {
+            val escapedQuoted = "\"${escapeQuotes(newText)}\""
+            when (recompile(current).payload) {
+                is OpPayload.Text -> patchSpan { line ->
+                    val r = Regex("(\\btext\\s+)\"(?:[^\"\\\\]|\\\\.)*\"", RegexOption.IGNORE_CASE)
+                    val m = r.find(line)
+                    if (m != null) {
+                        line.substring(0, m.range.first) + m.groupValues[1] + escapedQuoted + line.substring(m.range.last + 1)
+                    } else line
+                }
+                is OpPayload.Callout -> patchSpan { line ->
+                    val r = Regex("(\\bcallout\\s+)\"(?:[^\"\\\\]|\\\\.)*\"", RegexOption.IGNORE_CASE)
+                    val m = r.find(line)
+                    if (m != null) {
+                        line.substring(0, m.range.first) + m.groupValues[1] + escapedQuoted + line.substring(m.range.last + 1)
+                    } else line
+                }
+                is OpPayload.DrawSvg, is OpPayload.DrawImage -> patchSpan { line ->
+                    val r = Regex("(\\bdraw\\s+(?:icon|svg|shape|img|image|photo):(?:\"(?:[^\"\\\\]|\\\\.)*\"|\\S+))(\\s+\"(?:[^\"\\\\]|\\\\.)*\")?", RegexOption.IGNORE_CASE)
+                    val m = r.find(line)
+                    if (m != null) {
+                        val replacement = if (newText.isEmpty()) m.groupValues[1] else "${m.groupValues[1]} $escapedQuoted"
+                        line.substring(0, m.range.first) + replacement + line.substring(m.range.last + 1)
+                    } else line
+                }
+                is OpPayload.Counter -> patchSpan { line ->
+                    val r = Regex("(\\bcounter\\s+[-+]?\\d+(?:\\.\\d+)?(?:\\s+to\\s+[-+]?\\d+(?:\\.\\d+)?)?)(\\s+\"(?:[^\"\\\\]|\\\\.)*\")?", RegexOption.IGNORE_CASE)
+                    val m = r.find(line)
+                    if (m != null) {
+                        val replacement = if (newText.isEmpty()) m.groupValues[1] else "${m.groupValues[1]} $escapedQuoted"
+                        line.substring(0, m.range.first) + replacement + line.substring(m.range.last + 1)
+                    } else line
+                }
+                else -> Unit
+            }
+        }
+
+        // 5. Duration & prop:value attributes
+        args.floatVal("durationSec")?.let { dur ->
+            current = DslCompiler.patchDurationInScript(current, recompile(current), dur)
+        }
+        args.str("color")?.let { col ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "color", ensureHashColor(col))
+        }
+        args.str("accent")?.let { acc ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "accent", ensureHashColor(acc))
+        }
+        args.str("bg")?.let { bg ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "bg", ensureHashColor(bg))
+        }
+        args.floatVal("scale")?.let { sc ->
+            current = DslCompiler.patchPropertyInScript(
+                current,
+                recompile(current),
+                "scale",
+                String.format(Locale.US, "%.2f", sc.coerceIn(0.2f, 5f))
+            )
+        }
+        args.intVal("size")?.let { sz ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "size", sz.toString())
+        }
+        val reqW = args.intVal("width")
+        val reqH = args.intVal("height")
+        if (reqW != null || reqH != null) {
+            val freshOp = recompile(current)
+            when (freshOp.payload) {
+                is OpPayload.Text -> if (reqW != null) {
+                    current = DslCompiler.patchPropertyInScript(current, freshOp, "width", reqW.coerceIn(120, 3600).toString())
+                }
+                is OpPayload.Chart -> {
+                    val w = (reqW ?: freshOp.bounds.width.roundToInt()).coerceIn(220, 1800)
+                    val h = (reqH ?: freshOp.bounds.height.roundToInt()).coerceIn(180, 1600)
+                    current = DslCompiler.patchPropertyInScript(current, freshOp, "size", "($w, $h)")
+                }
+                is OpPayload.DrawSvg, is OpPayload.DrawImage -> if (reqW != null && reqH != null) {
+                    current = DslCompiler.patchPropertyInScript(
+                        current,
+                        freshOp,
+                        "size",
+                        "(${reqW.coerceIn(48, 3600)}, ${reqH.coerceIn(48, 3600)})"
+                    )
+                }
+                else -> Unit
+            }
+        }
+        args.str("hand")?.let { h ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "hand", h.trim())
+        }
+        args.str("style")?.let { st ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "style", st.trim())
+        }
+        args.str("align")?.let { al ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "align", al.trim())
+        }
+        args.str("ease")?.let { ea ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "ease", ea.trim())
+        }
+        args.str("sfx")?.let { sfx ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "sfx", sfx.trim())
+        }
+        args.str("outline")?.let { ol ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "outline", ol.trim())
+        }
+        args.str("order")?.let { ord ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "order", ord.trim())
+        }
+        args.floatVal("stroke")?.let { st ->
+            current = DslCompiler.patchPropertyInScript(
+                current,
+                recompile(current),
+                "stroke",
+                String.format(Locale.US, "%.1f", st.coerceIn(1f, 32f))
+            )
+        }
+        args.floatVal("radius")?.let { rad ->
+            current = DslCompiler.patchPropertyInScript(
+                current,
+                recompile(current),
+                "radius",
+                rad.toInt().coerceIn(0, 80).toString()
+            )
+        }
+        args.boolVal("dashed")?.let { d ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "dashed", d.toString())
+        }
+        args.floatVal("zoom")?.let { z ->
+            current = DslCompiler.patchPropertyInScript(
+                current,
+                recompile(current),
+                "zoom",
+                String.format(Locale.US, "%.2f", z.coerceIn(0.4f, 4.0f))
+            )
+        }
+        args.intVal("decimals")?.let { dec ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "decimals", dec.coerceIn(0, 4).toString())
+        }
+        args.rawStr("prefix")?.let { p ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "prefix", "\"${escapeQuotes(p)}\"")
+        }
+        args.rawStr("suffix")?.let { s ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "suffix", "\"${escapeQuotes(s)}\"")
+        }
+        args.rawStr("title")?.let { t ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "title", "\"${escapeQuotes(t)}\"")
+        }
+        val reqOx = args.intVal("offsetX")
+        val reqOy = args.intVal("offsetY")
+        if ((reqOx != null || reqOy != null) && recompile(current).payload is OpPayload.Callout) {
+            val freshOp = recompile(current)
+            val span = freshOp.sourceSpan
+            val line = if (span.startOffset in 0..current.length && span.endOffset in span.startOffset..current.length) {
+                current.substring(span.startOffset, span.endOffset)
+            } else ""
+            val curOffsetMatch = Regex("\\boffset:\\(\\s*(-?\\d+)\\s*,\\s*(-?\\d+)\\s*\\)", RegexOption.IGNORE_CASE).find(line)
+            val ox = reqOx ?: curOffsetMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+            val oy = reqOy ?: curOffsetMatch?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
+            current = DslCompiler.patchPropertyInScript(current, freshOp, "offset", "($ox, $oy)")
+        }
+
         return current
     }
+
+    private fun formatChartEntries(args: Map<String, Any?>): String? {
+        val entriesList = args.listVal("entries") ?: args.listVal("data")
+        if (entriesList != null) {
+            return entriesList.mapNotNull { item ->
+                when (item) {
+                    is Map<*, *> -> {
+                        val lbl = item["label"]?.toString()?.ifBlank { "Item" } ?: "Item"
+                        val v = (item["value"] as? Number)?.toFloat() ?: 0f
+                        "$lbl:$v"
+                    }
+                    is String -> item
+                    else -> null
+                }
+            }.joinToString(", ")
+        }
+        return args.str("entries") ?: args.str("data")
+    }
+
+    private fun insertBeforeInClause(line: String, token: String): String {
+        val inMatch = Regex("\\s+in\\s+\\d+(?:\\.\\d+)?(?:ms|s)\\b", RegexOption.IGNORE_CASE).find(line)
+        return if (inMatch != null) {
+            line.substring(0, inMatch.range.first) + " $token" + line.substring(inMatch.range.first)
+        } else {
+            "$line $token"
+        }
+    }
+
+    private fun fmtNum(v: Float): String =
+        if (v % 1f == 0f) v.toInt().toString() else String.format(Locale.US, "%.2f", v).trimEnd('0').trimEnd('.')
 
     fun patchLines(
         script: String,

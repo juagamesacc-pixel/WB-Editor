@@ -177,6 +177,7 @@ object OverrideScriptHelper {
         "anim", "text_style", "style", "ease", "sfx", "outline",
         "speed", "speed_min", "speed_max",
         "duration", "duration_min", "duration_max", "dur", "dur_min", "dur_max",
+        "in", "in_min", "in_max",
         "move", "move_min", "move_max", "movement", "movement_min", "movement_max", "motion", "motion_min", "motion_max",
         "zoom", "zoom_min", "zoom_max"
     )
@@ -273,9 +274,9 @@ object OverrideScriptHelper {
                 "speed_min" -> parseNumberValue(value)?.let { speed = mergeNum(speed, NumericConstraint(min = it)) }
                 "speed_max" -> parseNumberValue(value)?.let { speed = mergeNum(speed, NumericConstraint(max = it)) }
 
-                "duration", "dur" -> durationSec = mergeNum(durationSec, parseDurationConstraintSec(value))
-                "duration_min", "dur_min" -> parseDurationValueSec(value)?.let { durationSec = mergeNum(durationSec, NumericConstraint(min = it)) }
-                "duration_max", "dur_max" -> parseDurationValueSec(value)?.let { durationSec = mergeNum(durationSec, NumericConstraint(max = it)) }
+                "duration", "dur", "in" -> durationSec = mergeNum(durationSec, parseDurationConstraintSec(value))
+                "duration_min", "dur_min", "in_min" -> parseDurationValueSec(value)?.let { durationSec = mergeNum(durationSec, NumericConstraint(min = it)) }
+                "duration_max", "dur_max", "in_max" -> parseDurationValueSec(value)?.let { durationSec = mergeNum(durationSec, NumericConstraint(max = it)) }
 
                 "move", "movement", "motion" -> movement = mergeNum(movement, parseNumericConstraint(value))
                 "move_min", "movement_min", "motion_min" -> parseNumberValue(value)?.let { movement = mergeNum(movement, NumericConstraint(min = it)) }
@@ -292,7 +293,7 @@ object OverrideScriptHelper {
                             colStart = 1,
                             colEnd = 12,
                             message = "Unknown override key '$rawKey'",
-                            hint = "Try: theme, bg, color, accent, font, hand, icon_scale, icon_size, font_size, size, speed, duration, move, zoom, anim, ease, sfx",
+                            hint = "Try: theme, bg, color, accent, font, hand, icon_scale, icon_size, font_size, size, speed, duration, in, move, zoom, anim, ease, sfx",
                             severity = DiagnosticSeverity.WARNING
                         )
                     )
@@ -326,13 +327,28 @@ object OverrideScriptHelper {
         )
     }
 
+    private fun findRangeSeparator(cleaned: String): Pair<Int, Int>? {
+        val dotsIdx = cleaned.indexOf("..")
+        if (dotsIdx >= 0) return dotsIdx to 2
+        for (i in 1 until cleaned.length) {
+            if (cleaned[i] == '-') {
+                val prev = cleaned[i - 1]
+                if (prev.isDigit() || prev in charArrayOf('s', 'S', 'x', 'X', '%')) {
+                    return i to 1
+                }
+            }
+        }
+        return null
+    }
+
     fun parseNumericConstraint(raw: String): NumericConstraint? {
         val cleaned = raw.trim()
         if (cleaned.isEmpty()) return null
-        val rangeSepIdx = cleaned.indexOf("..")
-        if (rangeSepIdx >= 0) {
-            val leftRaw = cleaned.substring(0, rangeSepIdx).trim()
-            val rightRaw = cleaned.substring(rangeSepIdx + 2).trim()
+        val sep = findRangeSeparator(cleaned)
+        if (sep != null) {
+            val (sepIdx, sepLen) = sep
+            val leftRaw = cleaned.substring(0, sepIdx).trim()
+            val rightRaw = cleaned.substring(sepIdx + sepLen).trim()
             val lo = if (leftRaw.isNotEmpty()) parseNumberValue(leftRaw) else null
             val hi = if (rightRaw.isNotEmpty()) parseNumberValue(rightRaw) else null
             if (lo == null && hi == null) return null
@@ -349,10 +365,11 @@ object OverrideScriptHelper {
     fun parseDurationConstraintSec(raw: String): NumericConstraint? {
         val cleaned = raw.trim()
         if (cleaned.isEmpty()) return null
-        val rangeSepIdx = cleaned.indexOf("..")
-        if (rangeSepIdx >= 0) {
-            val leftRaw = cleaned.substring(0, rangeSepIdx).trim()
-            val rightRaw = cleaned.substring(rangeSepIdx + 2).trim()
+        val sep = findRangeSeparator(cleaned)
+        if (sep != null) {
+            val (sepIdx, sepLen) = sep
+            val leftRaw = cleaned.substring(0, sepIdx).trim()
+            val rightRaw = cleaned.substring(sepIdx + sepLen).trim()
             val lo = if (leftRaw.isNotEmpty()) parseDurationValueSec(leftRaw) else null
             val hi = if (rightRaw.isNotEmpty()) parseDurationValueSec(rightRaw) else null
             if (lo == null && hi == null) return null

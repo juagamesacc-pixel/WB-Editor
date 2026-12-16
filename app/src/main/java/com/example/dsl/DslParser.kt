@@ -191,20 +191,23 @@ class DslParser(
         val cmdTok = advance() // override or @override
         val props = linkedMapOf<String, String>()
 
+        fun appendTrailingUnit(sb: StringBuilder) {
+            val suffixTok = peek()
+            if (suffixTok.kind == TokenKind.IDENT &&
+                (suffixTok.lexeme.equals("x", ignoreCase = true) || suffixTok.lexeme.equals("px", ignoreCase = true))
+            ) {
+                advance()
+                sb.append(suffixTok.lexeme)
+            }
+        }
+
         fun consumeSingleAtom(): String? {
             val t = peek()
             return when (t.kind) {
                 TokenKind.NUMBER, TokenKind.DURATION, TokenKind.PERCENT -> {
-                    val first = advance().lexeme
-                    val suffixTok = peek()
-                    if (suffixTok.kind == TokenKind.IDENT &&
-                        (suffixTok.lexeme.equals("x", ignoreCase = true) || suffixTok.lexeme.equals("px", ignoreCase = true))
-                    ) {
-                        advance()
-                        "$first${suffixTok.lexeme}"
-                    } else {
-                        first
-                    }
+                    val sb = StringBuilder(advance().lexeme)
+                    appendTrailingUnit(sb)
+                    sb.toString()
                 }
                 else -> null
             }
@@ -229,7 +232,10 @@ class DslParser(
             val valueStr: String? = when (next.kind) {
                 TokenKind.NUMBER, TokenKind.DURATION, TokenKind.PERCENT, TokenKind.DOT -> {
                     val sb = StringBuilder()
-                    consumeSingleAtom()?.let { sb.append(it) }
+                    val firstAtom = consumeSingleAtom()
+                    if (firstAtom != null) sb.append(firstAtom)
+                    val afterFirstOffset = previous().endOffset
+                    val maybeHyphenRange = peek()
                     if (peek().kind == TokenKind.DOT) {
                         advance()
                         if (peek().kind == TokenKind.DOT) {
@@ -237,6 +243,18 @@ class DslParser(
                         }
                         sb.append("..")
                         consumeSingleAtom()?.let { sb.append(it) }
+                    } else if (firstAtom != null &&
+                        maybeHyphenRange.startOffset == afterFirstOffset &&
+                        (maybeHyphenRange.kind == TokenKind.NUMBER ||
+                            maybeHyphenRange.kind == TokenKind.DURATION ||
+                            maybeHyphenRange.kind == TokenKind.PERCENT) &&
+                        maybeHyphenRange.lexeme.startsWith("-") &&
+                        maybeHyphenRange.lexeme.length > 1
+                    ) {
+                        advance()
+                        sb.append("..")
+                        sb.append(maybeHyphenRange.lexeme.substring(1))
+                        appendTrailingUnit(sb)
                     }
                     sb.toString().takeIf { it.isNotEmpty() }
                 }

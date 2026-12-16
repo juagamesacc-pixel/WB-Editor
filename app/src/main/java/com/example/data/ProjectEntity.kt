@@ -168,16 +168,21 @@ class ProjectRepository(
     suspend fun updateScriptFromAgent(
         projectId: String,
         newScript: String,
-        newTitle: String? = null
+        newTitle: String? = null,
+        defaultCursor: CursorStyle? = null
     ): ProjectEntity? = withContext(Dispatchers.IO) {
         val existing = dao.getById(projectId) ?: return@withContext null
+        val (tokens, lexDiag) = com.example.dsl.DslLexer.tokenize(newScript)
+        val (ast, _) = com.example.dsl.DslParser(tokens, lexDiag).parse()
         val compiled = DslCompiler.compile(newScript, defaultOverrideSource = defaultOverrideSource())
         val aspect = computeAspectRatioLabel(compiled.logicalWidth, compiled.logicalHeight)
+        val resolvedCursor = defaultCursor?.dslName ?: ast.defaultHand?.dslName ?: existing.defaultCursor
         val updated = existing.copy(
             title = newTitle?.trim()?.takeIf { it.isNotEmpty() } ?: existing.title,
             scriptContent = newScript,
             aspectRatio = aspect,
             fps = compiled.fps,
+            defaultCursor = resolvedCursor,
             durationMs = compiled.totalDurationNs / 1_000_000L,
             sceneCount = compiled.scenes.size,
             updatedAt = System.currentTimeMillis()

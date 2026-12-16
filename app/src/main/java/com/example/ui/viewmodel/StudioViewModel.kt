@@ -155,6 +155,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
         }
+
+        // Live real-time recompile when global override settings change
+        viewModelScope.launch {
+            app.overrideSettingsRepository.settingsScript.collectLatest {
+                if (loadedProjectId != null) {
+                    compileAndBake(_uiState.value.scriptField.text, immediate = false, force = true)
+                }
+            }
+        }
     }
 
     fun currentActiveSceneIndex(): Int =
@@ -775,9 +784,24 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     bitrateBps = (customBitrateMbps * 1_000_000).coerceIn(2_000_000, 60_000_000),
                     sceneIndexOnly = sceneIdx
                 ),
-                defaultCursor = s.defaultCursor.dslName
+                defaultCursor = s.defaultCursor.dslName,
+                defaultOverrideSource = app.overrideSettingsRepository.currentScript()
             )
         )
+    }
+
+    val overrideSettingsScript: StateFlow<String> = app.overrideSettingsRepository.settingsScript
+    val overrideSettingsParsed = app.overrideSettingsRepository.parsedResult
+
+    fun saveOverrideSettings(script: String) {
+        app.overrideSettingsRepository.saveScript(script)
+        _uiState.update { it.copy(statusToast = "Override rules saved") }
+    }
+
+    fun resetOverrideSettings(): String {
+        val def = app.overrideSettingsRepository.resetToDefault()
+        _uiState.update { it.copy(statusToast = "Override rules reset to default") }
+        return def
     }
 
     fun cancelExport() {
@@ -795,12 +819,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     ) {
         val pid = _uiState.value.projectId
         val cursor = _uiState.value.defaultCursor
-        val compileKey = "$pid|${cursor.dslName}|$source"
+        val defaultOverride = app.overrideSettingsRepository.currentScript()
+        val compileKey = "$pid|${cursor.dslName}|$defaultOverride|$source"
         if (!force && compileKey == lastCompiledKey) return
         lastCompiledKey = compileKey
 
         val compiled = withContext(compilerDispatcher) {
-            DslCompiler.compile(source, cursor)
+            DslCompiler.compile(
+                source = source,
+                defaultCursorOverride = cursor,
+                defaultOverrideSource = defaultOverride
+            )
         }
         val (svgs, images) = withContext(assetIoDispatcher) {
             val svgMap = mutableMapOf<String, BakedSvg>()

@@ -139,6 +139,34 @@ class McpServerTest {
     }
 
     @Test
+    fun `splitScenes and reassemble preserves trailing override footer lines`() {
+        val scriptWithOverride = """
+            @canvas 1920x1080
+            @fps 30
+
+            @scene s1
+              draw icon:rocket at (400, 400) in 1.0s
+
+            @scene s2
+              draw text:"Hello" at (500, 500) in 0.8s
+
+            override icon_scale:0.6..1.8 font_size:24..56 speed:1.2x
+        """.trimIndent()
+
+        val parsedSplit = McpScriptHelper.splitScenes(scriptWithOverride)
+        assertEquals(2, parsedSplit.scenes.size)
+        assertEquals(1, parsedSplit.footerLines.size)
+        assertTrue(parsedSplit.footerLines[0].startsWith("override icon_scale:"))
+
+        val withScene3 = McpScriptHelper.addScene(scriptWithOverride, "s3", "#FFF")
+        val reSplit = McpScriptHelper.splitScenes(withScene3)
+        assertEquals(3, reSplit.scenes.size)
+        // Trailing override must remain at the very end of the file
+        val lines = withScene3.trim().lines()
+        assertTrue("Last non-empty line must be override: ${lines.last()}", lines.last().startsWith("override icon_scale:"))
+    }
+
+    @Test
     fun `updateSettings updates canvas, fps, and theme cleanly`() {
         val original = """
             @canvas 1280x720

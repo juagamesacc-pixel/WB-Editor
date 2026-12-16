@@ -52,14 +52,17 @@ interface McpBackend {
         sceneIndex: Int?
     ): Map<String, Any?>
     fun getExportStatus(): Map<String, Any?>
+    fun getDefaultOverrideSource(): String? = null
 }
 
 class AndroidMcpBackend(
     private val context: Context,
     private val projectRepo: ProjectRepository,
     private val svgRepo: SvgAssetRepository,
-    private val screenshotRenderer: ScreenshotRenderer
+    private val screenshotRenderer: ScreenshotRenderer,
+    val overrideSettingsRepo: com.example.data.OverrideSettingsRepository? = null
 ) : McpBackend {
+    override fun getDefaultOverrideSource(): String? = overrideSettingsRepo?.currentScript()
     override suspend fun listProjects(): List<ProjectEntity> {
         projectRepo.ensureSeeded()
         return projectRepo.getAllProjectsOnce()
@@ -132,7 +135,7 @@ class AndroidMcpBackend(
     ): Map<String, Any?> {
         val project = projectRepo.getProject(projectId)
             ?: return McpJson.obj("started" to false, "error" to "Project '$projectId' not found")
-        val compiled = DslCompiler.compile(project.scriptContent)
+        val compiled = DslCompiler.compile(project.scriptContent, defaultOverrideSource = getDefaultOverrideSource())
         val resEnum = when (resolution.lowercase(Locale.US)) {
             "720", "720p", "hd" -> ExportResolution.HD_720
             "4k", "2160", "2160p", "uhd" -> ExportResolution.UHD_4K
@@ -156,7 +159,8 @@ class AndroidMcpBackend(
                 projectTitle = project.title,
                 scriptSource = project.scriptContent,
                 preset = preset.copy(includeAudio = includeAudio, sceneIndexOnly = validSceneIdx),
-                defaultCursor = project.defaultCursor
+                defaultCursor = project.defaultCursor,
+                defaultOverrideSource = getDefaultOverrideSource()
             )
         )
         return McpJson.obj(
@@ -195,6 +199,13 @@ class AndroidMcpBackend(
 }
 
 class McpToolRegistry(private val backend: McpBackend) {
+
+    private fun compileScript(script: String, cursor: CursorStyle? = null): CompiledTimeline =
+        DslCompiler.compile(
+            source = script,
+            defaultCursorOverride = cursor,
+            defaultOverrideSource = backend.getDefaultOverrideSource()
+        )
 
     suspend fun handleJsonRpc(rawBody: String): String? {
         val req = McpJson.parseObject(rawBody)
@@ -283,9 +294,12 @@ class McpToolRegistry(private val backend: McpBackend) {
                         "1. Read get_dsl_spec and list_icons (or list_templates) before writing .sf code.",
                         "2. Build or edit the script via create_project, set_script, add_scene, add_element, or patch_script_lines.",
                         "3. Run get_overlaps or inspect the 'overlaps' array on validate_script / mutation responses; fix every item's culpritSegments (adjust coordinates at (x,y), reduce scale:/size:, use row/col layout, or erase earlier elements).",
-                        "4. Visually verify composition with render_screenshot or render_storyboard (showOpBounds:true).",
-                        "5. Export final MP4 via export_project_video and poll get_export_status."
+                        "4. Add an 'override <key:min..max|fixed> ...' directive at the end of the script to enforce universal bounds (icon_scale, font_size, counter_size, speed, duration, move, zoom, theme, color, etc.).",
+                        "5. Visually verify composition with render_screenshot or render_storyboard (showOpBounds:true).",
+                        "6. Export final MP4 via export_project_video and poll get_export_status."
                     ),
+                    "overrideGuide" to "Universal override directive: place 'override <key:val|min..max> ...' anywhere or at the bottom of the script to override/clamp icon_scale, font_size, counter_size, size, stroke, speed, duration, move, zoom, theme, bg, color, accent, font, hand, anim, ease, sfx, outline.",
+                    "defaultOverrides" to (backend.getDefaultOverrideSource() ?: ""),
                     "overlapCheckHint" to "Every compile/edit tool returns overlapCount and overlaps[].culpritSegments showing the exact offending tokens (at (x,y), scale:, or colliding caption).",
                     "themes" to listOf("whiteboard_modern", "warm_paper", "dark_slate"),
                     "fonts" to listOf("sans", "serif", "mono", "hand", "condensed"),
@@ -336,7 +350,7 @@ class McpToolRegistry(private val backend: McpBackend) {
             "get_project" -> {
                 val pid = args.str("projectId") ?: return toolError("Missing 'projectId'")
                 val project = backend.getProject(pid) ?: return toolError("Project '$pid' not found")
-                val compiled = DslCompiler.compile(project.scriptContent)
+                val compiled = compileScript(project.scriptContent)
                 textToolResult(compiledProjectDetailJson(project, compiled, includeScript = true))
             }
 
@@ -359,7 +373,7 @@ class McpToolRegistry(private val backend: McpBackend) {
                     )
                 }
                 val created = backend.createProject(title, script)
-                val compiled = DslCompiler.compile(created.scriptContent)
+                val compiled = compileScript(created.scriptContent)
                 textToolResult(compiledProjectDetailJson(created, compiled, includeScript = true))
             }
 
@@ -385,7 +399,7 @@ class McpToolRegistry(private val backend: McpBackend) {
 
             "validate_script" -> {
                 val script = args.rawStr("script") ?: return toolError("Missing 'script'")
-                val compiled = DslCompiler.compile(script)
+                val compiled = compileScript(script)
                 textToolResult(
                     McpJson.obj(
                         "valid" to compiled.diagnostics.none { it.severity.name == "ERROR" },
@@ -411,7 +425,7 @@ class McpToolRegistry(private val backend: McpBackend) {
                         ?: return toolError("Project '$pid' not found")
                     else -> return toolError("Provide either 'projectId' or 'script'")
                 }
-                val compiled = DslCompiler.compile(scriptToCheck)
+                val compiled = compileScript(scriptToCheck)
                 val overlapsJson = compiled.overlaps.map { overlapToJson(it, compiled.ops) }
                 textToolResult(
                     McpJson.obj(
@@ -435,7 +449,7 @@ class McpToolRegistry(private val backend: McpBackend) {
                 val newTitle = args.str("title")
                 val updated = backend.updateProjectScript(pid, script, newTitle)
                     ?: return toolError("Project '$pid' not found")
-                val compiled = DslCompiler.compile(updated.scriptContent)
+                val compiled = compileScript(updated.scriptContent)
                 textToolResult(compiledProjectDetailJson(updated, compiled, includeScript = false))
             }
 
@@ -451,7 +465,7 @@ class McpToolRegistry(private val backend: McpBackend) {
                     newText = args.rawStr("newText")
                 ).getOrElse { return toolError(it.message ?: "Patch failed") }
                 val updated = backend.updateProjectScript(pid, patched) ?: return toolError("Update failed")
-                val compiled = DslCompiler.compile(updated.scriptContent)
+                val compiled = compileScript(updated.scriptContent)
                 textToolResult(compiledProjectDetailJson(updated, compiled, includeScript = false))
             }
 
@@ -475,14 +489,14 @@ class McpToolRegistry(private val backend: McpBackend) {
                 )
                 val updated = backend.updateProjectScript(pid, updatedScript, args.str("title"))
                     ?: return toolError("Update failed")
-                val compiled = DslCompiler.compile(updated.scriptContent)
+                val compiled = compileScript(updated.scriptContent)
                 textToolResult(compiledProjectDetailJson(updated, compiled, includeScript = false))
             }
 
             "list_scenes" -> {
                 val pid = args.str("projectId") ?: return toolError("Missing 'projectId'")
                 val project = backend.getProject(pid) ?: return toolError("Project '$pid' not found")
-                val compiled = DslCompiler.compile(project.scriptContent)
+                val compiled = compileScript(project.scriptContent)
                 textToolResult(
                     McpJson.obj(
                         "projectId" to pid,
@@ -519,7 +533,7 @@ class McpToolRegistry(private val backend: McpBackend) {
                     insertAtIndex = args.intVal("insertAtIndex")
                 )
                 val updated = backend.updateProjectScript(pid, updatedScript) ?: return toolError("Save failed")
-                val compiled = DslCompiler.compile(updated.scriptContent)
+                val compiled = compileScript(updated.scriptContent)
                 textToolResult(compiledProjectDetailJson(updated, compiled, includeScript = false))
             }
 
@@ -538,7 +552,7 @@ class McpToolRegistry(private val backend: McpBackend) {
                     deleteScene = args.boolVal("delete") ?: false
                 ).getOrElse { return toolError(it.message ?: "Scene update failed") }
                 val updated = backend.updateProjectScript(pid, updatedScript) ?: return toolError("Save failed")
-                val compiled = DslCompiler.compile(updated.scriptContent)
+                val compiled = compileScript(updated.scriptContent)
                 textToolResult(compiledProjectDetailJson(updated, compiled, includeScript = false))
             }
 
@@ -550,7 +564,7 @@ class McpToolRegistry(private val backend: McpBackend) {
                 val updatedScript = McpScriptHelper.reorderScenes(project.scriptContent, order)
                     .getOrElse { return toolError(it.message ?: "Reorder failed") }
                 val updated = backend.updateProjectScript(pid, updatedScript) ?: return toolError("Save failed")
-                val compiled = DslCompiler.compile(updated.scriptContent)
+                val compiled = compileScript(updated.scriptContent)
                 textToolResult(compiledProjectDetailJson(updated, compiled, includeScript = false))
             }
 
@@ -567,7 +581,7 @@ class McpToolRegistry(private val backend: McpBackend) {
                     beforeTransition = args.boolVal("beforeTransition") ?: true
                 ).getOrElse { return toolError(it.message ?: "Failed inserting element") }
                 val updated = backend.updateProjectScript(pid, updatedScript) ?: return toolError("Save failed")
-                val compiled = DslCompiler.compile(updated.scriptContent)
+                val compiled = compileScript(updated.scriptContent)
                 textToolResult(
                     McpJson.obj(
                         "insertedDsl" to statement,
@@ -580,12 +594,12 @@ class McpToolRegistry(private val backend: McpBackend) {
                 val pid = args.str("projectId") ?: return toolError("Missing 'projectId'")
                 val opId = args.str("opId") ?: return toolError("Missing 'opId'")
                 val project = backend.getProject(pid) ?: return toolError("Project '$pid' not found")
-                val preCompiled = DslCompiler.compile(project.scriptContent)
+                val preCompiled = compileScript(project.scriptContent)
                 val targetOp = preCompiled.ops.firstOrNull { it.opId.equals(opId, ignoreCase = true) }
                     ?: return toolError("Element '$opId' not found in project")
                 val patched = McpScriptHelper.updateElementById(project.scriptContent, targetOp, args)
                 val updated = backend.updateProjectScript(pid, patched) ?: return toolError("Save failed")
-                val compiled = DslCompiler.compile(updated.scriptContent)
+                val compiled = compileScript(updated.scriptContent)
                 textToolResult(compiledProjectDetailJson(updated, compiled, includeScript = false))
             }
 
@@ -593,12 +607,12 @@ class McpToolRegistry(private val backend: McpBackend) {
                 val pid = args.str("projectId") ?: return toolError("Missing 'projectId'")
                 val opId = args.str("opId") ?: return toolError("Missing 'opId'")
                 val project = backend.getProject(pid) ?: return toolError("Project '$pid' not found")
-                val preCompiled = DslCompiler.compile(project.scriptContent)
+                val preCompiled = compileScript(project.scriptContent)
                 val targetOp = preCompiled.ops.firstOrNull { it.opId.equals(opId, ignoreCase = true) }
                     ?: return toolError("Element '$opId' not found in project")
                 val patched = DslCompiler.deleteStatementInScript(project.scriptContent, targetOp)
                 val updated = backend.updateProjectScript(pid, patched) ?: return toolError("Save failed")
-                val compiled = DslCompiler.compile(updated.scriptContent)
+                val compiled = compileScript(updated.scriptContent)
                 textToolResult(compiledProjectDetailJson(updated, compiled, includeScript = false))
             }
 
@@ -653,7 +667,7 @@ class McpToolRegistry(private val backend: McpBackend) {
             "render_storyboard" -> {
                 val pid = args.str("projectId") ?: return toolError("Missing 'projectId'")
                 val project = backend.getProject(pid) ?: return toolError("Project '$pid' not found")
-                val compiled = DslCompiler.compile(project.scriptContent)
+                val compiled = compileScript(project.scriptContent)
                 val explicitTimes = args.listVal("timestampsSec")
                     ?.mapNotNull { (it as? Number)?.toFloat() }
                     ?.take(8)
@@ -769,6 +783,7 @@ class McpToolRegistry(private val backend: McpBackend) {
         map["ops"] = c.ops.map { opToJson(it) }
         map["overlapCount"] = c.overlaps.size
         map["overlaps"] = c.overlaps.map { overlapToJson(it, c.ops) }
+        map["activeOverrides"] = c.overrideSpec.summaryBadges()
         map["diagnostics"] = c.diagnostics.map { diagToJson(it) }
         if (includeScript) map["script"] = p.scriptContent
         return map

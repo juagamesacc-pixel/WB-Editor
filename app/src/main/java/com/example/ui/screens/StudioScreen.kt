@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.MovieCreation
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.ui.draw.clip
@@ -79,6 +80,7 @@ import com.example.ui.components.DslCodeEditor
 import com.example.ui.components.ExportSheet
 import com.example.ui.components.LlmWorkflowSheet
 import com.example.ui.components.McpServerSheet
+import com.example.ui.components.OverrideSettingsSheet
 import com.example.ui.components.PreviewStage
 import com.example.ui.components.StageInspectorBar
 import com.example.ui.viewmodel.StudioViewModel
@@ -100,6 +102,7 @@ fun StudioScreen(
     var showLlmSheet by remember { mutableStateOf(false) }
     var showAssetSheet by remember { mutableStateOf(false) }
     var showExportSheet by remember { mutableStateOf(false) }
+    var showOverrideSettingsSheet by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var renameBuffer by remember { mutableStateOf("") }
     var activeCommandBuilder by remember { mutableStateOf<CommandInsertKind?>(null) }
@@ -285,11 +288,22 @@ fun StudioScreen(
                     }
 
                     IconButton(
+                        onClick = { showOverrideSettingsSheet = true },
+                        modifier = Modifier.width(42.dp).height(48.dp).testTag("open_override_settings_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Tune,
+                            contentDescription = stringResource(R.string.override_settings_button_cd),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    IconButton(
                         onClick = { showAssetSheet = true },
                         modifier = Modifier.width(42.dp).height(48.dp).testTag("asset_manager_button")
                     ) {
                         Icon(
-                            imageVector = Icons.Filled.Tune,
+                            imageVector = Icons.Filled.PhotoLibrary,
                             contentDescription = "Icons, Photos, and Music assets",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -589,6 +603,16 @@ fun StudioScreen(
             activeProjectId = state.projectId,
             activeScriptSource = state.scriptField.text,
             onDismiss = { showMcpSheet = false }
+        )
+    }
+
+    if (showOverrideSettingsSheet) {
+        val overrideScript by viewModel.overrideSettingsScript.collectAsStateWithLifecycle()
+        OverrideSettingsSheet(
+            initialScript = overrideScript,
+            onSave = { updated -> viewModel.saveOverrideSettings(updated) },
+            onReset = { viewModel.resetOverrideSettings() },
+            onDismiss = { showOverrideSettingsSheet = false }
         )
     }
 }

@@ -659,17 +659,17 @@ private fun CommandChip(
     }
 }
 
-private class DslSyntaxTransformation(
+internal class DslSyntaxTransformation(
     private val colors: SyntaxColors,
     private val errorLines: Set<Int>,
-    private val overlapsByLine: Map<Int, OverlapIssue>
+    private val overlapsByLine: Map<Int, OverlapIssue> = emptyMap()
 ) : VisualTransformation {
 
-    private val directiveRegex = Regex("@(?:canvas|fps|theme|hand|font|version|scene)\\b")
-    private val commandRegex = Regex("\\b(?:draw|chart|counter|text|callout|connect|wait|erase|camera|transition|sfx|row|col|grid)\\b")
+    private val directiveRegex = Regex("@(?:canvas|fps|theme|hand|font|version|scene|override)\\b")
+    private val commandRegex = Regex("\\b(?:draw|chart|counter|text|callout|connect|wait|erase|camera|transition|sfx|row|col|grid|override)\\b")
     private val stringRegex = Regex("\"([^\"\\\\]|\\\\.)*\"")
     private val idRegex = Regex("#id:[A-Za-z0-9_\\-]+")
-    private val numDurRegex = Regex("(?:\\+|-|@)?\\b\\d+(?:\\.\\d+)?(?:ms|s|%|x\\d+)?\\b")
+    private val numDurRegex = Regex("(?:\\+|-|@)?\\b\\d+(?:\\.\\d+)?(?:ms|s|%|x\\d*|px)?(?:\\.\\.\\d+(?:\\.\\d+)?(?:ms|s|%|x\\d*|px)?)?\\b|\\.\\.")
     private val propRegex = Regex("\\b[a-zA-Z_]+:")
     private val commentRegex = Regex("#(?![0-9a-fA-F]{3,8}\\b|id:).*$")
 
@@ -793,6 +793,18 @@ private fun computeDslSuggestions(text: String, cursor: Int): List<Pair<String, 
     val trimmed = linePrefix.trimStart()
 
     return when {
+        trimmed.startsWith("override") || trimmed.startsWith("@override") -> listOf(
+            "icon_scale:0.5..2.0" to "icon_scale:0.5..2.0",
+            "font_size:24..96" to "font_size:24..96",
+            "speed:0.4..2.5" to "speed:0.4..2.5",
+            "move:0.5..1.5" to "move:0.5..1.5",
+            "zoom:0.7..2.2" to "zoom:0.7..2.2",
+            "duration:0.4s..2.0s" to "duration:0.4s..2.0s",
+            "theme:dark_slate" to "theme:dark_slate",
+            "color:#3B5BDB" to "color:#3B5BDB",
+            "anim:pop" to "anim:pop",
+            "ease:spring" to "ease:spring"
+        )
         trimmed.startsWith("@font") -> listOf(
             "sans" to "sans",
             "serif" to "serif",
@@ -808,6 +820,7 @@ private fun computeDslSuggestions(text: String, cursor: Int): List<Pair<String, 
         )
         trimmed.startsWith("@") -> listOf(
             "@scene" to "@scene s1 | bg:#FAFAFA",
+            "@override" to "@override icon_scale:0.6..1.8 speed:1.0x",
             "@font" to "@font hand",
             "@theme" to "@theme dark_slate",
             "@hand" to "@hand stylus"
@@ -847,6 +860,7 @@ private fun computeDslSuggestions(text: String, cursor: Int): List<Pair<String, 
         trimmed.isEmpty() -> listOf(
             "draw icon:" to "draw icon:rocket at (50%, 50%) in 1.0s",
             "text \"...\"" to "text \"Key Point\" at (50%, 25%) style:write in 1.2s",
+            "override ..." to "override icon_scale:0.5..2.0 font_size:24..96 speed:0.4..2.5 move:0.5..1.5 zoom:0.7..2.2",
             "sfx whoosh" to "sfx whoosh",
             "erase all" to "erase all in 0.6s",
             "transition" to "transition push_left in 0.5s"

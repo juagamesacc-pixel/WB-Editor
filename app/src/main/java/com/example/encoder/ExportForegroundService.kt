@@ -74,7 +74,8 @@ data class ExportJobRequest(
     val projectTitle: String,
     val scriptSource: String,
     val preset: ExportPresetConfig,
-    val defaultCursor: String? = null
+    val defaultCursor: String? = null,
+    val defaultOverrideSource: String? = null
 )
 
 class ExportForegroundService : Service() {
@@ -126,7 +127,8 @@ class ExportForegroundService : Service() {
                 scriptSource = req.scriptSource,
                 preset = req.preset,
                 cancelFlag = ExportStateBus.cancelFlag,
-                defaultCursorOverride = req.defaultCursor?.let { CursorStyle.fromDsl(it) }
+                defaultCursorOverride = req.defaultCursor?.let { CursorStyle.fromDsl(it) },
+                defaultOverrideSource = req.defaultOverrideSource ?: app.overrideSettingsRepository.currentScript()
             ) { phase, frame, total ->
                 val pct = if (total > 0) ((frame * 100) / total).coerceIn(0, 100) else 0
                 ExportStateBus.update(

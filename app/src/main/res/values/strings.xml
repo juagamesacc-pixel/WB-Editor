@@ -41,5 +41,14 @@
     <string name="mcp_workflow_title">AI AGENT MCP WORKFLOW</string>
     <string name="mcp_workflow_copy">Copy Workflow</string>
     <string name="probing_encoders">Checking device video encoders…</string>
+    <string name="override_settings_title">Universal Overrides &amp; Min-Max</string>
+    <string name="override_settings_subtitle">Default min..max constraints &amp; global overrides applied across all scripts.</string>
+    <string name="override_settings_button_cd">Global Override Settings</string>
+    <string name="override_reset_defaults">Reset Defaults</string>
+    <string name="override_save_rules">Save Rules</string>
+    <string name="override_active_badges">Active Constraints (%1$d)</string>
+    <string name="override_quick_insert_label">QUICK INSERT</string>
+    <string name="override_hint_prefix">override &lt;key&gt;:&lt;min&gt;..&lt;max&gt; (e.g. icon_scale:0.5..2.0 speed:0.4..2.5)</string>
+    <string name="override_saved_toast">Override rules saved</string>
 </resources>
 

@@ -48,6 +48,27 @@ class ProjectsViewModel(application: Application) : AndroidViewModel(application
                 refreshThumbnails(list)
             }
         }
+        viewModelScope.launch {
+            app.overrideSettingsRepository.settingsScript.collectLatest {
+                renderedVersions.clear()
+                withContext(Dispatchers.IO) {
+                    thumbDir.listFiles()?.forEach { it.delete() }
+                }
+                _thumbnails.value = emptyMap()
+                refreshThumbnails(projects.value)
+            }
+        }
+    }
+
+    val overrideSettingsScript: StateFlow<String> = app.overrideSettingsRepository.settingsScript
+    val overrideSettingsParsed = app.overrideSettingsRepository.parsedResult
+
+    fun saveOverrideSettings(script: String) {
+        app.overrideSettingsRepository.saveScript(script)
+    }
+
+    fun resetOverrideSettings(): String {
+        return app.overrideSettingsRepository.resetToDefault()
     }
 
     private suspend fun refreshThumbnails(list: List<ProjectEntity>) {

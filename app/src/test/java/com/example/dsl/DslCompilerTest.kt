@@ -265,4 +265,104 @@ class DslCompilerTest {
         val timeline = DslCompiler.compile(script)
         assertTrue(timeline.diagnostics.any { it.severity == DiagnosticSeverity.WARNING && it.message.contains("Duplicate @canvas") })
     }
+
+    @Test
+    fun `override command at bottom of script parses with zero diagnostics and applies universally`() {
+        val script = """
+            @canvas 1920x1080
+            @fps 30
+            @theme whiteboard_modern
+
+            @scene s1
+              draw icon:rocket at (400, 500) scale:2.8 in 3.0s
+              text "Giant Heading" at (960, 200) size:96 in 2.5s
+
+            override icon_scale:0.6..1.4 font_size:24..48 speed:1.5x duration:0.4s..1.2s theme:dark_slate color:#3B5BDB
+        """.trimIndent()
+
+        val timeline = DslCompiler.compile(script)
+        // Zero errors or warnings for override at bottom
+        assertTrue("Diagnostics should have no errors: ${timeline.diagnostics}", timeline.diagnostics.none { it.severity == DiagnosticSeverity.ERROR })
+
+        // Check timeline override spec
+        val spec = timeline.overrideSpec
+        assertNotNull(spec.iconScale)
+        assertNotNull(spec.fontSize)
+        assertNotNull(spec.speed)
+        assertNotNull(spec.durationSec)
+        assertEquals("dark_slate", spec.themeName)
+        assertEquals(0xFF3B5BDB.toInt(), spec.colorArgb)
+
+        // Verify icon scale was clamped to max 1.4 (original 2.8)
+        val iconOp = timeline.ops.first { it.payload is OpPayload.DrawSvg }
+        val svgPayload = iconOp.payload as OpPayload.DrawSvg
+        assertEquals(1.4f, svgPayload.scale, 0.01f)
+
+        // Verify font size was clamped to max 48 (original 96)
+        val textOp = timeline.ops.first { it.payload is OpPayload.Text }
+        val textPayload = textOp.payload as OpPayload.Text
+        assertEquals(48f, textPayload.fontSize, 0.01f)
+
+        // Verify duration was clamped (original 3.0s -> max 1.2s scaled by 1.5x speed)
+        val iconDurSec = (iconOp.endNs - iconOp.startNs) / 1_000_000_000f
+        assertTrue("Expected icon duration <= 1.25s, was $iconDurSec", iconDurSec <= 1.25f)
+    }
+
+    @Test
+    fun `script-level override overrides defaultOverrideSource settings`() {
+        val defaultSettings = "override icon_scale:0.5..1.0 speed:1.0x font_size:20..40"
+        val script = """
+            @canvas 1920x1080
+            @scene s1
+              draw icon:rocket at (400, 500) scale:2.5 in 1.0s
+
+            override icon_scale:0.8..1.8 speed:2.0x
+        """.trimIndent()
+
+        val timeline = DslCompiler.compile(
+            source = script,
+            defaultOverrideSource = defaultSettings
+        )
+
+        // Script-level icon_scale max is 1.8 (overrides default 1.0)
+        val iconOp = timeline.ops.first { it.payload is OpPayload.DrawSvg }
+        val svgPayload = iconOp.payload as OpPayload.DrawSvg
+        assertEquals(1.8f, svgPayload.scale, 0.01f)
+
+        // Inherited font_size from default settings
+        val spec = timeline.overrideSpec
+        assertNotNull(spec.fontSize)
+        assertEquals(20f, spec.fontSize?.min)
+        assertEquals(40f, spec.fontSize?.max)
+    }
+
+    @Test
+    fun `appendDefaultOverrideIfMissing appends default block when missing and leaves intact when present`() {
+        val rawScript = """
+            @canvas 1920x1080
+            @scene s1
+              wait 1.0s
+        """.trimIndent()
+
+        val appended = OverrideScriptHelper.appendDefaultOverrideIfMissing(rawScript)
+        assertTrue(appended.contains("override icon_scale:0.5..2.0"))
+
+        val doubleAppended = OverrideScriptHelper.appendDefaultOverrideIfMissing(appended)
+        assertEquals(appended, doubleAppended)
+    }
+
+    @Test
+    fun `OverrideScriptHelper parseOverrideOnly extracts constraints and badges cleanly`() {
+        val text = "override icon_scale:0.6..1.4 font_size:24..54 speed:0.8..2.2 duration:0.4s..1.8s move:0.5..1.5 zoom:0.8..1.3"
+        val parsed = OverrideScriptHelper.parseOverrideOnly(text)
+        assertTrue(parsed.diagnostics.none { it.severity == DiagnosticSeverity.ERROR })
+
+        val badges = parsed.spec.summaryBadges()
+        assertTrue(badges.contains("icon_scale:0.6..1.4"))
+        assertTrue(badges.contains("font_size:24..54"))
+        assertTrue(badges.contains("speed:0.8..2.2x"))
+        assertTrue(badges.contains("duration:0.4..1.8s"))
+        assertTrue(badges.contains("move:0.5..1.5"))
+        assertTrue(badges.contains("zoom:0.8..1.3"))
+    }
 }

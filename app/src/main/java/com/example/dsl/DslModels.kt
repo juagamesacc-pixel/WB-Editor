@@ -206,7 +206,8 @@ data class ScriptAst(
     val themeName: String = "whiteboard_modern",
     val defaultHand: CursorStyle? = null,
     val fontName: String = "sans",
-    val scenes: List<SceneAst>
+    val scenes: List<SceneAst>,
+    val overrides: List<OverrideAst> = emptyList()
 )
 
 data class SceneAst(
@@ -509,7 +510,8 @@ data class CompiledTimeline(
     val diagnostics: List<Diagnostic>,
     val hasEstimatedVoice: Boolean,
     val sfxEvents: List<SfxEvent> = emptyList(),
-    val overlaps: List<OverlapIssue> = emptyList()
+    val overlaps: List<OverlapIssue> = emptyList(),
+    val overrideSpec: OverrideSpec = OverrideSpec()
 ) {
     fun opsForScene(sceneIndex: Int): List<TimelineOp> =
         ops.filter { it.sceneIndex == sceneIndex }

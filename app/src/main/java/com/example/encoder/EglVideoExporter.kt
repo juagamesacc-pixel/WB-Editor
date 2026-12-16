@@ -68,6 +68,7 @@ class EglVideoExporter(
         preset: ExportPresetConfig,
         cancelFlag: AtomicBoolean,
         defaultCursorOverride: CursorStyle? = null,
+        defaultOverrideSource: String? = null,
         onProgress: (phase: String, currentFrame: Int, totalFrames: Int) -> Unit
     ): ExportResult = withContext(Dispatchers.Default) {
         val startTimeWall = System.currentTimeMillis()
@@ -76,7 +77,11 @@ class EglVideoExporter(
         try {
             // 1. Compile DSL & pre-bake referenced SVGs + raster photos off the hot loop
             onProgress("Preparing timeline & assets...", 0, 1)
-            val compiled = DslCompiler.compile(scriptSource, defaultCursorOverride = defaultCursorOverride)
+            val compiled = DslCompiler.compile(
+                source = scriptSource,
+                defaultCursorOverride = defaultCursorOverride,
+                defaultOverrideSource = defaultOverrideSource
+            )
 
             val svgMap = mutableMapOf<String, com.example.svg.BakedSvg>()
             val assetsDir = File(context.filesDir, "projects/$projectId/assets").canonicalFile

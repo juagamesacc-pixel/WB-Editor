@@ -74,12 +74,20 @@ abstract class ScribeDatabase : RoomDatabase() {
 
 class ProjectRepository(
     private val context: Context,
-    private val dao: ProjectDao
+    private val dao: ProjectDao,
+    private val overrideSettingsRepo: OverrideSettingsRepository? = null
 ) {
     val allProjects: Flow<List<ProjectEntity>> = dao.observeAll()
 
     private val _projectUpdates = MutableSharedFlow<String>(extraBufferCapacity = 32)
     val projectUpdates: SharedFlow<String> = _projectUpdates.asSharedFlow()
+
+    private fun defaultOverrideSource(): String? = overrideSettingsRepo?.currentScript()
+
+    private fun applyDefaultOverrideToNewScript(rawScript: String): String {
+        val settingsScript = defaultOverrideSource() ?: return rawScript
+        return com.example.dsl.OverrideScriptHelper.appendDefaultOverrideIfMissing(rawScript, settingsScript)
+    }
 
     suspend fun getAllProjectsOnce(): List<ProjectEntity> = withContext(Dispatchers.IO) {
         dao.getAllOnce()
@@ -89,12 +97,13 @@ class ProjectRepository(
         if (dao.count() == 0) {
             val now = System.currentTimeMillis()
             LlmPromptSpec.starterTemplates.take(3).forEachIndexed { idx, tpl ->
-                val compiled = DslCompiler.compile(tpl.script)
+                val script = applyDefaultOverrideToNewScript(tpl.script)
+                val compiled = DslCompiler.compile(script, defaultOverrideSource = defaultOverrideSource())
                 dao.upsert(
                     ProjectEntity(
                         id = "seed_${tpl.id}",
                         title = tpl.title,
-                        scriptContent = tpl.script,
+                        scriptContent = script,
                         aspectRatio = tpl.aspectRatio,
                         fps = compiled.fps,
                         defaultCursor = CursorStyle.MARKER.dslName,
@@ -114,11 +123,12 @@ class ProjectRepository(
     suspend fun createFromTemplate(template: StarterTemplate, customTitle: String? = null): ProjectEntity =
         withContext(Dispatchers.IO) {
             val id = UUID.randomUUID().toString().take(12)
-            val compiled = DslCompiler.compile(template.script)
+            val script = applyDefaultOverrideToNewScript(template.script)
+            val compiled = DslCompiler.compile(script, defaultOverrideSource = defaultOverrideSource())
             val entity = ProjectEntity(
                 id = id,
                 title = customTitle ?: template.title,
-                scriptContent = template.script,
+                scriptContent = script,
                 aspectRatio = template.aspectRatio,
                 fps = compiled.fps,
                 defaultCursor = CursorStyle.MARKER.dslName,
@@ -136,12 +146,13 @@ class ProjectRepository(
         script: String
     ): ProjectEntity = withContext(Dispatchers.IO) {
         val id = UUID.randomUUID().toString().take(12)
-        val compiled = DslCompiler.compile(script)
+        val effectiveScript = applyDefaultOverrideToNewScript(script)
+        val compiled = DslCompiler.compile(effectiveScript, defaultOverrideSource = defaultOverrideSource())
         val aspect = computeAspectRatioLabel(compiled.logicalWidth, compiled.logicalHeight)
         val entity = ProjectEntity(
             id = id,
             title = title.trim().ifEmpty { "AI Explainer" },
-            scriptContent = script,
+            scriptContent = effectiveScript,
             aspectRatio = aspect,
             fps = compiled.fps,
             defaultCursor = CursorStyle.MARKER.dslName,
@@ -160,7 +171,7 @@ class ProjectRepository(
         newTitle: String? = null
     ): ProjectEntity? = withContext(Dispatchers.IO) {
         val existing = dao.getById(projectId) ?: return@withContext null
-        val compiled = DslCompiler.compile(newScript)
+        val compiled = DslCompiler.compile(newScript, defaultOverrideSource = defaultOverrideSource())
         val aspect = computeAspectRatioLabel(compiled.logicalWidth, compiled.logicalHeight)
         val updated = existing.copy(
             title = newTitle?.trim()?.takeIf { it.isNotEmpty() } ?: existing.title,

@@ -13,7 +13,8 @@ data class ParsedSceneBlock(
 
 data class SplitScript(
     val headerLines: List<String>,
-    val scenes: List<ParsedSceneBlock>
+    val scenes: List<ParsedSceneBlock>,
+    val footerLines: List<String> = emptyList()
 )
 
 /**
@@ -61,6 +62,7 @@ object McpScriptHelper {
         val lines = script.replace("\r\n", "\n").split('\n')
         val header = mutableListOf<String>()
         val scenes = mutableListOf<ParsedSceneBlock>()
+        val footer = mutableListOf<String>()
         var currentId: String? = null
         var currentHeader: String? = null
         var currentBody = mutableListOf<String>()
@@ -91,7 +93,26 @@ object McpScriptHelper {
         while (header.isNotEmpty() && header.last().isBlank()) {
             header.removeAt(header.lastIndex)
         }
-        return SplitScript(header, scenes)
+
+        if (scenes.isNotEmpty()) {
+            val last = scenes.last()
+            val overrideIdx = last.bodyLines.indexOfFirst { line ->
+                val trimmed = line.trim()
+                trimmed.startsWith("override", ignoreCase = true) ||
+                    trimmed.startsWith("@override", ignoreCase = true)
+            }
+            if (overrideIdx >= 0) {
+                val keptBody = last.bodyLines.subList(0, overrideIdx).toMutableList()
+                while (keptBody.isNotEmpty() && keptBody.last().isBlank()) {
+                    keptBody.removeAt(keptBody.lastIndex)
+                }
+                val rawFooter = last.bodyLines.subList(overrideIdx, last.bodyLines.size)
+                footer.addAll(rawFooter.map { it.trimStart() })
+                scenes[scenes.lastIndex] = last.copy(bodyLines = keptBody)
+            }
+        }
+
+        return SplitScript(header, scenes, footer)
     }
 
     fun reassemble(split: SplitScript): String {
@@ -101,6 +122,10 @@ object McpScriptHelper {
             if (out.isNotEmpty() && out.last().isNotBlank()) out.add("")
             out.add(scene.headerLine)
             out.addAll(scene.bodyLines)
+        }
+        if (split.footerLines.isNotEmpty()) {
+            if (out.isNotEmpty() && out.last().isNotBlank()) out.add("")
+            out.addAll(split.footerLines)
         }
         return out.joinToString("\n").trimEnd() + "\n"
     }

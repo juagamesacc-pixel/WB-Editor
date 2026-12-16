@@ -45,11 +45,14 @@ Scene & Commands:
   wait 0.5s
   transition push_left in 0.5s   # wipe_left | wipe_right | push_left | push_right | fade | zoom_out
 
+# Universal Overrides (can be placed at bottom of script to set fixed values or min..max bounds):
+override icon_scale:0.5..2.0 font_size:24..96 speed:0.4..2.5 move:0.5..1.5 zoom:0.7..2.2
+
 Charts: bar, hbar, donut, pie, line, area, table
 SFX: whoosh, pop, chime, tick, scribble, swipe, erase, none
 Icons: $iconList
 Imported SVGs/Images (svg:"name" or img:"name"): $customList
-MCP Workflow: 1) Follow syntax/icons above -> 2) Call get_overlaps / check overlaps[].culpritSegments -> 3) Adjust at (x,y), scale:/size:, or erase to clear overlaps -> 4) Call render_screenshot(showOpBounds:true) before export.
+MCP Workflow: 1) Follow syntax/icons above -> 2) Call get_overlaps / check overlaps[].culpritSegments -> 3) Adjust at (x,y), scale:/size:, or erase to clear overlaps -> 4) Use 'override ...' at end for global size/speed/motion limits -> 5) Call render_screenshot(showOpBounds:true) before export.
 Output ONLY the raw script inside a code block.
 """.trimIndent()
     }

@@ -40,6 +40,7 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MovieCreation
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Slideshow
 import androidx.compose.material3.AlertDialog
@@ -82,6 +83,7 @@ import com.example.R
 import com.example.data.ProjectEntity
 import com.example.dsl.StarterTemplate
 import com.example.ui.components.McpServerSheet
+import com.example.ui.components.OverrideSettingsSheet
 import com.example.ui.viewmodel.ProjectsViewModel
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -102,6 +104,7 @@ fun ProjectsScreen(
     var renameText by remember { mutableStateOf("") }
     var deleteTarget by remember { mutableStateOf<ProjectEntity?>(null) }
     var showMcpSheet by remember { mutableStateOf(false) }
+    var showOverrideSettingsSheet by remember { mutableStateOf(false) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var selectedAspect by rememberSaveable { mutableStateOf("All") }
 
@@ -136,6 +139,7 @@ fun ProjectsScreen(
                     CompactStudioHeader(
                         mcpRunning = mcpState.serverRunning,
                         tunnelActive = mcpState.tunnelActive,
+                        onOpenOverrideSettings = { showOverrideSettingsSheet = true },
                         onOpenMcp = { showMcpSheet = true },
                         onNewBlank = {
                             val blank = templates.last()
@@ -327,12 +331,23 @@ fun ProjectsScreen(
             onDismiss = { showMcpSheet = false }
         )
     }
+
+    if (showOverrideSettingsSheet) {
+        val overrideScript by viewModel.overrideSettingsScript.collectAsStateWithLifecycle()
+        OverrideSettingsSheet(
+            initialScript = overrideScript,
+            onSave = { updated -> viewModel.saveOverrideSettings(updated) },
+            onReset = { viewModel.resetOverrideSettings() },
+            onDismiss = { showOverrideSettingsSheet = false }
+        )
+    }
 }
 
 @Composable
 private fun CompactStudioHeader(
     mcpRunning: Boolean,
     tunnelActive: Boolean,
+    onOpenOverrideSettings: () -> Unit,
     onOpenMcp: () -> Unit,
     onNewBlank: () -> Unit
 ) {
@@ -388,6 +403,19 @@ private fun CompactStudioHeader(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            IconButton(
+                onClick = onOpenOverrideSettings,
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("open_override_settings_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Tune,
+                    contentDescription = stringResource(R.string.override_settings_button_cd),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
             OutlinedButton(
                 onClick = onOpenMcp,
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),

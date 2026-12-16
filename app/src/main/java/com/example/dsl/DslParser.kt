@@ -17,6 +17,7 @@ class DslParser(
         var defaultHand: CursorStyle? = null
         var fontName = "sans"
         val scenes = mutableListOf<SceneAst>()
+        val overrides = mutableListOf<OverrideAst>()
 
         while (!isAtEnd()) {
             val tok = peek()
@@ -80,22 +81,28 @@ class DslParser(
                             if (f != null) fontName = f
                             skipToNewline()
                         }
-                        "@scene" -> scenes.add(parseScene())
+                        "@scene" -> scenes.add(parseScene(overrides))
+                        "@override" -> overrides.add(parseOverrideDirective())
                         else -> {
-                            addError(tok, "Unknown directive '${tok.lexeme}'", "Supported: @canvas, @fps, @theme, @hand, @scene")
+                            addError(tok, "Unknown directive '${tok.lexeme}'", "Supported: @canvas, @fps, @theme, @hand, @font, @scene, @override")
                             skipToNewline()
                         }
                     }
                 }
                 else -> {
-                    // Recover cleanly: if user wrote commands without @scene, wrap into an implicit scene
-                    if (scenes.isEmpty()) {
+                    if (tok.kind == TokenKind.IDENT && tok.lexeme.equals("override", ignoreCase = true)) {
+                        overrides.add(parseOverrideDirective())
+                    } else if (scenes.isEmpty()) {
+                        // Recover cleanly: if user wrote commands without @scene, wrap into an implicit scene
                         val implicitStatements = mutableListOf<StatementAst>()
                         while (!isAtEnd() && peek().kind != TokenKind.AT_DIRECTIVE) {
-                            if (peek().kind == TokenKind.NEWLINE || peek().kind == TokenKind.INDENT || peek().kind == TokenKind.DEDENT) {
-                                advance()
-                            } else {
-                                parseStatement()?.let { implicitStatements.add(it) }
+                            val p = peek()
+                            when {
+                                p.kind == TokenKind.NEWLINE || p.kind == TokenKind.INDENT || p.kind == TokenKind.DEDENT -> advance()
+                                p.kind == TokenKind.IDENT && p.lexeme.equals("override", ignoreCase = true) -> {
+                                    overrides.add(parseOverrideDirective())
+                                }
+                                else -> parseStatement()?.let { implicitStatements.add(it) }
                             }
                         }
                         if (implicitStatements.isNotEmpty()) {
@@ -124,11 +131,12 @@ class DslParser(
             themeName = themeName,
             defaultHand = defaultHand,
             fontName = fontName,
-            scenes = scenes
+            scenes = scenes,
+            overrides = overrides
         ) to diagnostics
     }
 
-    private fun parseScene(): SceneAst {
+    private fun parseScene(overrides: MutableList<OverrideAst>): SceneAst {
         val directive = advance() // @scene
         val sceneId = if (peek().kind == TokenKind.IDENT || peek().kind == TokenKind.NUMBER) {
             advance().lexeme
@@ -158,16 +166,102 @@ class DslParser(
         val statements = mutableListOf<StatementAst>()
         if (match(TokenKind.INDENT) != null) {
             while (!isAtEnd() && peek().kind != TokenKind.DEDENT) {
-                if (peek().kind == TokenKind.NEWLINE) {
+                val p = peek()
+                if (p.kind == TokenKind.NEWLINE) {
                     advance()
                     continue
                 }
-                if (peek().kind == TokenKind.AT_DIRECTIVE) break
+                if (p.kind == TokenKind.AT_DIRECTIVE && p.lexeme.equals("@override", ignoreCase = true)) {
+                    overrides.add(parseOverrideDirective())
+                    continue
+                }
+                if (p.kind == TokenKind.IDENT && p.lexeme.equals("override", ignoreCase = true)) {
+                    overrides.add(parseOverrideDirective())
+                    continue
+                }
+                if (p.kind == TokenKind.AT_DIRECTIVE) break
                 parseStatement()?.let { statements.add(it) }
             }
             match(TokenKind.DEDENT)
         }
         return SceneAst(id = sceneId, line = directive.line, props = props, statements = statements)
+    }
+
+    private fun parseOverrideDirective(): OverrideAst {
+        val cmdTok = advance() // override or @override
+        val props = linkedMapOf<String, String>()
+
+        fun consumeSingleAtom(): String? {
+            val t = peek()
+            return when (t.kind) {
+                TokenKind.NUMBER, TokenKind.DURATION, TokenKind.PERCENT -> {
+                    val first = advance().lexeme
+                    val suffixTok = peek()
+                    if (suffixTok.kind == TokenKind.IDENT &&
+                        (suffixTok.lexeme.equals("x", ignoreCase = true) || suffixTok.lexeme.equals("px", ignoreCase = true))
+                    ) {
+                        advance()
+                        "$first${suffixTok.lexeme}"
+                    } else {
+                        first
+                    }
+                }
+                else -> null
+            }
+        }
+
+        while (!isLineEnd()) {
+            val t = peek()
+            if (t.kind == TokenKind.COMMA || t.kind == TokenKind.PIPE) {
+                advance()
+                continue
+            }
+            if (t.kind != TokenKind.IDENT) {
+                advance()
+                continue
+            }
+            val keyTok = advance()
+            if (match(TokenKind.COLON) == null) {
+                addWarning(keyTok, "Expected ':' after '${keyTok.lexeme}' in override", "Example: override icon_scale:0.6..1.8 speed:1.2x")
+                continue
+            }
+            val next = peek()
+            val valueStr: String? = when (next.kind) {
+                TokenKind.NUMBER, TokenKind.DURATION, TokenKind.PERCENT, TokenKind.DOT -> {
+                    val sb = StringBuilder()
+                    consumeSingleAtom()?.let { sb.append(it) }
+                    if (peek().kind == TokenKind.DOT) {
+                        advance()
+                        if (peek().kind == TokenKind.DOT) {
+                            advance()
+                        }
+                        sb.append("..")
+                        consumeSingleAtom()?.let { sb.append(it) }
+                    }
+                    sb.toString().takeIf { it.isNotEmpty() }
+                }
+                TokenKind.SIZE_DIM -> {
+                    advance().lexeme.substringBefore('x', missingDelimiterValue = "").ifEmpty { null }
+                }
+                else -> consumeValueToken()
+            }
+            if (valueStr != null) {
+                props[keyTok.lexeme.lowercase()] = valueStr
+            } else {
+                addWarning(keyTok, "Missing value after '${keyTok.lexeme}:' in override")
+            }
+        }
+
+        val endOffset = previous().endOffset
+        skipToNewline()
+        if (props.isEmpty()) {
+            addWarning(cmdTok, "Empty override directive", "Example: override icon_scale:0.6..1.8 font_size:28..72 speed:0.5..2.0")
+        }
+        return OverrideAst(
+            line = cmdTok.line,
+            lineSpan = SourceSpan(cmdTok.line, cmdTok.startOffset, endOffset),
+            props = props
+        )
     }
 
     private fun parseStatement(): StatementAst? {

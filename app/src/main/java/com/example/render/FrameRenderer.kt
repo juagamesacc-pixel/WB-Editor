@@ -50,6 +50,7 @@ fun resolveSceneCameraState(
 ): CameraState {
     val logW = compiled.logicalWidth.toFloat().coerceAtLeast(1f)
     val logH = compiled.logicalHeight.toFloat().coerceAtLeast(1f)
+    val motionScale = (compiled.overrideSpec.movement?.apply(1.0f) ?: 1.0f).coerceIn(0f, 3.5f)
     var camZoom = 1.0f
     var camPanX = logW * 0.5f
     var camPanY = logH * 0.5f
@@ -59,9 +60,12 @@ fun resolveSceneCameraState(
         if (payload is OpPayload.Camera && timeNs >= op.startNs) {
             val rawT = ((timeNs - op.startNs).toFloat() / (op.endNs - op.startNs).coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
             val eased = op.easing.apply(rawT)
-            camZoom += (payload.targetZoom - camZoom) * eased
-            camPanX += (payload.targetPanX - camPanX) * eased
-            camPanY += (payload.targetPanY - camPanY) * eased
+            val scaledZoomTarget = 1.0f + (payload.targetZoom - 1.0f) * motionScale
+            val scaledPanXTarget = logW * 0.5f + (payload.targetPanX - logW * 0.5f) * motionScale
+            val scaledPanYTarget = logH * 0.5f + (payload.targetPanY - logH * 0.5f) * motionScale
+            camZoom += (scaledZoomTarget - camZoom) * eased
+            camPanX += (scaledPanXTarget - camPanX) * eased
+            camPanY += (scaledPanYTarget - camPanY) * eased
         }
     }
     return CameraState(camZoom.coerceAtLeast(0.05f), camPanX, camPanY)
@@ -482,17 +486,19 @@ class DeterministicFrameRenderer(
                 activeErasers.add(Triple(cutX, eb.cy, eraseProgress))
             }
 
+            val motionScale = (timeline.compiled.overrideSpec.movement?.apply(1.0f) ?: 1.0f).coerceIn(0f, 3.5f)
+
             when (val p = op.payload) {
                 is OpPayload.DrawSvg -> {
                     val key = "${p.asset}:${p.naturalOrder}"
                     val baked = timeline.svgs[key] ?: timeline.svgs.values.firstOrNull()
                     if (baked != null) {
-                        val handState = drawSvgOp(canvas, op, p, baked, drawProgress, eraseAlpha, effectiveScale)
+                        val handState = drawSvgOp(canvas, op, p, baked, drawProgress, eraseAlpha, effectiveScale, motionScale)
                         recordOpHand(handState)
                     }
                 }
                 is OpPayload.DrawImage -> {
-                    val handState = drawImageOp(canvas, op, p, timeline.images[p.path], drawProgress, eraseAlpha)
+                    val handState = drawImageOp(canvas, op, p, timeline.images[p.path], drawProgress, eraseAlpha, motionScale)
                     recordOpHand(handState)
                 }
                 is OpPayload.Chart -> {
@@ -501,17 +507,17 @@ class DeterministicFrameRenderer(
                 }
                 is OpPayload.Counter -> drawCounterOp(canvas, op, p, op.easing.apply(rawProgress), eraseAlpha)
                 is OpPayload.Text -> {
-                    val tip = drawTextOp(canvas, op, p, timeline.compiled.fontName, drawProgress, eraseAlpha, effectiveScale)
+                    val tip = drawTextOp(canvas, op, p, timeline.compiled.fontName, drawProgress, eraseAlpha, effectiveScale, motionScale)
                     if (p.style == TextAnimStyle.WRITE || p.style == TextAnimStyle.HIGHLIGHT) {
                         recordOpHand(tip, fallbackVel = 0.2f)
                     }
                 }
                 is OpPayload.Callout -> {
-                    val tip = drawCalloutOp(canvas, p, op.easing.apply(drawProgress), eraseAlpha, effectiveScale)
+                    val tip = drawCalloutOp(canvas, p, op.easing.apply(drawProgress), eraseAlpha, effectiveScale, motionScale)
                     recordOpHand(tip)
                 }
                 is OpPayload.Connect -> {
-                    val tip = drawConnectOp(canvas, p, op.easing.apply(drawProgress), eraseAlpha, effectiveScale)
+                    val tip = drawConnectOp(canvas, p, op.easing.apply(drawProgress), eraseAlpha, effectiveScale, motionScale)
                     recordOpHand(tip)
                 }
                 is OpPayload.Camera, is OpPayload.Erase -> Unit
@@ -727,7 +733,8 @@ class DeterministicFrameRenderer(
         baked: BakedSvg,
         progress: Float,
         eraseAlpha: Float,
-        effectiveScale: Float
+        effectiveScale: Float,
+        motionScale: Float
     ): HandSample? {
         val b = op.bounds
         val drawSize = min(b.width, b.height)
@@ -746,7 +753,7 @@ class DeterministicFrameRenderer(
             canvas.drawBitmap(baked.rasterFallback, null, scratch.rectF, scratch.fillPaint)
             canvas.restore()
             if (progress < 1f) {
-                val wy = sin(progress * 24f) * (drawSize * 0.25f)
+                val wy = sin(progress * 24f) * (drawSize * 0.25f * motionScale)
                 handSample = HandSample(b.cx - drawSize / 2f + revealW, b.cy + wy, 0f, 0.3f)
             }
         } else {
@@ -885,7 +892,8 @@ class DeterministicFrameRenderer(
         payload: OpPayload.DrawImage,
         bitmap: Bitmap?,
         progress: Float,
-        eraseAlpha: Float
+        eraseAlpha: Float,
+        motionScale: Float
     ): HandSample? {
         val b = op.bounds
         val halfW = b.width * 0.5f
@@ -956,7 +964,7 @@ class DeterministicFrameRenderer(
 
         canvas.restore()
         return if (progress < 0.98f) {
-            val waveY = sin(revealP * 18f) * (halfH * 0.55f)
+            val waveY = sin(revealP * 18f) * (halfH * 0.55f * motionScale)
             HandSample(b.cx - halfW + wipeW, b.cy + waveY, lift = 0f, velX = 0.4f)
         } else null
     }
@@ -1430,7 +1438,8 @@ class DeterministicFrameRenderer(
         fontName: String,
         progress: Float,
         eraseAlpha: Float,
-        effectiveScale: Float
+        effectiveScale: Float,
+        motionScale: Float
     ): HandSample? {
         val b = op.bounds
         val maxW = payload.maxWidth.roundToInt().coerceAtLeast(100)
@@ -1607,7 +1616,8 @@ class DeterministicFrameRenderer(
 
         canvas.save()
         if (payload.style == TextAnimStyle.POP) {
-            val s = 0.7f + 0.3f * op.easing.apply(progress)
+            val bounceDelta = (0.3f * motionScale).coerceIn(0f, 0.75f)
+            val s = (1f - bounceDelta) + bounceDelta * op.easing.apply(progress)
             canvas.translate(b.cx, b.cy)
             canvas.scale(s, s)
             canvas.translate(-b.cx, -b.cy)
@@ -1655,11 +1665,12 @@ class DeterministicFrameRenderer(
         payload: OpPayload.Callout,
         progress: Float,
         eraseAlpha: Float,
-        effectiveScale: Float
+        effectiveScale: Float,
+        motionScale: Float
     ): HandSample? {
         val alphaInt = (255 * eraseAlpha).roundToInt()
-        val ctrlX = (payload.fromX + payload.toX) * 0.5f + (payload.toY - payload.fromY) * 0.15f
-        val ctrlY = (payload.fromY + payload.toY) * 0.5f - 40f
+        val ctrlX = (payload.fromX + payload.toX) * 0.5f + (payload.toY - payload.fromY) * 0.15f * motionScale
+        val ctrlY = (payload.fromY + payload.toY) * 0.5f - 40f * motionScale
 
         scratch.measurePath.rewind()
         scratch.measurePath.moveTo(payload.fromX, payload.fromY)
@@ -1704,14 +1715,15 @@ class DeterministicFrameRenderer(
         payload: OpPayload.Connect,
         progress: Float,
         eraseAlpha: Float,
-        effectiveScale: Float
+        effectiveScale: Float,
+        motionScale: Float
     ): HandSample? {
         val alphaInt = (255 * eraseAlpha).roundToInt()
         scratch.measurePath.rewind()
         scratch.measurePath.moveTo(payload.fromX, payload.fromY)
         if (payload.curved) {
             val midX = (payload.fromX + payload.toX) * 0.5f
-            val midY = (payload.fromY + payload.toY) * 0.5f - 60f
+            val midY = (payload.fromY + payload.toY) * 0.5f - 60f * motionScale
             scratch.measurePath.quadTo(midX, midY, payload.toX, payload.toY)
         } else {
             scratch.measurePath.lineTo(payload.toX, payload.toY)

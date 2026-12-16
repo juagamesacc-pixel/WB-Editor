@@ -15,16 +15,41 @@ object DslCompiler {
     fun compile(
         source: String,
         defaultCursorOverride: CursorStyle? = null,
-        voiceDurationProvider: VoiceDurationProvider = DeterministicVoiceEstimator
+        voiceDurationProvider: VoiceDurationProvider = DeterministicVoiceEstimator,
+        defaultOverrideSource: String? = null
     ): CompiledTimeline {
         val (tokens, lexDiagnostics) = DslLexer.tokenize(source)
         val (ast, parseDiagnostics) = DslParser(tokens, lexDiagnostics).parse()
         val diagnostics = parseDiagnostics.toMutableList()
 
+        val defaultOverrideSpec = if (!defaultOverrideSource.isNullOrBlank()) {
+            OverrideScriptHelper.parseOverrideOnly(defaultOverrideSource).spec
+        } else {
+            OverrideSpec()
+        }
+        val scriptOverrideSpec = OverrideScriptHelper.fromAstList(ast.overrides, diagnostics)
+        val overrideSpec = defaultOverrideSpec.merge(scriptOverrideSpec)
+
         val logicalW = ast.canvasWidth
         val logicalH = ast.canvasHeight
-        val theme = resolveTheme(ast.themeName)
-        val scriptDefaultHand = ast.defaultHand ?: defaultCursorOverride ?: CursorStyle.MARKER
+        val effectiveThemeName = overrideSpec.themeName ?: ast.themeName
+        val effectiveFontName = overrideSpec.fontName ?: ast.fontName
+        val theme = resolveTheme(effectiveThemeName)
+        val scriptDefaultHand = overrideSpec.hand ?: ast.defaultHand ?: defaultCursorOverride ?: CursorStyle.MARKER
+        val effectiveSpeed = (overrideSpec.speed?.apply(1.0f) ?: 1.0f).coerceIn(0.15f, 8.0f)
+        val motionScale = (overrideSpec.movement?.apply(1.0f) ?: 1.0f).coerceIn(0f, 3.5f)
+
+        fun applyDurationConstraint(rawNs: Long, minNs: Long = 100_000_000L): Long {
+            if (rawNs <= 0L) return 0L
+            if (effectiveSpeed == 1.0f && overrideSpec.durationSec == null) {
+                return rawNs.coerceAtLeast(minNs)
+            }
+            var sec = (rawNs / 1_000_000_000.0) / effectiveSpeed
+            overrideSpec.durationSec?.let { constraint ->
+                sec = constraint.apply(sec.toFloat()).toDouble()
+            }
+            return (sec * 1_000_000_000.0).toLong().coerceAtLeast(minNs)
+        }
 
         val scenesIr = mutableListOf<SceneIR>()
         val ops = mutableListOf<TimelineOp>()
@@ -43,8 +68,8 @@ object DslCompiler {
 
         sceneList.forEachIndexed { sceneIndex, scene ->
             val sceneStartNs = timelineCursorNs
-            val bgColor = parseColorOrDefault(scene.props["bg"], theme.bgArgb)
-            val sceneHand = scene.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: scriptDefaultHand
+            val bgColor = overrideSpec.bgColorArgb ?: parseColorOrDefault(scene.props["bg"], theme.bgArgb)
+            val sceneHand = overrideSpec.hand ?: scene.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: scriptDefaultHand
             val voiceText = scene.props["voice"]?.takeIf { it.isNotBlank() }
             val musicPath = scene.props["music"]?.takeIf { it.isNotBlank() }
 
@@ -56,8 +81,16 @@ object DslCompiler {
 
             fun computeStartLocal(timing: TimingPrefix): Long = when (timing) {
                 is TimingPrefix.Sequential -> sceneLocalCursorNs
-                is TimingPrefix.ParallelOffset -> (prevLocalStartNs + timing.offsetNs).coerceAtLeast(0L)
-                is TimingPrefix.Absolute -> timing.timeNs.coerceAtLeast(0L)
+                is TimingPrefix.ParallelOffset -> if (effectiveSpeed == 1.0f) {
+                    (prevLocalStartNs + timing.offsetNs).coerceAtLeast(0L)
+                } else {
+                    (prevLocalStartNs + (timing.offsetNs / effectiveSpeed).toLong()).coerceAtLeast(0L)
+                }
+                is TimingPrefix.Absolute -> if (effectiveSpeed == 1.0f) {
+                    timing.timeNs.coerceAtLeast(0L)
+                } else {
+                    (timing.timeNs / effectiveSpeed).toLong().coerceAtLeast(0L)
+                }
             }
 
             fun emitOp(
@@ -71,25 +104,29 @@ object DslCompiler {
 
                 when (cmd) {
                     is CommandAst.Wait -> {
-                        val endLocal = localStart + cmd.durationNs
+                        val waitDur = applyDurationConstraint(cmd.durationNs, minNs = 50_000_000L)
+                        val endLocal = localStart + waitDur
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, endLocal)
                     }
                     is CommandAst.Transition -> {
                         transitionKind = cmd.kind
-                        transitionDurationNs = cmd.durationNs
-                        if (cmd.kind != TransitionKind.NONE && cmd.sfx != SfxKind.NONE) {
-                            val chosenSfx = if (cmd.sfx == SfxKind.AUTO) SfxKind.WHOOSH else cmd.sfx
-                            val sceneEndGuess = sceneStartNs + max(sceneLocalCursorNs, localStart + cmd.durationNs)
-                            val transStart = (sceneEndGuess - cmd.durationNs).coerceAtLeast(sceneStartNs)
-                            sfxEvents.add(SfxEvent(transStart, chosenSfx, cmd.durationNs.coerceIn(180_000_000L, 650_000_000L), gain = 0.78f))
+                        val transDur = applyDurationConstraint(cmd.durationNs, minNs = 80_000_000L)
+                        transitionDurationNs = transDur
+                        val effectiveSfx = overrideSpec.sfx ?: cmd.sfx
+                        if (cmd.kind != TransitionKind.NONE && effectiveSfx != SfxKind.NONE) {
+                            val chosenSfx = if (effectiveSfx == SfxKind.AUTO) SfxKind.WHOOSH else effectiveSfx
+                            val sceneEndGuess = sceneStartNs + max(sceneLocalCursorNs, localStart + transDur)
+                            val transStart = (sceneEndGuess - transDur).coerceAtLeast(sceneStartNs)
+                            sfxEvents.add(SfxEvent(transStart, chosenSfx, transDur.coerceIn(180_000_000L, 650_000_000L), gain = 0.78f))
                         }
                         prevLocalStartNs = localStart
-                        sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + cmd.durationNs)
+                        sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + transDur)
                     }
                     is CommandAst.Sfx -> {
-                        if (cmd.kind != SfxKind.NONE) {
-                            sfxEvents.add(SfxEvent(absStart, cmd.kind, 380_000_000L, gain = 0.85f))
+                        val chosen = overrideSpec.sfx ?: cmd.kind
+                        if (chosen != SfxKind.NONE && chosen != SfxKind.AUTO) {
+                            sfxEvents.add(SfxEvent(absStart, chosen, 380_000_000L, gain = 0.85f))
                         }
                     }
                     is CommandAst.LayoutBlock -> {
@@ -113,8 +150,8 @@ object DslCompiler {
                             val cy = margin + r * (cellH + gap) + cellH / 2f
                             val bounds = AnchorBounds(cx, cy, cellW * 0.85f, cellH * 0.85f)
                             val itemStart = if (idx == 0) localStart else when (item.timing) {
-                                is TimingPrefix.ParallelOffset -> (prevLocalStartNs + item.timing.offsetNs).coerceAtLeast(0L)
-                                is TimingPrefix.Absolute -> item.timing.timeNs
+                                is TimingPrefix.ParallelOffset -> (prevLocalStartNs + (item.timing.offsetNs / effectiveSpeed).toLong()).coerceAtLeast(0L)
+                                is TimingPrefix.Absolute -> (item.timing.timeNs / effectiveSpeed).toLong()
                                 is TimingPrefix.Sequential -> sceneLocalCursorNs
                             }
                             emitOp(item, item.command, bounds, itemStart)
@@ -122,8 +159,10 @@ object DslCompiler {
                     }
                     is CommandAst.Draw -> {
                         val opId = stmt.idTag ?: "op_${++opCounter}"
-                        val scale = cmd.props["scale"]?.toFloatOrNull()?.coerceIn(0.2f, 5f) ?: 1.0f
-                        val baseSize = (minOf(logicalW, logicalH) * 0.24f) * scale
+                        val rawScale = cmd.props["scale"]?.toFloatOrNull()?.coerceIn(0.2f, 5f) ?: 1.0f
+                        var scale = (overrideSpec.iconScale?.apply(rawScale) ?: rawScale).coerceIn(0.15f, 6f)
+                        val defaultDim = minOf(logicalW, logicalH) * 0.24f
+                        val baseSize = defaultDim * scale
                         val (cx, cy) = resolvePoint(
                             cmd.position,
                             logicalW,
@@ -133,25 +172,39 @@ object DslCompiler {
                         )
                         val clamped = clampPoint(cx, cy, logicalW, logicalH, 60f)
                         val sizePair = parseSizePair(cmd.props["size"])
-                        val hasExplicitScale = cmd.props.containsKey("scale")
-                        val w = sizePair?.first ?: if (slotBounds != null) {
+                        val hasExplicitScale = cmd.props.containsKey("scale") || overrideSpec.iconScale != null
+                        var w = sizePair?.first ?: if (slotBounds != null) {
                             if (hasExplicitScale) slotBounds.width * scale else slotBounds.width
                         } else baseSize
-                        val h = sizePair?.second ?: if (slotBounds != null) {
+                        var h = sizePair?.second ?: if (slotBounds != null) {
                             if (hasExplicitScale) slotBounds.height * scale else slotBounds.height
                         } else baseSize
+
+                        overrideSpec.iconSize?.let { c ->
+                            w = c.apply(w).coerceIn(24f, 4000f)
+                            h = c.apply(h).coerceIn(24f, 4000f)
+                        }
+                        overrideSpec.universalSize?.let { c ->
+                            w = c.apply(w).coerceIn(24f, 4000f)
+                            h = c.apply(h).coerceIn(24f, 4000f)
+                        }
+                        if (overrideSpec.iconSize != null || overrideSpec.universalSize != null) {
+                            scale = (minOf(w, h) / defaultDim.coerceAtLeast(1f)).coerceIn(0.15f, 6f)
+                        }
+
                         val bounds = AnchorBounds(clamped.first, clamped.second, w, h)
                         anchors[opId] = bounds
 
-                        val dur = cmd.durationNs.coerceAtLeast(100_000_000L)
+                        val dur = applyDurationConstraint(cmd.durationNs, minNs = 100_000_000L)
                         val absEnd = absStart + dur
-                        val hand = cmd.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: sceneHand
-                        val color = parseColorOrDefault(cmd.props["color"], theme.inkArgb)
-                        val strokeW = cmd.props["stroke"]?.toFloatOrNull()?.coerceIn(1f, 32f) ?: 6f
+                        val hand = overrideSpec.hand ?: cmd.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: sceneHand
+                        val color = overrideSpec.colorArgb ?: parseColorOrDefault(cmd.props["color"], theme.inkArgb)
+                        val rawStroke = cmd.props["stroke"]?.toFloatOrNull()?.coerceIn(1f, 32f) ?: 6f
+                        val strokeW = (overrideSpec.strokeWidth?.apply(rawStroke) ?: rawStroke).coerceIn(1f, 36f)
                         val natural = cmd.props["order"]?.equals("natural", ignoreCase = true) ?: true
-                        val fillMode = SvgFillMode.fromDsl(cmd.props["outline"])
-                        val easing = EasingType.fromDsl(cmd.props["ease"])
-                        val sfxProp = SfxKind.fromDsl(cmd.props["sfx"])
+                        val fillMode = overrideSpec.fillMode ?: SvgFillMode.fromDsl(cmd.props["outline"])
+                        val easing = overrideSpec.easing ?: EasingType.fromDsl(cmd.props["ease"])
+                        val sfxProp = overrideSpec.sfx ?: SfxKind.fromDsl(cmd.props["sfx"])
 
                         val payload: OpPayload = if (cmd.asset is AssetRef.Image) {
                             OpPayload.DrawImage(
@@ -204,8 +257,17 @@ object DslCompiler {
                     is CommandAst.Chart -> {
                         val opId = stmt.idTag ?: "chart_${++opCounter}"
                         val sizePair = parseSizePair(cmd.props["size"])
-                        val w = sizePair?.first ?: (slotBounds?.width ?: (logicalW * 0.42f))
-                        val h = sizePair?.second ?: (slotBounds?.height ?: (logicalH * 0.44f))
+                        val chartScale = (overrideSpec.chartScale?.apply(1.0f) ?: 1.0f).coerceIn(0.25f, 3.0f)
+                        var w = (sizePair?.first ?: (slotBounds?.width ?: (logicalW * 0.42f))) * chartScale
+                        var h = (sizePair?.second ?: (slotBounds?.height ?: (logicalH * 0.44f))) * chartScale
+                        overrideSpec.chartSize?.let { c ->
+                            w = c.apply(w).coerceIn(120f, 4000f)
+                            h = c.apply(h).coerceIn(120f, 4000f)
+                        }
+                        overrideSpec.universalSize?.let { c ->
+                            w = c.apply(w).coerceIn(120f, 4000f)
+                            h = c.apply(h).coerceIn(120f, 4000f)
+                        }
                         val (cx, cy) = resolvePoint(
                             cmd.position,
                             logicalW,
@@ -217,12 +279,12 @@ object DslCompiler {
                         val bounds = AnchorBounds(cx, cy, w, h, subAnchors)
                         anchors[opId] = bounds
 
-                        val dur = cmd.durationNs.coerceAtLeast(150_000_000L)
-                        val color = parseColorOrDefault(cmd.props["color"], theme.accentArgb)
-                        val accent = parseColorOrDefault(cmd.props["accent"], theme.secondaryArgb)
-                        val hand = cmd.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: sceneHand
-                        val easing = EasingType.fromDsl(cmd.props["ease"])
-                        val sfxProp = SfxKind.fromDsl(cmd.props["sfx"])
+                        val dur = applyDurationConstraint(cmd.durationNs, minNs = 120_000_000L)
+                        val color = overrideSpec.colorArgb ?: parseColorOrDefault(cmd.props["color"], theme.accentArgb)
+                        val accent = overrideSpec.accentArgb ?: parseColorOrDefault(cmd.props["accent"], theme.secondaryArgb)
+                        val hand = overrideSpec.hand ?: cmd.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: sceneHand
+                        val easing = overrideSpec.easing ?: EasingType.fromDsl(cmd.props["ease"])
+                        val sfxProp = overrideSpec.sfx ?: SfxKind.fromDsl(cmd.props["sfx"])
 
                         ops.add(
                             TimelineOp(
@@ -264,17 +326,22 @@ object DslCompiler {
                             slotBounds?.cx ?: (logicalW / 2f),
                             slotBounds?.cy ?: (logicalH / 2f)
                         )
-                        val fontSize = cmd.props["size"]?.toFloatOrNull()?.coerceIn(24f, 240f) ?: 92f
+                        val rawFontSize = cmd.props["size"]?.toFloatOrNull()?.coerceIn(24f, 240f) ?: 92f
+                        val fontSize = (overrideSpec.counterSize?.apply(rawFontSize)
+                            ?: overrideSpec.universalSize?.apply(rawFontSize)
+                            ?: overrideSpec.fontSize?.apply(rawFontSize)
+                            ?: rawFontSize).coerceIn(18f, 260f)
                         val bounds = AnchorBounds(cx, cy, slotBounds?.width ?: 420f, slotBounds?.height ?: 160f)
                         anchors[opId] = bounds
 
-                        val dur = cmd.durationNs.coerceAtLeast(150_000_000L)
-                        val color = parseColorOrDefault(cmd.props["color"], theme.accentArgb)
+                        val dur = applyDurationConstraint(cmd.durationNs, minNs = 120_000_000L)
+                        val color = overrideSpec.colorArgb ?: parseColorOrDefault(cmd.props["color"], theme.accentArgb)
                         val decimals = cmd.props["decimals"]?.toIntOrNull()?.coerceIn(0, 4)
                             ?: if (cmd.toValue % 1f != 0f || cmd.fromValue % 1f != 0f) 1 else 0
                         val prefix = cmd.props["prefix"] ?: ""
                         val suffix = cmd.props["suffix"] ?: ""
-                        val sfxProp = SfxKind.fromDsl(cmd.props["sfx"])
+                        val easing = overrideSpec.easing ?: EasingType.fromDsl(cmd.props["ease"])
+                        val sfxProp = overrideSpec.sfx ?: SfxKind.fromDsl(cmd.props["sfx"])
 
                         ops.add(
                             TimelineOp(
@@ -283,7 +350,7 @@ object DslCompiler {
                                 startNs = absStart,
                                 endNs = absStart + dur,
                                 zIndex = zCounter++,
-                                easing = EasingType.fromDsl(cmd.props["ease"]),
+                                easing = easing,
                                 bounds = bounds,
                                 line = stmt.line,
                                 sourceSpan = stmt.lineSpan,
@@ -320,18 +387,23 @@ object DslCompiler {
                             slotBounds?.cx ?: (logicalW / 2f),
                             slotBounds?.cy ?: (logicalH * 0.16f)
                         )
-                        val fontSize = cmd.props["size"]?.toFloatOrNull()?.coerceIn(18f, 180f) ?: 56f
+                        val rawFontSize = cmd.props["size"]?.toFloatOrNull()?.coerceIn(18f, 180f) ?: 56f
+                        val fontSize = (overrideSpec.fontSize?.apply(rawFontSize)
+                            ?: overrideSpec.universalSize?.apply(rawFontSize)
+                            ?: rawFontSize).coerceIn(14f, 200f)
                         val maxW = cmd.props["width"]?.toFloatOrNull() ?: (slotBounds?.width ?: (logicalW * 0.8f))
                         val bounds = AnchorBounds(cx, cy, maxW, fontSize * 2.2f)
                         anchors[opId] = bounds
 
-                        val dur = cmd.durationNs.coerceAtLeast(120_000_000L)
-                        val color = parseColorOrDefault(cmd.props["color"], theme.inkArgb)
-                        val highlight = parseColorOrDefault(cmd.props["bg"], 0x66FFE066)
-                        val style = TextAnimStyle.fromDsl(cmd.props["style"])
+                        val dur = applyDurationConstraint(cmd.durationNs, minNs = 100_000_000L)
+                        val color = overrideSpec.colorArgb ?: parseColorOrDefault(cmd.props["color"], theme.inkArgb)
+                        val highlight = overrideSpec.accentArgb?.let { (it and 0x00FFFFFF) or 0x66000000 }
+                            ?: parseColorOrDefault(cmd.props["bg"], 0x66FFE066)
+                        val style = overrideSpec.textStyle ?: TextAnimStyle.fromDsl(cmd.props["style"])
                         val alignCenter = cmd.props["align"]?.lowercase() != "left"
-                        val hand = cmd.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: sceneHand
-                        val sfxProp = SfxKind.fromDsl(cmd.props["sfx"])
+                        val hand = overrideSpec.hand ?: cmd.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: sceneHand
+                        val easing = overrideSpec.easing ?: EasingType.fromDsl(cmd.props["ease"])
+                        val sfxProp = overrideSpec.sfx ?: SfxKind.fromDsl(cmd.props["sfx"])
 
                         ops.add(
                             TimelineOp(
@@ -340,7 +412,7 @@ object DslCompiler {
                                 startNs = absStart,
                                 endNs = absStart + dur,
                                 zIndex = zCounter++,
-                                easing = EasingType.fromDsl(cmd.props["ease"]),
+                                easing = easing,
                                 bounds = bounds,
                                 line = stmt.line,
                                 sourceSpan = stmt.lineSpan,
@@ -381,15 +453,16 @@ object DslCompiler {
                         val offsetPair = parseSizePair(cmd.props["offset"]) ?: (0f to -140f)
                         val toX = targetAnchor.cx
                         val toY = targetAnchor.cy - (targetAnchor.height * 0.35f)
-                        val fromX = (toX + offsetPair.first).coerceIn(120f, logicalW - 120f)
-                        val fromY = (toY + offsetPair.second).coerceIn(80f, logicalH - 80f)
+                        val fromX = (toX + offsetPair.first * motionScale).coerceIn(120f, logicalW - 120f)
+                        val fromY = (toY + offsetPair.second * motionScale).coerceIn(80f, logicalH - 80f)
                         val bounds = AnchorBounds(fromX, fromY, 260f, 80f)
                         anchors[opId] = bounds
 
-                        val dur = cmd.durationNs.coerceAtLeast(150_000_000L)
-                        val color = parseColorOrDefault(cmd.props["color"], theme.secondaryArgb)
-                        val hand = cmd.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: sceneHand
-                        val sfxProp = SfxKind.fromDsl(cmd.props["sfx"])
+                        val dur = applyDurationConstraint(cmd.durationNs, minNs = 120_000_000L)
+                        val color = overrideSpec.colorArgb ?: parseColorOrDefault(cmd.props["color"], theme.secondaryArgb)
+                        val hand = overrideSpec.hand ?: cmd.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: sceneHand
+                        val easing = overrideSpec.easing ?: EasingType.CUBIC_OUT
+                        val sfxProp = overrideSpec.sfx ?: SfxKind.fromDsl(cmd.props["sfx"])
 
                         ops.add(
                             TimelineOp(
@@ -398,7 +471,7 @@ object DslCompiler {
                                 startNs = absStart,
                                 endNs = absStart + dur,
                                 zIndex = zCounter++,
-                                easing = EasingType.CUBIC_OUT,
+                                easing = easing,
                                 bounds = bounds,
                                 line = stmt.line,
                                 sourceSpan = stmt.lineSpan,
@@ -427,12 +500,13 @@ object DslCompiler {
                         val a = resolveTargetAnchor(cmd.fromTarget, anchors, diagnostics, stmt.line)
                         val b = resolveTargetAnchor(cmd.toTarget, anchors, diagnostics, stmt.line)
                         val bounds = AnchorBounds((a.cx + b.cx) / 2f, (a.cy + b.cy) / 2f, kotlin.math.abs(b.cx - a.cx), kotlin.math.abs(b.cy - a.cy))
-                        val dur = cmd.durationNs.coerceAtLeast(150_000_000L)
-                        val color = parseColorOrDefault(cmd.props["color"], theme.inkArgb)
+                        val dur = applyDurationConstraint(cmd.durationNs, minNs = 120_000_000L)
+                        val color = overrideSpec.colorArgb ?: parseColorOrDefault(cmd.props["color"], theme.inkArgb)
                         val curved = cmd.props["style"]?.lowercase() != "straight"
                         val dashed = cmd.props["dashed"]?.equals("true", ignoreCase = true) ?: false
-                        val hand = cmd.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: sceneHand
-                        val sfxProp = SfxKind.fromDsl(cmd.props["sfx"])
+                        val hand = overrideSpec.hand ?: cmd.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: sceneHand
+                        val easing = overrideSpec.easing ?: EasingType.CUBIC_IN_OUT
+                        val sfxProp = overrideSpec.sfx ?: SfxKind.fromDsl(cmd.props["sfx"])
 
                         ops.add(
                             TimelineOp(
@@ -441,7 +515,7 @@ object DslCompiler {
                                 startNs = absStart,
                                 endNs = absStart + dur,
                                 zIndex = zCounter++,
-                                easing = EasingType.CUBIC_IN_OUT,
+                                easing = easing,
                                 bounds = bounds,
                                 line = stmt.line,
                                 sourceSpan = stmt.lineSpan,
@@ -468,7 +542,7 @@ object DslCompiler {
                     }
                     is CommandAst.Erase -> {
                         val opId = stmt.idTag ?: "erase_${++opCounter}"
-                        val dur = cmd.durationNs.coerceAtLeast(120_000_000L)
+                        val dur = applyDurationConstraint(cmd.durationNs, minNs = 100_000_000L)
                         ops.add(
                             TimelineOp(
                                 opId = opId,
@@ -488,7 +562,9 @@ object DslCompiler {
                                 )
                             )
                         )
-                        sfxEvents.add(SfxEvent(absStart, SfxKind.ERASE, dur, gain = 0.70f))
+                        if (overrideSpec.sfx != SfxKind.NONE) {
+                            sfxEvents.add(SfxEvent(absStart, SfxKind.ERASE, dur, gain = 0.70f))
+                        }
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
                     }
@@ -500,8 +576,10 @@ object DslCompiler {
                             targetAnchor != null -> targetAnchor.cx to targetAnchor.cy
                             else -> (logicalW / 2f) to (logicalH / 2f)
                         }
-                        val zoom = (cmd.zoom ?: if (targetAnchor != null) 1.35f else 1.0f).coerceIn(0.4f, 4.0f)
-                        val dur = cmd.durationNs.coerceAtLeast(150_000_000L)
+                        val rawZoom = cmd.zoom ?: if (targetAnchor != null) 1.35f else 1.0f
+                        val zoom = (overrideSpec.zoom?.apply(rawZoom) ?: rawZoom).coerceIn(0.4f, 4.0f)
+                        val dur = applyDurationConstraint(cmd.durationNs, minNs = 120_000_000L)
+                        val easing = overrideSpec.easing ?: cmd.easing
                         ops.add(
                             TimelineOp(
                                 opId = opId,
@@ -509,7 +587,7 @@ object DslCompiler {
                                 startNs = absStart,
                                 endNs = absStart + dur,
                                 zIndex = zCounter++,
-                                easing = cmd.easing,
+                                easing = easing,
                                 bounds = AnchorBounds(panX, panY, logicalW / zoom, logicalH / zoom),
                                 line = stmt.line,
                                 sourceSpan = stmt.lineSpan,
@@ -522,7 +600,10 @@ object DslCompiler {
                                 )
                             )
                         )
-                        sfxEvents.add(SfxEvent(absStart, SfxKind.WHOOSH, dur.coerceAtMost(450_000_000L), gain = 0.48f))
+                        val camSfx = overrideSpec.sfx ?: SfxKind.WHOOSH
+                        if (camSfx != SfxKind.NONE) {
+                            sfxEvents.add(SfxEvent(absStart, if (camSfx == SfxKind.AUTO) SfxKind.WHOOSH else camSfx, dur.coerceAtMost(450_000_000L), gain = 0.48f))
+                        }
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
                     }
@@ -569,15 +650,16 @@ object DslCompiler {
             logicalWidth = logicalW,
             logicalHeight = logicalH,
             fps = ast.fps,
-            themeName = ast.themeName,
-            fontName = ast.fontName,
+            themeName = effectiveThemeName,
+            fontName = effectiveFontName,
             totalDurationNs = maxOf(timelineCursorNs, 1_000_000_000L),
             scenes = scenesIr,
             ops = sortedOps,
             diagnostics = diagnostics,
             hasEstimatedVoice = hasEstimatedVoice,
             sfxEvents = sortedSfx,
-            overlaps = overlaps
+            overlaps = overlaps,
+            overrideSpec = overrideSpec
         )
     }
 

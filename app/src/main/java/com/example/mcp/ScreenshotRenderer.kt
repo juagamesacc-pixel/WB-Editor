@@ -8,6 +8,7 @@ import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
+import com.example.data.OverrideSettingsRepository
 import com.example.dsl.CompiledTimeline
 import com.example.dsl.CursorStyle
 import com.example.dsl.DslCompiler
@@ -39,7 +40,8 @@ data class ScreenshotRenderResult(
 
 class ScreenshotRenderer(
     private val context: Context,
-    private val svgRepo: SvgAssetRepository
+    private val svgRepo: SvgAssetRepository,
+    private val overrideSettingsRepo: OverrideSettingsRepository? = null
 ) {
     private val renderer = DeterministicFrameRenderer(context)
 
@@ -53,9 +55,14 @@ class ScreenshotRenderer(
         requestedHeight: Int? = null,
         showOpBounds: Boolean = false,
         format: String = "png",
-        defaultCursorOverride: CursorStyle? = null
+        defaultCursorOverride: CursorStyle? = null,
+        defaultOverrideSource: String? = null
     ): ScreenshotRenderResult {
-        val compiled = DslCompiler.compile(scriptSource, defaultCursorOverride = defaultCursorOverride)
+        val compiled = DslCompiler.compile(
+            source = scriptSource,
+            defaultCursorOverride = defaultCursorOverride,
+            defaultOverrideSource = defaultOverrideSource ?: overrideSettingsRepo?.currentScript()
+        )
         val targetScene = if (!sceneId.isNullOrBlank()) {
             compiled.scenes.firstOrNull { it.id.equals(sceneId, ignoreCase = true) }
         } else {
@@ -170,9 +177,14 @@ class ScreenshotRenderer(
         projectId: String,
         scriptSource: String,
         defaultCursorOverride: CursorStyle? = null,
-        requestedWidth: Int = 240
+        requestedWidth: Int = 240,
+        defaultOverrideSource: String? = null
     ): Bitmap? {
-        val compiled = DslCompiler.compile(scriptSource, defaultCursorOverride = defaultCursorOverride)
+        val compiled = DslCompiler.compile(
+            source = scriptSource,
+            defaultCursorOverride = defaultCursorOverride,
+            defaultOverrideSource = defaultOverrideSource ?: overrideSettingsRepo?.currentScript()
+        )
         val firstScene = compiled.scenes.firstOrNull()
         val targetTimeNs = if (firstScene != null) {
             val dur = (firstScene.endNs - firstScene.startNs).coerceAtLeast(1L)

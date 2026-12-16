@@ -176,5 +176,74 @@ class ScribeForgeRobolectricTest {
         assertTrue(baked.contours.any { it.hasStroke && it.strokeColor == 0xFF0F172A.toInt() })
         assertTrue(baked.contours.any { it.hasFill && it.fillColor == 0xFF15803D.toInt() })
     }
-}
 
+    @Test
+    fun `cloudflare tunnel manager resolves libcloudflared from nativeLibraryDir and fallback names`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val fakeLibRoot = File(context.cacheDir, "fake_lib_root").apply { mkdirs() }
+        val arm64Dir = File(fakeLibRoot, "arm64").apply { mkdirs() }
+        context.applicationInfo.nativeLibraryDir = arm64Dir.absolutePath
+
+        val mgr = com.example.mcp.CloudflareTunnelManager(context)
+        assertFalse(mgr.isBinaryAvailable())
+
+        val namedCloudflared = File(arm64Dir, "cloudflared").apply { writeBytes(ByteArray(32) { 1 }) }
+        assertTrue(mgr.isBinaryAvailable())
+        assertEquals(namedCloudflared.absolutePath, mgr.resolveBinaryFile().absolutePath)
+
+        val canonicalLib = File(arm64Dir, "libcloudflared.so").apply { writeBytes(ByteArray(32) { 2 }) }
+        assertTrue(mgr.isBinaryAvailable())
+        assertEquals(canonicalLib.absolutePath, mgr.resolveBinaryFile().absolutePath)
+
+        fakeLibRoot.deleteRecursively()
+    }
+
+    @Test
+    fun `sfx synthesizer scales PCM duration and builds playable timeline clips`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val shortScribble = com.example.audio.SfxSynthesizer.getPcm(com.example.dsl.SfxKind.SCRIBBLE, 300_000_000L)
+        val longScribble = com.example.audio.SfxSynthesizer.getPcm(com.example.dsl.SfxKind.SCRIBBLE, 1_500_000_000L)
+        assertTrue("Long scribble should contain more PCM samples", longScribble.size > shortScribble.size * 3)
+        assertTrue("Scribble PCM should have audible amplitude", longScribble.maxOf { kotlin.math.abs(it.toInt()) } > 4_000)
+
+        val script = """
+            @canvas 1080x1920
+            @scene s1
+              draw icon:brain "AI" at (540, 800) scale:1.5 in 1.2s
+              counter 0 to 100 at (540, 1400) in 1.0s
+        """.trimIndent()
+        val compiled = DslCompiler.compile(script)
+        val clips = com.example.audio.AudioMixBuilder.buildClips(context, "test_sfx_proj", compiled, includeAudio = true)
+        assertTrue(clips.isNotEmpty())
+        assertTrue(clips.all { it.gain > 0f && it.pcm48kStereo.isNotEmpty() })
+    }
+
+    @Test
+    fun `large scaled icon with caption renders cleanly and portrait AVC preset remains supported`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = SvgAssetRepository { File(context.filesDir, "caption_test_projects") }
+        val script = """
+            @canvas 1080x1920
+            @scene s1 | bg:#0F172A
+              draw icon:brain "AI" at (540, 900) scale:2.2 in 1.0s
+        """.trimIndent()
+        val compiled = DslCompiler.compile(script)
+        val bakedBrain = repo.getOrBake(AssetRef.Icon("brain"), naturalOrder = true)
+        val timeline = BakedTimeline(compiled, mapOf("${AssetRef.Icon("brain")}:true" to bakedBrain))
+        val renderer = DeterministicFrameRenderer(context)
+        val bmp = Bitmap.createBitmap(540, 960, Bitmap.Config.ARGB_8888)
+        renderer.render(Canvas(bmp), timeline, compiled.totalDurationNs, Viewport(540, 960))
+        bmp.recycle()
+
+        val portraitPreset = EncoderProfileSelector.probePreset(
+            res = ExportResolution.FHD_1080,
+            fps = 30,
+            codec = com.example.encoder.ExportCodec.AVC,
+            logicalWidth = 1080,
+            logicalHeight = 1920
+        )
+        assertTrue(portraitPreset.supported)
+        assertEquals(0, portraitPreset.targetWidth % 2)
+        assertEquals(0, portraitPreset.targetHeight % 2)
+    }
+}

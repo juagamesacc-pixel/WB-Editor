@@ -248,29 +248,77 @@ class EglVideoExporter(
         val w = preset.targetWidth
         val h = preset.targetHeight
         val fps = preset.fps
+        val attempts = buildList {
+            if (!preset.codecName.isNullOrBlank()) {
+                add(preset.codecName to true)
+                add(preset.codecName to false)
+            }
+            add(null to true)
+            add(null to false)
+        }.distinct()
 
+        for ((codecName, withColorSpec) in attempts) {
+            if (cancelFlag.get()) return false
+            outFile.delete()
+            val ok = attemptEncodeVideoTrackEgl(
+                bakedTimeline = bakedTimeline,
+                preset = preset,
+                w = w,
+                h = h,
+                fps = fps,
+                codecName = codecName,
+                withColorSpec = withColorSpec,
+                windowStartNs = windowStartNs,
+                totalFrames = totalFrames,
+                outFile = outFile,
+                cancelFlag = cancelFlag,
+                onFrame = onFrame
+            )
+            if (ok && outFile.exists() && outFile.length() > 0L) return true
+        }
+        return false
+    }
+
+    private fun attemptEncodeVideoTrackEgl(
+        bakedTimeline: BakedTimeline,
+        preset: ExportPresetConfig,
+        w: Int,
+        h: Int,
+        fps: Int,
+        codecName: String?,
+        withColorSpec: Boolean,
+        windowStartNs: Long,
+        totalFrames: Int,
+        outFile: File,
+        cancelFlag: AtomicBoolean,
+        onFrame: (Int) -> Unit
+    ): Boolean {
         val format = MediaFormat.createVideoFormat(preset.codec.mimeType, w, h).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, preset.bitrateBps)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
             // BT.709 Limited Range prevents washed-out whiteboard whites on YouTube/iOS
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            if (withColorSpec && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
                 setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
                 setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
             }
         }
 
-        val codec = if (!preset.codecName.isNullOrBlank()) {
-            MediaCodec.createByCodecName(preset.codecName)
-        } else {
-            MediaCodec.createEncoderByType(preset.codec.mimeType)
+        val codec = try {
+            if (!codecName.isNullOrBlank()) {
+                MediaCodec.createByCodecName(codecName)
+            } else {
+                MediaCodec.createEncoderByType(preset.codec.mimeType)
+            }
+        } catch (_: Exception) {
+            return false
         }
 
         var inputSurface: Surface? = null
         var eglHelper: EglSurfaceBlitter? = null
-        val muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        var muxer: MediaMuxer? = null
         var muxerStarted = false
         var trackIndex = -1
         val bufInfo = MediaCodec.BufferInfo()
@@ -282,6 +330,7 @@ class EglVideoExporter(
         val viewport = Viewport(w, h)
 
         return try {
+            muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             inputSurface = codec.createInputSurface()
             eglHelper = EglSurfaceBlitter(inputSurface, w, h)
@@ -357,8 +406,8 @@ class EglVideoExporter(
             inputSurface?.release()
             try { codec.stop() } catch (_: Exception) {}
             try { codec.release() } catch (_: Exception) {}
-            try { if (muxerStarted) muxer.stop() } catch (_: Exception) {}
-            try { muxer.release() } catch (_: Exception) {}
+            try { if (muxerStarted) muxer?.stop() } catch (_: Exception) {}
+            try { muxer?.release() } catch (_: Exception) {}
         }
     }
 
@@ -396,7 +445,7 @@ class EglVideoExporter(
                 info.offset = 0
                 info.size = sampleSize
                 info.presentationTimeUs = aExt.sampleTime
-                info.flags = aExt.sampleFlags
+                info.flags = if ((aExt.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                 muxer.writeSampleData(aTrack, buffer, info)
                 aExt.advance()
             }
@@ -473,7 +522,7 @@ private class EglSurfaceBlitter(
         val version = IntArray(2)
         EGL14.eglInitialize(eglDisplay, version, 0, version, 1)
 
-        val attribList = intArrayOf(
+        val attribWithAlpha = intArrayOf(
             EGL14.EGL_RED_SIZE, 8,
             EGL14.EGL_GREEN_SIZE, 8,
             EGL14.EGL_BLUE_SIZE, 8,
@@ -482,9 +531,21 @@ private class EglSurfaceBlitter(
             0x3142, 1, // EGL_RECORDABLE_ANDROID
             EGL14.EGL_NONE
         )
+        val attribNoAlpha = intArrayOf(
+            EGL14.EGL_RED_SIZE, 8,
+            EGL14.EGL_GREEN_SIZE, 8,
+            EGL14.EGL_BLUE_SIZE, 8,
+            EGL14.EGL_ALPHA_SIZE, 0,
+            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+            0x3142, 1, // EGL_RECORDABLE_ANDROID
+            EGL14.EGL_NONE
+        )
         val configs = arrayOfNulls<EGLConfig>(1)
         val numConfigs = IntArray(1)
-        EGL14.eglChooseConfig(eglDisplay, attribList, 0, configs, 0, 1, numConfigs, 0)
+        EGL14.eglChooseConfig(eglDisplay, attribWithAlpha, 0, configs, 0, 1, numConfigs, 0)
+        if (configs[0] == null || numConfigs[0] <= 0) {
+            EGL14.eglChooseConfig(eglDisplay, attribNoAlpha, 0, configs, 0, 1, numConfigs, 0)
+        }
         val config = configs[0] ?: error("No EGLConfig with EGL_RECORDABLE_ANDROID found")
 
         eglContext = EGL14.eglCreateContext(

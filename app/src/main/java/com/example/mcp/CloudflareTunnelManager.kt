@@ -40,12 +40,100 @@ class CloudflareTunnelManager(private val context: Context) {
     @Volatile
     private var monitorJob: Job? = null
 
-    fun resolveBinaryFile(): File =
-        File(context.applicationInfo.nativeLibraryDir, "libcloudflared.so")
+    private val candidateBinaryNames = listOf(
+        "libcloudflared.so",
+        "cloudflared",
+        "libcloudflared_arm64.so",
+        "libcloudflared-arm64.so"
+    )
+
+    fun resolveBinaryFile(): File {
+        val nativeDirPath = context.applicationInfo.nativeLibraryDir
+        val nativeDir = if (!nativeDirPath.isNullOrBlank()) File(nativeDirPath) else null
+        val searchDirs = buildList {
+            if (nativeDir != null) {
+                add(nativeDir)
+                nativeDir.parentFile?.let { parent ->
+                    add(File(parent, "arm64"))
+                    add(File(parent, "arm64-v8a"))
+                }
+            }
+            add(File(context.filesDir, "cf_bin"))
+        }.distinctBy { it.absolutePath }
+
+        for (dir in searchDirs) {
+            for (name in candidateBinaryNames) {
+                val cand = File(dir, name)
+                if (cand.exists() && cand.isFile && cand.length() > 0L) {
+                    return cand
+                }
+            }
+        }
+        return File(nativeDir ?: context.filesDir, "libcloudflared.so")
+    }
 
     fun isBinaryAvailable(): Boolean {
         val f = resolveBinaryFile()
-        return f.exists() && f.isFile && f.length() > 0L
+        if (f.exists() && f.isFile && f.length() > 0L) return true
+        // On API < 29 we can also extract from APK on demand if present inside sourceDir
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return findCloudflaredEntryInApks() != null
+        }
+        return false
+    }
+
+    private data class ApkBinaryMatch(val apkPath: String, val entryName: String)
+
+    private fun findCloudflaredEntryInApks(): ApkBinaryMatch? {
+        val apkPaths = buildList {
+            context.applicationInfo.sourceDir?.let { add(it) }
+            context.applicationInfo.splitSourceDirs?.forEach { add(it) }
+        }
+        val preferredOrder = listOf(
+            "lib/arm64-v8a/libcloudflared.so",
+            "lib/arm64-v8a/cloudflared",
+            "lib/arm64/libcloudflared.so",
+            "lib/arm64/cloudflared"
+        )
+        for (apkPath in apkPaths) {
+            runCatching {
+                java.util.zip.ZipFile(apkPath).use { zip ->
+                    for (entryName in preferredOrder) {
+                        val entry = zip.getEntry(entryName)
+                        if (entry != null && !entry.isDirectory && entry.size > 0L) {
+                            return ApkBinaryMatch(apkPath, entryName)
+                        }
+                    }
+                    val entries = zip.entries()
+                    while (entries.hasMoreElements()) {
+                        val e = entries.nextElement()
+                        if (!e.isDirectory && e.size > 0L &&
+                            (e.name.startsWith("lib/arm64-v8a/") || e.name.startsWith("lib/arm64/")) &&
+                            e.name.contains("cloudflared", ignoreCase = true)
+                        ) {
+                            return ApkBinaryMatch(apkPath, e.name)
+                        }
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun tryExtractApkBinaryForLegacyApi(match: ApkBinaryMatch): File? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return null
+        return runCatching {
+            val outDir = File(context.filesDir, "cf_bin").apply { mkdirs() }
+            val outFile = File(outDir, "libcloudflared.so")
+            java.util.zip.ZipFile(match.apkPath).use { zip ->
+                val entry = zip.getEntry(match.entryName) ?: return null
+                zip.getInputStream(entry).use { input ->
+                    outFile.outputStream().use { output -> input.copyTo(output) }
+                }
+            }
+            outFile.setExecutable(true, true)
+            outFile.takeIf { it.exists() && it.length() > 0L }
+        }.getOrNull()
     }
 
     fun startQuickTunnel(
@@ -54,10 +142,39 @@ class CloudflareTunnelManager(private val context: Context) {
         haConnections: Int
     ) {
         stopTunnel()
-        val binary = resolveBinaryFile()
+        var binary = resolveBinaryFile()
+        if (!binary.exists() || binary.length() == 0L) {
+            val apkMatch = findCloudflaredEntryInApks()
+            if (apkMatch != null) {
+                val extracted = tryExtractApkBinaryForLegacyApi(apkMatch)
+                if (extracted != null) {
+                    binary = extracted
+                    McpStateBus.appendLog("Extracted ${apkMatch.entryName} to ${binary.absolutePath}")
+                } else {
+                    val nativeDir = context.applicationInfo.nativeLibraryDir ?: "(unknown)"
+                    val msg = if (apkMatch.entryName.startsWith("lib/arm64/")) {
+                        "Found ${apkMatch.entryName} inside APK, but Android requires lib/arm64-v8a/libcloudflared.so with extractNativeLibs=true to execute it."
+                    } else {
+                        "Found ${apkMatch.entryName} inside APK, but Android did not extract it to $nativeDir. Rebuild/reinstall with extractNativeLibs=true."
+                    }
+                    McpStateBus.appendLog(msg)
+                    McpStateBus.update {
+                        it.copy(
+                            cloudflaredBinaryAvailable = false,
+                            cloudflaredBinaryPath = binary.absolutePath,
+                            tunnelPublicUrl = null,
+                            tunnelPhase = TunnelPhase.ERROR,
+                            errorMessage = msg
+                        )
+                    }
+                    return
+                }
+            }
+        }
+
         McpStateBus.update {
             it.copy(
-                cloudflaredBinaryAvailable = isBinaryAvailable(),
+                cloudflaredBinaryAvailable = binary.exists() && binary.isFile && binary.length() > 0L,
                 cloudflaredBinaryPath = binary.absolutePath,
                 tunnelPublicUrl = null,
                 errorMessage = null
@@ -65,7 +182,10 @@ class CloudflareTunnelManager(private val context: Context) {
         }
 
         if (!binary.exists() || binary.length() == 0L) {
-            val msg = "cloudflared arm64 binary not bundled in this build (expected ${binary.name}). Use LAN URL or CI release APK."
+            val nativeDir = context.applicationInfo.nativeLibraryDir?.let { File(it) }
+            val existingLibs = nativeDir?.listFiles()?.joinToString(", ") { it.name }.orEmpty().ifEmpty { "none" }
+            McpStateBus.appendLog("Searched nativeLibraryDir=${nativeDir?.absolutePath} (found: $existingLibs)")
+            val msg = "cloudflared arm64 binary not bundled in this build (expected libcloudflared.so in lib/arm64-v8a/). Use LAN URL or CI release APK."
             McpStateBus.appendLog(msg)
             McpStateBus.update {
                 it.copy(tunnelPhase = TunnelPhase.ERROR, errorMessage = msg)

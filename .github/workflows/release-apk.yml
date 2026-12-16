@@ -81,13 +81,30 @@ jobs:
         run: |
           mkdir -p app/src/main/jniLibs/arm64-v8a
           TARGET_BIN="app/src/main/jniLibs/arm64-v8a/libcloudflared.so"
-          if [ ! -s "$TARGET_BIN" ] || [ $(stat -c%s "$TARGET_BIN" 2>/dev/null || echo 0) -lt 1000000 ]; then
+          if [ ! -s "$TARGET_BIN" ] || [ "$(stat -c%s "$TARGET_BIN" 2>/dev/null || echo 0)" -lt 5000000 ]; then
             echo "Downloading arm64-v8a cloudflared binary from Cloudflare releases..."
-            curl -L --retry 3 --connect-timeout 20 -o "$TARGET_BIN" \
+            curl -fSL --retry 3 --connect-timeout 20 -o "$TARGET_BIN" \
               https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64
-            chmod 755 "$TARGET_BIN"
           fi
-          echo "Verified arm64-v8a cloudflared native binary:"
+          chmod 755 "$TARGET_BIN"
+          BIN_SIZE=$(stat -c%s "$TARGET_BIN" 2>/dev/null || echo 0)
+          if [ "$BIN_SIZE" -lt 5000000 ]; then
+            echo "ERROR: Downloaded cloudflared binary is unexpectedly small ($BIN_SIZE bytes)"
+            exit 1
+          fi
+          python3 - "$TARGET_BIN" <<'PY'
+          import sys
+          with open(sys.argv[1], "rb") as f:
+              hdr = f.read(20)
+          if hdr[:4] != b"\x7fELF":
+              print("ERROR: Downloaded binary is not an ELF executable:", hdr[:16])
+              sys.exit(1)
+          e_machine = int.from_bytes(hdr[18:20], "little")
+          if e_machine != 183: # EM_AARCH64
+              print(f"ERROR: Expected AArch64 ELF (183), got e_machine={e_machine}")
+              sys.exit(1)
+          print(f"Verified AArch64 ELF header cleanly (e_machine={e_machine})")
+          PY
           ls -lh "$TARGET_BIN"
           file "$TARGET_BIN" || true
 
@@ -108,21 +125,36 @@ jobs:
             exit 1
           fi
 
-          # Ensure only arm64-v8a native ABI libraries are packaged (including libcloudflared.so)
+          # Ensure only arm64-v8a native ABI libraries are packaged (including real ELF libcloudflared.so)
           python3 - <<'PY'
           import sys, zipfile
           with zipfile.ZipFile("app/build/outputs/apk/release/app-release.apk") as z:
-              libs = [n for n in z.namelist() if n.startswith("lib/")]
-          print("Packaged native libs:", libs)
-          bad = [n for n in libs if not n.startswith("lib/arm64-v8a/")]
-          if bad:
-              print("ERROR: Non-arm64-v8a libraries found:", bad)
-              sys.exit(1)
-          if not any(n == "lib/arm64-v8a/libcloudflared.so" for n in libs):
-              print("ERROR: Expected lib/arm64-v8a/libcloudflared.so missing from APK")
-              sys.exit(1)
+              libs = [i for i in z.infolist() if i.filename.startswith("lib/")]
+              names = [i.filename for i in libs]
+              print("Packaged native libs:", [(i.filename, i.file_size, i.compress_size) for i in libs])
+              bad = [n for n in names if not n.startswith("lib/arm64-v8a/")]
+              if bad:
+                  print("ERROR: Non-arm64-v8a libraries found:", bad)
+                  sys.exit(1)
+              cf = next((i for i in libs if i.filename == "lib/arm64-v8a/libcloudflared.so"), None)
+              if cf is None or cf.file_size < 5_000_000:
+                  print("ERROR: Expected lib/arm64-v8a/libcloudflared.so missing or invalid in APK")
+                  sys.exit(1)
+              with z.open(cf) as f:
+                  if f.read(4) != b"\x7fELF":
+                      print("ERROR: Packaged libcloudflared.so is not a valid ELF binary")
+                      sys.exit(1)
           print("Successfully verified arm64-v8a libcloudflared.so in release APK!")
           PY
+
+          AAPT2=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name aapt2 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$AAPT2" ]; then
+            echo "Checking compiled manifest extractNativeLibs flag via aapt2..."
+            if ! "$AAPT2" dump xmltree --file AndroidManifest.xml "$APK_PATH" | grep -q "extractNativeLibs.*=.*true\|extractNativeLibs.*=0xffffffff"; then
+              echo "ERROR: extractNativeLibs=true missing in compiled APK AndroidManifest.xml!"
+              exit 1
+            fi
+          fi
 
           ls -lh "$APK_PATH" "$MAPPING_PATH"
 

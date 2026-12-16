@@ -849,13 +849,20 @@ class DeterministicFrameRenderer(
             }
         }
 
-        // Optional icon caption label
+        // Optional icon caption label — placed below visual stroke bottom with proportional breathing room
         if (!payload.label.isNullOrBlank() && progress > 0.45f) {
             val labelAlpha = (((progress - 0.45f) / 0.35f).coerceIn(0f, 1f) * eraseAlpha * 255).roundToInt()
+            val maxContourStroke = baked.contours.maxOfOrNull { it.strokeWidthNormalized * normToLogical } ?: 0f
+            val effectiveStroke = maxOf(payload.strokeWidth, maxContourStroke)
+            val iconVisualBottom = drawSize * 0.5f + effectiveStroke * 0.5f
+            val textSize = (drawSize * 0.14f).coerceIn(24f, 84f)
             scratch.labelPaint.color = payload.colorArgb
             scratch.labelPaint.alpha = labelAlpha
-            scratch.labelPaint.textSize = (drawSize * 0.14f).coerceIn(24f, 44f)
-            canvas.drawText(payload.label, 0f, drawSize * 0.62f, scratch.labelPaint)
+            scratch.labelPaint.textSize = textSize
+            val fm = scratch.labelPaint.fontMetrics
+            val captionGap = maxOf(drawSize * 0.085f, textSize * 0.55f, 16f)
+            val baselineY = iconVisualBottom + captionGap - fm.ascent
+            canvas.drawText(payload.label, 0f, baselineY, scratch.labelPaint)
         }
 
         canvas.restore()
@@ -923,13 +930,18 @@ class DeterministicFrameRenderer(
         scratch.strokePaint.strokeWidth = 4f
         canvas.drawRoundRect(-halfW, -halfH, halfW, halfH, radius, radius, scratch.strokePaint)
 
-        // Optional caption below photo
+        // Optional caption below photo — positioned cleanly below frame border using FontMetrics
         if (!payload.label.isNullOrBlank() && progress > 0.45f) {
             val labelAlpha = (((progress - 0.45f) / 0.35f).coerceIn(0f, 1f) * alphaInt).roundToInt()
+            val minDim = min(b.width, b.height)
+            val textSize = (minDim * 0.10f).coerceIn(22f, 56f)
             scratch.labelPaint.color = 0xFF1E293B.toInt()
             scratch.labelPaint.alpha = labelAlpha
-            scratch.labelPaint.textSize = (min(b.width, b.height) * 0.1f).coerceIn(22f, 36f)
-            canvas.drawText(payload.label, 0f, halfH + scratch.labelPaint.textSize * 1.3f, scratch.labelPaint)
+            scratch.labelPaint.textSize = textSize
+            val fm = scratch.labelPaint.fontMetrics
+            val captionGap = maxOf(minDim * 0.06f, textSize * 0.5f, 14f)
+            val baselineY = halfH + 2f + captionGap - fm.ascent
+            canvas.drawText(payload.label, 0f, baselineY, scratch.labelPaint)
         }
 
         canvas.restore()

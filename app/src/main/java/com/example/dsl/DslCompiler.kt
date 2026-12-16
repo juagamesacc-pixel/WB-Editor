@@ -82,7 +82,7 @@ object DslCompiler {
                             val chosenSfx = if (cmd.sfx == SfxKind.AUTO) SfxKind.WHOOSH else cmd.sfx
                             val sceneEndGuess = sceneStartNs + max(sceneLocalCursorNs, localStart + cmd.durationNs)
                             val transStart = (sceneEndGuess - cmd.durationNs).coerceAtLeast(sceneStartNs)
-                            sfxEvents.add(SfxEvent(transStart, chosenSfx, cmd.durationNs.coerceIn(180_000_000L, 650_000_000L), gain = 0.65f))
+                            sfxEvents.add(SfxEvent(transStart, chosenSfx, cmd.durationNs.coerceIn(180_000_000L, 650_000_000L), gain = 0.78f))
                         }
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + cmd.durationNs)
@@ -191,7 +191,7 @@ object DslCompiler {
                         }
                         if (drawSfx != SfxKind.NONE) {
                             val sfxDur = if (drawSfx == SfxKind.SCRIBBLE) dur else 300_000_000L
-                            sfxEvents.add(SfxEvent(absStart, drawSfx, sfxDur, gain = if (drawSfx == SfxKind.SCRIBBLE) 0.34f else 0.55f))
+                            sfxEvents.add(SfxEvent(absStart, drawSfx, sfxDur, gain = if (drawSfx == SfxKind.SCRIBBLE) 0.68f else 0.78f))
                         }
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
@@ -245,7 +245,7 @@ object DslCompiler {
                         )
                         val chartSfx = if (sfxProp == SfxKind.AUTO) SfxKind.SCRIBBLE else sfxProp
                         if (chartSfx != SfxKind.NONE) {
-                            sfxEvents.add(SfxEvent(absStart, chartSfx, dur, gain = 0.36f))
+                            sfxEvents.add(SfxEvent(absStart, chartSfx, dur, gain = 0.66f))
                         }
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
@@ -298,9 +298,9 @@ object DslCompiler {
                         )
                         val counterSfx = if (sfxProp == SfxKind.AUTO) SfxKind.TICK else sfxProp
                         if (counterSfx != SfxKind.NONE) {
-                            sfxEvents.add(SfxEvent(absStart, counterSfx, (dur - 120_000_000L).coerceAtLeast(150_000_000L), gain = 0.40f))
+                            sfxEvents.add(SfxEvent(absStart, counterSfx, (dur - 120_000_000L).coerceAtLeast(150_000_000L), gain = 0.65f))
                             if (sfxProp == SfxKind.AUTO) {
-                                sfxEvents.add(SfxEvent((absStart + dur - 120_000_000L).coerceAtLeast(absStart), SfxKind.CHIME, 320_000_000L, gain = 0.50f))
+                                sfxEvents.add(SfxEvent((absStart + dur - 120_000_000L).coerceAtLeast(absStart), SfxKind.CHIME, 320_000_000L, gain = 0.72f))
                             }
                         }
                         prevLocalStartNs = localStart
@@ -365,7 +365,7 @@ object DslCompiler {
                         }
                         if (textSfx != SfxKind.NONE) {
                             val sfxDur = if (textSfx == SfxKind.SCRIBBLE || textSfx == SfxKind.TICK) dur else 280_000_000L
-                            sfxEvents.add(SfxEvent(absStart, textSfx, sfxDur, gain = if (textSfx == SfxKind.SCRIBBLE) 0.30f else 0.55f))
+                            sfxEvents.add(SfxEvent(absStart, textSfx, sfxDur, gain = if (textSfx == SfxKind.SCRIBBLE) 0.62f else 0.75f))
                         }
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
@@ -412,7 +412,7 @@ object DslCompiler {
                         )
                         val calloutSfx = if (sfxProp == SfxKind.AUTO) SfxKind.WHOOSH else sfxProp
                         if (calloutSfx != SfxKind.NONE) {
-                            sfxEvents.add(SfxEvent(absStart, calloutSfx, dur.coerceAtMost(420_000_000L), gain = 0.58f))
+                            sfxEvents.add(SfxEvent(absStart, calloutSfx, dur.coerceAtMost(420_000_000L), gain = 0.75f))
                         }
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
@@ -456,7 +456,7 @@ object DslCompiler {
                         )
                         val connSfx = if (sfxProp == SfxKind.AUTO) SfxKind.WHOOSH else sfxProp
                         if (connSfx != SfxKind.NONE) {
-                            sfxEvents.add(SfxEvent(absStart, connSfx, dur.coerceAtMost(420_000_000L), gain = 0.50f))
+                            sfxEvents.add(SfxEvent(absStart, connSfx, dur.coerceAtMost(420_000_000L), gain = 0.68f))
                         }
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
@@ -483,7 +483,7 @@ object DslCompiler {
                                 )
                             )
                         )
-                        sfxEvents.add(SfxEvent(absStart, SfxKind.ERASE, dur, gain = 0.55f))
+                        sfxEvents.add(SfxEvent(absStart, SfxKind.ERASE, dur, gain = 0.70f))
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
                     }
@@ -517,7 +517,7 @@ object DslCompiler {
                                 )
                             )
                         )
-                        sfxEvents.add(SfxEvent(absStart, SfxKind.WHOOSH, dur.coerceAtMost(450_000_000L), gain = 0.34f))
+                        sfxEvents.add(SfxEvent(absStart, SfxKind.WHOOSH, dur.coerceAtMost(450_000_000L), gain = 0.48f))
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
                     }
@@ -559,6 +559,7 @@ object DslCompiler {
 
         val sortedOps = ops.sortedWith(compareBy<TimelineOp> { it.startNs }.thenBy { it.zIndex })
         val sortedSfx = sfxEvents.sortedBy { it.timeNs }
+        val overlaps = detectOverlaps(source, scenesIr, sortedOps)
         return CompiledTimeline(
             logicalWidth = logicalW,
             logicalHeight = logicalH,
@@ -570,7 +571,8 @@ object DslCompiler {
             ops = sortedOps,
             diagnostics = diagnostics,
             hasEstimatedVoice = hasEstimatedVoice,
-            sfxEvents = sortedSfx
+            sfxEvents = sortedSfx,
+            overlaps = overlaps
         )
     }
 
@@ -795,5 +797,226 @@ object DslCompiler {
             accentArgb = 0xFF3B5BDB.toInt(),
             secondaryArgb = 0xFFE03131.toInt()
         )
+    }
+
+    private data class VisualRect(
+        val left: Float,
+        val top: Float,
+        val right: Float,
+        val bottom: Float
+    ) {
+        val width: Float get() = (right - left).coerceAtLeast(0f)
+        val height: Float get() = (bottom - top).coerceAtLeast(0f)
+        val area: Float get() = width * height
+    }
+
+    private data class VisibleOpWindow(
+        val op: TimelineOp,
+        val visibleStartNs: Long,
+        val visibleEndNs: Long,
+        val rect: VisualRect
+    )
+
+    private fun detectOverlaps(
+        source: String,
+        scenes: List<SceneIR>,
+        ops: List<TimelineOp>
+    ): List<OverlapIssue> {
+        if (ops.isEmpty() || scenes.isEmpty()) return emptyList()
+        val lines = source.split('\n')
+        val sceneMap = scenes.associateBy { it.index }
+        val opsByScene = ops.groupBy { it.sceneIndex }
+        val conflictMap = linkedMapOf<Int, MutableSet<Int>>()
+        val repOpByLine = linkedMapOf<Int, TimelineOp>()
+
+        for ((sceneIdx, sceneOps) in opsByScene) {
+            val scene = sceneMap[sceneIdx] ?: continue
+            val erases = sceneOps.filter { it.payload is OpPayload.Erase }
+
+            val visibleOps = sceneOps.mapNotNull { op ->
+                val rect = computeVisualRect(op) ?: return@mapNotNull null
+                val eraseEndNs = erases
+                    .filter { er ->
+                        val payload = er.payload as OpPayload.Erase
+                        er.startNs >= op.startNs && (payload.eraseAll || payload.targetOpId == op.opId)
+                    }
+                    .minOfOrNull { it.endNs }
+                    ?: scene.endNs
+                val visEnd = eraseEndNs.coerceAtMost(scene.endNs)
+                if (visEnd <= op.startNs) return@mapNotNull null
+                VisibleOpWindow(op, op.startNs, visEnd, rect)
+            }
+
+            for (i in visibleOps.indices) {
+                val a = visibleOps[i]
+                for (j in (i + 1) until visibleOps.size) {
+                    val b = visibleOps[j]
+                    if (a.op.line == b.op.line) continue
+                    val overlapTimeNs = minOf(a.visibleEndNs, b.visibleEndNs) - maxOf(a.visibleStartNs, b.visibleStartNs)
+                    if (overlapTimeNs <= 50_000_000L) continue
+
+                    val interL = maxOf(a.rect.left, b.rect.left)
+                    val interT = maxOf(a.rect.top, b.rect.top)
+                    val interR = minOf(a.rect.right, b.rect.right)
+                    val interB = minOf(a.rect.bottom, b.rect.bottom)
+                    val interW = interR - interL
+                    val interH = interB - interT
+                    if (interW <= 8f || interH <= 8f) continue
+
+                    val minArea = minOf(a.rect.area, b.rect.area).coerceAtLeast(1f)
+                    val interArea = interW * interH
+                    if (interArea / minArea >= 0.03f || minOf(interW, interH) >= 16f) {
+                        conflictMap.getOrPut(a.op.line) { sortedSetOf() }.add(b.op.line)
+                        conflictMap.getOrPut(b.op.line) { sortedSetOf() }.add(a.op.line)
+                        repOpByLine.putIfAbsent(a.op.line, a.op)
+                        repOpByLine.putIfAbsent(b.op.line, b.op)
+                    }
+                }
+            }
+        }
+
+        return conflictMap.entries
+            .sortedBy { it.key }
+            .mapNotNull { (lineNum, peers) ->
+                val op = repOpByLine[lineNum] ?: return@mapNotNull null
+                val scene = sceneMap[op.sceneIndex] ?: return@mapNotNull null
+                val rawLine = lines.getOrNull(lineNum - 1)?.trim().orEmpty()
+                val lineCode = rawLine.ifEmpty {
+                    val span = op.sourceSpan
+                    if (span.startOffset in 0..source.length && span.endOffset in span.startOffset..source.length) {
+                        source.substring(span.startOffset, span.endOffset).trim()
+                    } else op.opId
+                }
+                val peerList = peers.toList().sorted()
+                val peerSummary = peerList.joinToString(", ") { "L$it" }
+                OverlapIssue(
+                    line = lineNum,
+                    sceneId = scene.id,
+                    sceneIndex = scene.index,
+                    opId = op.opId,
+                    startNs = op.startNs,
+                    sourceSpan = op.sourceSpan,
+                    lineCode = lineCode,
+                    overlappingWithLines = peerList,
+                    summary = "Overlaps with $peerSummary"
+                )
+            }
+    }
+
+    private fun computeVisualRect(op: TimelineOp): VisualRect? {
+        val b = op.bounds
+        return when (val p = op.payload) {
+            is OpPayload.DrawSvg -> {
+                val drawSize = minOf(b.width, b.height)
+                val half = drawSize * 0.5f
+                var left = b.cx - half
+                var right = b.cx + half
+                val top = b.cy - half
+                var bottom = b.cy + half
+                if (!p.label.isNullOrBlank()) {
+                    val textSize = (drawSize * 0.14f).coerceIn(24f, 84f)
+                    val iconVisualBottom = half + p.strokeWidth * 0.5f
+                    val captionGap = maxOf(drawSize * 0.085f, textSize * 0.55f, 16f)
+                    bottom = b.cy + iconVisualBottom + captionGap + textSize * 1.15f
+                    val halfCapW = (p.label.length * textSize * 0.54f) * 0.5f
+                    left = minOf(left, b.cx - halfCapW)
+                    right = maxOf(right, b.cx + halfCapW)
+                }
+                VisualRect(left, top, right, bottom)
+            }
+            is OpPayload.DrawImage -> {
+                val halfW = b.width * 0.5f
+                val halfH = b.height * 0.5f
+                var left = b.cx - halfW
+                var right = b.cx + halfW
+                val top = b.cy - halfH
+                var bottom = b.cy + halfH
+                if (!p.label.isNullOrBlank()) {
+                    val minDim = minOf(b.width, b.height)
+                    val textSize = (minDim * 0.10f).coerceIn(22f, 56f)
+                    val captionGap = maxOf(minDim * 0.06f, textSize * 0.5f, 14f)
+                    bottom = b.cy + halfH + 2f + captionGap + textSize * 1.15f
+                    val halfCapW = (p.label.length * textSize * 0.54f) * 0.5f
+                    left = minOf(left, b.cx - halfCapW)
+                    right = maxOf(right, b.cx + halfCapW)
+                }
+                VisualRect(left, top, right, bottom)
+            }
+            is OpPayload.Text -> estimateTextRect(b.cx, b.cy, p)
+            is OpPayload.Counter -> {
+                val maxSample = if (p.decimals == 0) {
+                    "${p.prefix}${p.toValue.roundToInt()}${p.suffix}"
+                } else {
+                    "${p.prefix}%.${p.decimals}f${p.suffix}".format(java.util.Locale.US, p.toValue)
+                }
+                val numW = maxOf(maxSample.length * p.fontSize * 0.62f, p.fontSize * 1.4f)
+                val labelTextSize = (p.fontSize * 0.34f).coerceIn(24f, 40f)
+                val labelW = if (!p.label.isNullOrBlank()) p.label.length * labelTextSize * 0.55f else 0f
+                val halfW = maxOf(numW, labelW) * 0.5f
+                val top = b.cy - p.fontSize * 0.92f
+                val bottom = if (!p.label.isNullOrBlank()) {
+                    b.cy + p.fontSize * 0.52f + labelTextSize * 0.35f
+                } else {
+                    b.cy + p.fontSize * 0.25f
+                }
+                VisualRect(b.cx - halfW, top, b.cx + halfW, bottom)
+            }
+            is OpPayload.Chart -> {
+                val halfW = b.width * 0.5f
+                val halfH = b.height * 0.5f
+                val topPad = if (!p.title.isNullOrBlank()) 28f else 0f
+                VisualRect(b.cx - halfW, b.cy - halfH - topPad, b.cx + halfW, b.cy + halfH + 24f)
+            }
+            is OpPayload.Callout -> {
+                val badgeW = (p.content.length * 18f + 46f).coerceAtLeast(110f)
+                val badgeH = 58f
+                VisualRect(
+                    p.fromX - badgeW * 0.5f,
+                    p.fromY - badgeH * 0.5f,
+                    p.fromX + badgeW * 0.5f,
+                    p.fromY + badgeH * 0.5f
+                )
+            }
+            is OpPayload.Connect, is OpPayload.Erase, is OpPayload.Camera -> null
+        }
+    }
+
+    private fun estimateTextRect(cx: Float, cy: Float, p: OpPayload.Text): VisualRect {
+        val maxW = p.maxWidth.coerceAtLeast(100f)
+        val avgCharW = (p.fontSize * 0.56f).coerceAtLeast(6f)
+        val wrappedLines = mutableListOf<Float>()
+
+        for (rawLine in p.content.split('\n')) {
+            val words = rawLine.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+            if (words.isEmpty()) {
+                wrappedLines.add(avgCharW)
+                continue
+            }
+            var curW = 0f
+            for (word in words) {
+                val wordW = word.length * avgCharW
+                val candidate = if (curW == 0f) wordW else curW + avgCharW + wordW
+                if (candidate > maxW && curW > 0f) {
+                    wrappedLines.add(minOf(curW, maxW))
+                    curW = wordW
+                } else {
+                    curW = candidate
+                }
+            }
+            if (curW > 0f) wrappedLines.add(minOf(curW, maxW))
+        }
+
+        val lineCount = wrappedLines.size.coerceAtLeast(1)
+        val actualW = (wrappedLines.maxOrNull() ?: p.fontSize).coerceIn(p.fontSize, maxW)
+        val lineH = p.fontSize * 1.24f
+        val totalH = lineCount * lineH
+        val top = cy - totalH * 0.5f
+        val bottom = cy + totalH * 0.5f
+        return if (p.alignCenter) {
+            VisualRect(cx - actualW * 0.5f, top, cx + actualW * 0.5f, bottom)
+        } else {
+            val layoutLeft = cx - maxW * 0.5f
+            VisualRect(layoutLeft, top, layoutLeft + actualW, bottom)
+        }
     }
 }

@@ -184,5 +184,62 @@ class DslCompilerTest {
         assertEquals(0xFFF8FAFC.toInt(), textPayload.colorArgb)
         assertTrue(timeline.diagnostics.none { it.severity == DiagnosticSeverity.ERROR })
     }
-}
 
+    @Test
+    fun `smart overlap detector flags overlapping elements and ignores erased or cross-scene items`() {
+        val script = """
+            @canvas 1080x1920
+            @scene s1
+              text "AI" at (540, 260) size:64 in 0.8s
+              #id:brain draw icon:brain "AI" at (540, 860) scale:1.5 in 1.0s
+              draw icon:rocket at (540, 880) scale:1.2 in 1.0s
+              #id:temp draw icon:star at (300, 1450) in 0.8s
+              erase temp in 0.4s
+              draw icon:shield at (300, 1450) in 0.8s
+            @scene s2
+              text "Clean Scene" at (540, 860) in 0.8s
+        """.trimIndent()
+
+        val timeline = DslCompiler.compile(script)
+        val flaggedLines = timeline.overlaps.map { it.line }.toSet()
+        // Line 4 (brain) and Line 5 (rocket) spatially overlap in scene s1
+        assertTrue("Expected brain line 4 flagged, got $flaggedLines", 4 in flaggedLines)
+        assertTrue("Expected rocket line 5 flagged, got $flaggedLines", 5 in flaggedLines)
+        // Line 3 ("AI" heading at y=260) must NOT false-positive against brain at y=860
+        assertTrue("Expected heading line 3 not flagged", 3 !in flaggedLines)
+        // Line 6 (star) was erased on line 7 before line 8 (shield) appeared at same coords
+        assertTrue("Expected erased star line 6 not flagged", 6 !in flaggedLines)
+        assertTrue("Expected post-erase shield line 8 not flagged", 8 !in flaggedLines)
+        // Line 10 in scene s2 must NOT conflict with scene s1
+        assertTrue("Expected s2 line 10 not flagged", 10 !in flaggedLines)
+        // One entry per highlighted line
+        assertEquals(flaggedLines.size, timeline.overlaps.size)
+        // Verify boosted scribble gain
+        assertTrue(timeline.sfxEvents.any { it.kind == SfxKind.SCRIBBLE && it.gain >= 0.60f })
+    }
+
+    @Test
+    fun `smart overlap detector catches icon caption colliding with nearby text`() {
+        val script = """
+            @canvas 1080x1920
+            @scene s1
+              draw icon:brain "Artificial Intelligence" at (540, 800) scale:2.0 in 1.0s
+              text "Too Close" at (540, 1140) size:44 in 0.8s
+        """.trimIndent()
+
+        val timeline = DslCompiler.compile(script)
+        assertEquals(setOf(3, 4), timeline.overlaps.map { it.line }.toSet())
+    }
+
+    @Test
+    fun `duplicate canvas directive emits warning`() {
+        val script = """
+            @canvas 1080x1920
+            @canvas 1920x1080
+            @scene s1
+              wait 1.0s
+        """.trimIndent()
+        val timeline = DslCompiler.compile(script)
+        assertTrue(timeline.diagnostics.any { it.severity == DiagnosticSeverity.WARNING && it.message.contains("Duplicate @canvas") })
+    }
+}

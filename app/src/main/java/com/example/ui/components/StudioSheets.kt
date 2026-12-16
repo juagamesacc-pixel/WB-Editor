@@ -39,6 +39,7 @@ import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -71,9 +72,11 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.R
 import com.example.dsl.AssetRef
 import com.example.dsl.ChartKind
 import com.example.dsl.CompiledTimeline
@@ -741,15 +744,26 @@ fun ExportSheet(
     exportStatus: ExportStatus,
     onCursorChange: (CursorStyle) -> Unit,
     onCanvasSizeChange: (Int, Int) -> Unit,
+    onRefreshPresets: () -> Unit = {},
     onStartExport: (ExportPresetConfig, Boolean, Int, Boolean) -> Unit,
     onCancelExport: () -> Unit,
     onResetExport: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    LaunchedEffect(presets.isEmpty()) {
+        if (presets.isEmpty()) onRefreshPresets()
+    }
     var selectedIdx by remember(presets) {
-        val defaultIdx = presets.indexOfFirst { it.supported && it.resolution.name == "FHD_1080" && it.fps == 30 }
-        mutableIntStateOf(if (defaultIdx >= 0) defaultIdx else 0)
+        val fhdIdx = presets.indexOfFirst { it.supported && it.resolution.name == "FHD_1080" && it.fps == 30 }
+        val firstSupportedIdx = presets.indexOfFirst { it.supported }
+        mutableIntStateOf(
+            when {
+                fhdIdx >= 0 -> fhdIdx
+                firstSupportedIdx >= 0 -> firstSupportedIdx
+                else -> 0
+            }
+        )
     }
     var includeAudio by remember { mutableStateOf(true) }
     var currentSceneOnly by remember { mutableStateOf(false) }
@@ -931,41 +945,53 @@ fun ExportSheet(
                     }
 
                     Text("DEVICE-VERIFIED PRESETS", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    LazyColumn(
-                        modifier = Modifier.heightIn(max = 190.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        items(presets.indices.toList()) { idx ->
-                            val p = presets[idx]
-                            val selected = idx == selectedIdx
-                            Surface(
-                                shape = MaterialTheme.shapes.small,
-                                color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
-                                border = BorderStroke(1.dp, if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(MaterialTheme.shapes.small)
-                                    .clickable(enabled = p.supported) { selectedIdx = idx }
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
+                    if (presets.isEmpty()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Text(
+                                text = stringResource(R.string.probing_encoders),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            presets.forEachIndexed { idx, p ->
+                                val selected = idx == selectedIdx
+                                Surface(
+                                    shape = MaterialTheme.shapes.small,
+                                    color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                    border = BorderStroke(1.dp, if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(MaterialTheme.shapes.small)
+                                        .clickable(enabled = p.supported) { selectedIdx = idx }
+                                        .testTag("export_preset_$idx")
                                 ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = "${p.resolution.label} · ${p.fps}fps · ${p.codec.name}",
-                                            style = MaterialTheme.typography.titleSmall,
-                                            color = if (p.supported) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                        Text(
-                                            text = p.supportNote ?: "${p.targetWidth}×${p.targetHeight}",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                    if (!p.supported) {
-                                        Text("Unsupported", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "${p.resolution.label} · ${p.fps}fps · ${p.codec.name}",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = if (p.supported) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            Text(
+                                                text = p.supportNote ?: "${p.targetWidth}×${p.targetHeight}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        if (!p.supported) {
+                                            Text("Unsupported", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                                        }
                                     }
                                 }
                             }

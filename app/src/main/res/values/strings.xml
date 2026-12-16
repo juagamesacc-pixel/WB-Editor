@@ -33,5 +33,10 @@
     <string name="mcp_notif_title">ScribeForge MCP Server</string>
     <string name="mcp_notif_starting">Starting ScribeForge MCP server…</string>
     <string name="mcp_action_stop">Stop</string>
+    <string name="overlap_tab_title">Overlapping Code (%1$d)</string>
+    <string name="overlap_tab_none">No overlapping elements detected across scenes.</string>
+    <string name="overlap_tab_handle">Overlaps</string>
+    <string name="overlap_close_cd">Close overlaps panel</string>
+    <string name="probing_encoders">Checking device video encoders…</string>
 </resources>
 

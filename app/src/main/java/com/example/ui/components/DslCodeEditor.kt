@@ -1,12 +1,20 @@
 package com.example.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
@@ -18,7 +26,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -27,32 +38,44 @@ import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.BarChart
+import androidx.compose.material.icons.filled.ChevronLeft
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.KeyboardHide
+import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Pin
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Movie
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
@@ -69,8 +92,10 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.R
 import com.example.dsl.Diagnostic
 import com.example.dsl.DiagnosticSeverity
+import com.example.dsl.OverlapIssue
 import com.example.ui.theme.LocalSyntaxColors
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.SyntaxColors
@@ -83,12 +108,15 @@ enum class CommandInsertKind {
 fun DslCodeEditor(
     scriptField: TextFieldValue,
     diagnostics: List<Diagnostic>,
+    overlaps: List<OverlapIssue> = emptyList(),
     canUndo: Boolean,
     canRedo: Boolean = false,
     onScriptChange: (TextFieldValue) -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit = {},
     onCommandBarClick: (CommandInsertKind) -> Unit,
+    onOverlapClick: (OverlapIssue) -> Unit = {},
+    jumpToLineEvent: Pair<Int, Long>? = null,
     isImeVisible: Boolean = false,
     previewCollapsed: Boolean = false,
     onTogglePreviewCollapsed: (() -> Unit)? = null,
@@ -97,17 +125,30 @@ fun DslCodeEditor(
     val syntaxColors = LocalSyntaxColors.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
+    val density = LocalDensity.current
     val vScroll = rememberScrollState()
+    var overlapDrawerOpen by remember { mutableStateOf(false) }
+
     val lineCount = remember(scriptField.text) {
         scriptField.text.count { it == '\n' } + 1
     }
     val errorLines = remember(diagnostics) {
         diagnostics.filter { it.severity == DiagnosticSeverity.ERROR }.map { it.line }.toSet()
     }
+    val overlapLines = remember(overlaps) {
+        overlaps.map { it.line }.toSet()
+    }
     val firstDiag = diagnostics.firstOrNull()
 
-    val visualTransformation = remember(syntaxColors, errorLines) {
-        DslSyntaxTransformation(syntaxColors, errorLines)
+    val visualTransformation = remember(syntaxColors, errorLines, overlapLines) {
+        DslSyntaxTransformation(syntaxColors, errorLines, overlapLines)
+    }
+
+    LaunchedEffect(jumpToLineEvent) {
+        val targetLine = jumpToLineEvent?.first ?: return@LaunchedEffect
+        val linePx = with(density) { 19.sp.toPx() }
+        val targetScroll = ((targetLine - 2).coerceAtLeast(0) * linePx).toInt()
+        vScroll.animateScrollTo(targetScroll.coerceIn(0, vScroll.maxValue))
     }
 
     Column(
@@ -160,70 +201,282 @@ fun DslCodeEditor(
             }
         }
 
-        // Line-numbered syntax-highlighted code surface
+        // Code surface + Right-Edge Sliding Overlap Tab Drawer
         val hScroll = rememberScrollState()
-        Row(
+        Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .verticalScroll(vScroll)
         ) {
-            Column(
+            Row(
                 modifier = Modifier
-                    .width(38.dp)
-                    .fillMaxHeight()
-                    .background(syntaxColors.gutterBg)
-                    .padding(vertical = 10.dp),
-                horizontalAlignment = Alignment.End
+                    .fillMaxSize()
+                    .verticalScroll(vScroll)
             ) {
-                for (line in 1..lineCount) {
-                    val hasErr = line in errorLines
-                    Text(
-                        text = "$line",
-                        style = TextStyle(
-                            fontFamily = MonoFontFamily,
-                            fontSize = 12.sp,
-                            lineHeight = 19.sp,
-                            color = if (hasErr) syntaxColors.errorUnderline else syntaxColors.gutterText,
-                            fontWeight = if (hasErr) FontWeight.Bold else FontWeight.Normal
-                        ),
-                        modifier = Modifier.padding(end = 6.dp)
-                    )
+                Column(
+                    modifier = Modifier
+                        .width(38.dp)
+                        .fillMaxHeight()
+                        .background(syntaxColors.gutterBg)
+                        .padding(vertical = 10.dp),
+                    horizontalAlignment = Alignment.End
+                ) {
+                    for (line in 1..lineCount) {
+                        val hasErr = line in errorLines
+                        val hasOverlap = line in overlapLines
+                        val lineBg = if (hasOverlap) syntaxColors.overlapHighlightBg else Color.Transparent
+                        Text(
+                            text = "$line",
+                            style = TextStyle(
+                                fontFamily = MonoFontFamily,
+                                fontSize = 12.sp,
+                                lineHeight = 19.sp,
+                                color = when {
+                                    hasErr -> syntaxColors.errorUnderline
+                                    hasOverlap -> syntaxColors.overlapGutterAccent
+                                    else -> syntaxColors.gutterText
+                                },
+                                fontWeight = if (hasErr || hasOverlap) FontWeight.Bold else FontWeight.Normal
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(lineBg)
+                                .padding(end = 6.dp)
+                        )
+                    }
+                }
+
+                BoxWithConstraints(modifier = Modifier.weight(1f)) {
+                    val viewportMinWidth = this@BoxWithConstraints.maxWidth
+                    val textFieldMinWidth = (viewportMinWidth - 20.dp).coerceAtLeast(120.dp)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(hScroll)
+                            .widthIn(min = viewportMinWidth)
+                            .padding(horizontal = 10.dp, vertical = 10.dp)
+                    ) {
+                        BasicTextField(
+                            value = scriptField,
+                            onValueChange = { next: TextFieldValue ->
+                                onScriptChange(applyAutoIndentIfNewline(scriptField, next))
+                            },
+                            textStyle = TextStyle(
+                                fontFamily = MonoFontFamily,
+                                fontSize = 12.5.sp,
+                                lineHeight = 19.sp,
+                                color = MaterialTheme.colorScheme.onSurface
+                            ),
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Ascii,
+                                autoCorrectEnabled = false,
+                                capitalization = KeyboardCapitalization.None
+                            ),
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            visualTransformation = visualTransformation,
+                            modifier = Modifier
+                                .widthIn(min = textFieldMinWidth)
+                                .testTag("dsl_code_editor")
+                        )
+                    }
                 }
             }
 
-            BoxWithConstraints(modifier = Modifier.weight(1f)) {
-                val viewportMinWidth = this@BoxWithConstraints.maxWidth
-                val textFieldMinWidth = (viewportMinWidth - 20.dp).coerceAtLeast(120.dp)
-                Box(
+            // Right-edge pull/tap Sliding Tab handle for Smart Overlap Inspector
+            if (!overlapDrawerOpen) {
+                val hasOverlaps = overlaps.isNotEmpty()
+                val handleDragState = rememberDraggableState { delta ->
+                    if (delta < -14f) overlapDrawerOpen = true
+                }
+                Surface(
+                    shape = RoundedCornerShape(topStart = 12.dp, bottomStart = 12.dp),
+                    color = if (hasOverlaps) Color(0xFFFACC15) else MaterialTheme.colorScheme.surfaceVariant,
+                    contentColor = if (hasOverlaps) Color(0xFF1F1600) else MaterialTheme.colorScheme.onSurfaceVariant,
+                    border = BorderStroke(
+                        1.dp,
+                        if (hasOverlaps) Color(0xFFEAB308) else MaterialTheme.colorScheme.outline
+                    ),
+                    shadowElevation = 4.dp,
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(hScroll)
-                        .widthIn(min = viewportMinWidth)
-                        .padding(horizontal = 10.dp, vertical = 10.dp)
+                        .align(Alignment.CenterEnd)
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 56.dp)
+                        .clip(RoundedCornerShape(topStart = 12.dp, bottomStart = 12.dp))
+                        .draggable(state = handleDragState, orientation = Orientation.Horizontal)
+                        .clickable { overlapDrawerOpen = true }
+                        .testTag("overlap_sliding_tab")
                 ) {
-                    BasicTextField(
-                        value = scriptField,
-                        onValueChange = { next: TextFieldValue ->
-                            onScriptChange(applyAutoIndentIfNewline(scriptField, next))
-                        },
-                        textStyle = TextStyle(
-                            fontFamily = MonoFontFamily,
-                            fontSize = 12.5.sp,
-                            lineHeight = 19.sp,
-                            color = MaterialTheme.colorScheme.onSurface
-                        ),
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Ascii,
-                            autoCorrectEnabled = false,
-                            capitalization = KeyboardCapitalization.None
-                        ),
-                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                        visualTransformation = visualTransformation,
-                        modifier = Modifier
-                            .widthIn(min = textFieldMinWidth)
-                            .testTag("dsl_code_editor")
-                    )
+                    Column(
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 8.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.ChevronLeft,
+                            contentDescription = stringResource(R.string.overlap_tab_handle),
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Icon(
+                            imageVector = if (hasOverlaps) Icons.Filled.WarningAmber else Icons.Filled.Layers,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = "${overlaps.size}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold)
+                        )
+                    }
+                }
+            }
+
+            // Slide-out Overlap Inspector Panel (one highlighted line per row across entire script)
+            androidx.compose.animation.AnimatedVisibility(
+                visible = overlapDrawerOpen,
+                enter = slideInHorizontally(initialOffsetX = { it }),
+                exit = slideOutHorizontally(targetOffsetX = { it }),
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .fillMaxHeight()
+            ) {
+                val drawerDragState = rememberDraggableState { delta ->
+                    if (delta > 18f) overlapDrawerOpen = false
+                }
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    tonalElevation = 6.dp,
+                    shadowElevation = 8.dp,
+                    shape = RoundedCornerShape(topStart = 14.dp, bottomStart = 14.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .widthIn(min = 248.dp, max = 328.dp)
+                        .fillMaxHeight()
+                        .draggable(state = drawerDragState, orientation = Orientation.Horizontal)
+                        .testTag("overlap_drawer")
+                ) {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(
+                                    if (overlaps.isNotEmpty()) syntaxColors.overlapHighlightBg
+                                    else MaterialTheme.colorScheme.surfaceVariant
+                                )
+                                .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.WarningAmber,
+                                contentDescription = null,
+                                tint = syntaxColors.overlapGutterAccent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = stringResource(R.string.overlap_tab_title, overlaps.size),
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(
+                                onClick = { overlapDrawerOpen = false },
+                                modifier = Modifier.size(48.dp).testTag("close_overlap_drawer_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Close,
+                                    contentDescription = stringResource(R.string.overlap_close_cd)
+                                )
+                            }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                        if (overlaps.isEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(18.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.overlap_tab_none),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        } else {
+                            LazyColumn(
+                                modifier = Modifier.fillMaxSize(),
+                                contentPadding = PaddingValues(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                items(overlaps, key = { it.line }) { issue ->
+                                    Surface(
+                                        shape = MaterialTheme.shapes.small,
+                                        color = MaterialTheme.colorScheme.surfaceVariant,
+                                        border = BorderStroke(1.dp, syntaxColors.overlapGutterAccent.copy(alpha = 0.5f)),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(MaterialTheme.shapes.small)
+                                            .clickable {
+                                                onOverlapClick(issue)
+                                                overlapDrawerOpen = false
+                                            }
+                                            .testTag("overlap_item_line_${issue.line}")
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(4.dp),
+                                                    color = Color(0xFFFACC15)
+                                                ) {
+                                                    Text(
+                                                        text = "L${issue.line}",
+                                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                                        color = Color(0xFF1F1600),
+                                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                                    )
+                                                }
+                                                Text(
+                                                    text = "S${issue.sceneIndex + 1}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                                Text(
+                                                    text = issue.summary,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                            }
+                                            Text(
+                                                text = issue.lineCode,
+                                                style = TextStyle(
+                                                    fontFamily = MonoFontFamily,
+                                                    fontSize = 11.5.sp,
+                                                    color = MaterialTheme.colorScheme.onSurface
+                                                ),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .background(syntaxColors.overlapHighlightBg, RoundedCornerShape(4.dp))
+                                                    .padding(horizontal = 6.dp, vertical = 3.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -377,7 +630,8 @@ private fun CommandChip(
 
 private class DslSyntaxTransformation(
     private val colors: SyntaxColors,
-    private val errorLines: Set<Int>
+    private val errorLines: Set<Int>,
+    private val overlapLines: Set<Int>
 ) : VisualTransformation {
 
     private val directiveRegex = Regex("@(?:canvas|fps|theme|hand|font|version|scene)\\b")
@@ -392,6 +646,20 @@ private class DslSyntaxTransformation(
         val raw = text.text
         val highlighted = buildAnnotatedString {
             append(raw)
+
+            val lines = raw.split('\n')
+            var lineStart = 0
+            lines.forEachIndexed { idx, line ->
+                val lineNum = idx + 1
+                if (lineNum in overlapLines && line.isNotBlank()) {
+                    addStyle(
+                        SpanStyle(background = colors.overlapHighlightBg),
+                        lineStart,
+                        lineStart + line.length
+                    )
+                }
+                lineStart += line.length + 1
+            }
 
             directiveRegex.findAll(raw).forEach {
                 addStyle(SpanStyle(color = colors.directive, fontWeight = FontWeight.SemiBold), it.range.first, it.range.last + 1)
@@ -412,7 +680,6 @@ private class DslSyntaxTransformation(
                 addStyle(SpanStyle(color = colors.stringLiteral), it.range.first, it.range.last + 1)
             }
 
-            val lines = raw.split('\n')
             var offset = 0
             lines.forEachIndexed { idx, line ->
                 val lineNum = idx + 1

@@ -11,6 +11,7 @@ class DslParser(
         var version = 1
         var canvasW = 1920
         var canvasH = 1080
+        var hasCanvasDirective = false
         var fps = 30
         var themeName = "whiteboard_modern"
         var defaultHand: CursorStyle? = null
@@ -32,14 +33,18 @@ class DslParser(
                         }
                         "@canvas" -> {
                             advance()
+                            if (hasCanvasDirective) {
+                                addWarning(tok, "Duplicate @canvas overrides earlier canvas dimensions")
+                            }
                             val dim = match(TokenKind.SIZE_DIM)?.lexeme
                             val parts = dim?.lowercase()?.split("x")
                             if (parts != null && parts.size == 2) {
                                 val w = parts[0].toIntOrNull()
                                 val h = parts[1].toIntOrNull()
-                                if (w != null && h != null && w in 256..7680 && h in 256..4320) {
+                                if (w != null && h != null && w in 256..7680 && h in 256..7680) {
                                     canvasW = w
                                     canvasH = h
+                                    hasCanvasDirective = true
                                 } else {
                                     addError(tok, "Invalid canvas dimensions '$dim'", "Use 1920x1080, 1080x1920, 1080x1080, or 1080x1350")
                                 }

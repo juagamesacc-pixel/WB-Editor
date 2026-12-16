@@ -76,15 +76,33 @@ object EncoderProfileSelector {
         }
         val bitrate = customBitrateMbps?.let { (it * 1_000_000).coerceIn(2_000_000, 60_000_000) } ?: defaultBitrate
 
-        val encoders = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { info ->
-            info.isEncoder && info.supportedTypes.any { it.equals(codec.mimeType, ignoreCase = true) }
+        val encoders = try {
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { info ->
+                try {
+                    info.isEncoder && info.supportedTypes.any { it.equals(codec.mimeType, ignoreCase = true) }
+                } catch (_: Exception) {
+                    false
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
         }
 
-        // First look for hardware encoders supporting exact requested dimensions
-        val hardwareFirst = encoders.sortedBy { isSoftwareCodec(it.name) }
-        for (info in hardwareFirst) {
-            val caps = info.getCapabilitiesForType(codec.mimeType).videoCapabilities ?: continue
-            if (caps.areSizeAndRateSupported(reqW, reqH, fps.toDouble())) {
+        // First look for encoders supporting exact requested dimensions (hardware prioritized over software)
+        val sortedEncoders = encoders.sortedBy { isSoftwareCodec(it.name) }
+        for (info in sortedEncoders) {
+            val caps = try {
+                info.getCapabilitiesForType(codec.mimeType).videoCapabilities
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            val supportsExact = try {
+                caps.areSizeAndRateSupported(reqW, reqH, fps.toDouble())
+            } catch (_: Exception) {
+                false
+            }
+            if (supportsExact) {
+                val isSw = isSoftwareCodec(info.name)
                 return ExportPresetConfig(
                     resolution = res,
                     fps = fps,
@@ -96,19 +114,29 @@ object EncoderProfileSelector {
                     codecName = info.name,
                     bitrateBps = bitrate,
                     alignedAdjusted = false,
-                    supported = true
+                    supported = true,
+                    supportNote = if (isSw) "Software fallback encoder (${reqW}x${reqH})" else null
                 )
             }
         }
 
-        // 16-pixel alignment guard: try nearest 16px-aligned size (e.g., 1080 -> 1072) on hardware encoders
-        for (info in hardwareFirst) {
-            val caps = info.getCapabilitiesForType(codec.mimeType).videoCapabilities ?: continue
-            val alignW = caps.widthAlignment.coerceAtLeast(2)
-            val alignH = caps.heightAlignment.coerceAtLeast(2)
-            val adjW = (reqW / alignW) * alignW
-            val adjH = (reqH / alignH) * alignH
-            if (adjW >= 256 && adjH >= 256 && caps.areSizeAndRateSupported(adjW, adjH, fps.toDouble())) {
+        // 16-pixel alignment guard: try nearest aligned dimensions across encoders
+        for (info in sortedEncoders) {
+            val caps = try {
+                info.getCapabilitiesForType(codec.mimeType).videoCapabilities
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            val alignW = caps.widthAlignment.coerceIn(2, 16)
+            val alignH = caps.heightAlignment.coerceIn(2, 16)
+            val adjW = ((reqW / alignW) * alignW).coerceAtLeast(256)
+            val adjH = ((reqH / alignH) * alignH).coerceAtLeast(256)
+            val supportsAligned = try {
+                caps.areSizeAndRateSupported(adjW, adjH, fps.toDouble())
+            } catch (_: Exception) {
+                false
+            }
+            if (supportsAligned) {
                 return ExportPresetConfig(
                     resolution = res,
                     fps = fps,
@@ -121,9 +149,34 @@ object EncoderProfileSelector {
                     bitrateBps = bitrate,
                     alignedAdjusted = (adjW != reqW || adjH != reqH),
                     supported = true,
-                    supportNote = "16px encoder alignment applied (${adjW}x${adjH})"
+                    supportNote = if (adjW != reqW || adjH != reqH) {
+                        "16px encoder alignment applied (${adjW}x${adjH})"
+                    } else null
                 )
             }
+        }
+
+        // Portrait/non-standard aspect ratios frequently fail OEM areSizeAndRateSupported() heuristics
+        // even when MediaCodec.createEncoderByType() encodes them cleanly (e.g. MediaTek / Exynos).
+        if (codec == ExportCodec.AVC && res != ExportResolution.UHD_4K) {
+            val alignedW = (reqW / 16) * 16
+            val alignedH = (reqH / 16) * 16
+            val useW = alignedW.coerceAtLeast(256)
+            val useH = alignedH.coerceAtLeast(256)
+            return ExportPresetConfig(
+                resolution = res,
+                fps = fps,
+                codec = codec,
+                includeAudio = includeAudio,
+                sceneIndexOnly = sceneIndexOnly,
+                targetWidth = useW,
+                targetHeight = useH,
+                codecName = null,
+                bitrateBps = bitrate,
+                alignedAdjusted = (useW != reqW || useH != reqH),
+                supported = true,
+                supportNote = "System default H.264 encoder (${useW}x${useH})"
+            )
         }
 
         return ExportPresetConfig(

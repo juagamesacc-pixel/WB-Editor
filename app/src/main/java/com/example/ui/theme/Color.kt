@@ -61,7 +61,9 @@ data class SyntaxColors(
     val editorBg: Color,
     val gutterBg: Color,
     val gutterText: Color,
-    val activeLineBg: Color
+    val activeLineBg: Color,
+    val overlapHighlightBg: Color,
+    val overlapGutterAccent: Color
 )
 
 val DarkSyntaxColors = SyntaxColors(
@@ -76,7 +78,9 @@ val DarkSyntaxColors = SyntaxColors(
     editorBg = Color(0xFF12151B),
     gutterBg = Color(0xFF0D0F14),
     gutterText = Color(0xFF566074),
-    activeLineBg = Color(0xFF1C212B)
+    activeLineBg = Color(0xFF1C212B),
+    overlapHighlightBg = Color(0x52FACC15),
+    overlapGutterAccent = Color(0xFFFACC15)
 )
 
 val LightSyntaxColors = SyntaxColors(
@@ -91,5 +95,7 @@ val LightSyntaxColors = SyntaxColors(
     editorBg = Color(0xFFFAFBFD),
     gutterBg = Color(0xFFF1F4F8),
     gutterText = Color(0xFF8B95A5),
-    activeLineBg = Color(0xFFEDF2FA)
+    activeLineBg = Color(0xFFEDF2FA),
+    overlapHighlightBg = Color(0x66FEF08A),
+    overlapGutterAccent = Color(0xFFCA8A04)
 )

@@ -475,6 +475,18 @@ data class SfxEvent(
     val gain: Float = 0.75f
 )
 
+data class OverlapIssue(
+    val line: Int,
+    val sceneId: String,
+    val sceneIndex: Int,
+    val opId: String,
+    val startNs: Long,
+    val sourceSpan: SourceSpan,
+    val lineCode: String,
+    val overlappingWithLines: List<Int>,
+    val summary: String
+)
+
 data class CompiledTimeline(
     val logicalWidth: Int,
     val logicalHeight: Int,
@@ -486,7 +498,8 @@ data class CompiledTimeline(
     val ops: List<TimelineOp>,
     val diagnostics: List<Diagnostic>,
     val hasEstimatedVoice: Boolean,
-    val sfxEvents: List<SfxEvent> = emptyList()
+    val sfxEvents: List<SfxEvent> = emptyList(),
+    val overlaps: List<OverlapIssue> = emptyList()
 ) {
     fun opsForScene(sceneIndex: Int): List<TimelineOp> =
         ops.filter { it.sceneIndex == sceneIndex }

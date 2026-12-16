@@ -21,6 +21,7 @@ import com.example.dsl.Diagnostic
 import com.example.dsl.DslCompiler
 import com.example.dsl.LlmPromptSpec
 import com.example.dsl.OpPayload
+import com.example.dsl.OverlapIssue
 import com.example.encoder.EncoderProfileSelector
 import com.example.encoder.ExportCodec
 import com.example.encoder.ExportForegroundService
@@ -76,7 +77,9 @@ data class StudioUiState(
     val statusToast: String? = null,
     val previewedSvg: BakedSvg? = null,
     val previewedAssetName: String? = null,
-    val exportPresets: List<ExportPresetConfig> = emptyList()
+    val exportPresets: List<ExportPresetConfig> = emptyList(),
+    val overlaps: List<OverlapIssue> = emptyList(),
+    val editorJumpEvent: Pair<Int, Long>? = null
 )
 
 class StudioViewModel(application: Application) : AndroidViewModel(application) {
@@ -191,6 +194,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
             scriptInputFlow.value = entity.scriptContent
             compileAndBake(entity.scriptContent, immediate = true, force = true)
+            refreshExportPresets()
         }
     }
 
@@ -282,12 +286,29 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun setCanvasPreset(width: Int, height: Int) {
         val text = _uiState.value.scriptField.text
         val target = "@canvas ${width}x${height}"
-        val updated = if (text.contains(Regex("^@canvas\\s+\\S+", RegexOption.MULTILINE))) {
-            text.replaceFirst(Regex("^@canvas\\s+\\S+", RegexOption.MULTILINE), target)
+        val canvasRegex = Regex("^\\s*@canvas\\b.*$")
+        val lines = text.split('\n')
+        var replaced = false
+        val cleaned = buildList {
+            for (line in lines) {
+                if (canvasRegex.matches(line)) {
+                    if (!replaced) {
+                        add(target)
+                        replaced = true
+                    }
+                    // Drop any duplicate @canvas directives so preset stays authoritative
+                } else {
+                    add(line)
+                }
+            }
+        }
+        val updated = if (replaced) {
+            cleaned.joinToString("\n")
         } else {
             "$target\n$text"
         }
         replaceScriptText(updated)
+        refreshExportPresets(width, height)
     }
 
     fun toggleStageExpanded() {
@@ -323,6 +344,26 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val scene = _uiState.value.compiled.scenes.getOrNull(sceneIndex) ?: return
         val targetNs = (scene.startNs + 50_000_000L).coerceAtMost(scene.endNs)
         seekToNs(targetNs)
+    }
+
+    fun jumpToOverlap(overlap: OverlapIssue) {
+        val state = _uiState.value
+        val matchingOp = state.compiled.ops.firstOrNull { it.opId == overlap.opId }
+        val seekTarget = if (matchingOp != null) {
+            val mid = matchingOp.startNs + ((matchingOp.endNs - matchingOp.startNs) / 2L).coerceAtMost(250_000_000L)
+            mid.coerceIn(0L, state.compiled.totalDurationNs)
+        } else {
+            (overlap.startNs + 50_000_000L).coerceIn(0L, state.compiled.totalDurationNs)
+        }
+        seekToNs(seekTarget)
+        val lineOffset = computeLineStartOffset(state.scriptField.text, overlap.line)
+        _uiState.update {
+            it.copy(
+                selectedOpId = overlap.opId,
+                scriptField = it.scriptField.copy(selection = TextRange(lineOffset)),
+                editorJumpEvent = overlap.line to SystemClock.uptimeMillis()
+            )
+        }
     }
 
     fun togglePlayPause() {
@@ -660,16 +701,49 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(statusToast = null) }
     }
 
-    fun refreshExportPresets() {
+    fun refreshExportPresets(widthOverride: Int? = null, heightOverride: Int? = null) {
         val compiled = _uiState.value.compiled
+        val targetW = widthOverride ?: compiled.logicalWidth
+        val targetH = heightOverride ?: compiled.logicalHeight
         viewModelScope.launch(Dispatchers.Default) {
-            val presets = listOf(
-                EncoderProfileSelector.probePreset(ExportResolution.HD_720, 30, ExportCodec.AVC, compiled.logicalWidth, compiled.logicalHeight),
-                EncoderProfileSelector.probePreset(ExportResolution.FHD_1080, 30, ExportCodec.AVC, compiled.logicalWidth, compiled.logicalHeight),
-                EncoderProfileSelector.probePreset(ExportResolution.FHD_1080, 60, ExportCodec.AVC, compiled.logicalWidth, compiled.logicalHeight),
-                EncoderProfileSelector.probePreset(ExportResolution.UHD_4K, 30, ExportCodec.HEVC, compiled.logicalWidth, compiled.logicalHeight),
-                EncoderProfileSelector.probePreset(ExportResolution.UHD_4K, 30, ExportCodec.AVC, compiled.logicalWidth, compiled.logicalHeight)
-            )
+            val presets = runCatching {
+                listOf(
+                    EncoderProfileSelector.probePreset(ExportResolution.HD_720, 30, ExportCodec.AVC, targetW, targetH),
+                    EncoderProfileSelector.probePreset(ExportResolution.FHD_1080, 30, ExportCodec.AVC, targetW, targetH),
+                    EncoderProfileSelector.probePreset(ExportResolution.FHD_1080, 60, ExportCodec.AVC, targetW, targetH),
+                    EncoderProfileSelector.probePreset(ExportResolution.UHD_4K, 30, ExportCodec.HEVC, targetW, targetH),
+                    EncoderProfileSelector.probePreset(ExportResolution.UHD_4K, 30, ExportCodec.AVC, targetW, targetH)
+                )
+            }.getOrElse {
+                val (w720, h720) = EncoderProfileSelector.resolveDimensions(ExportResolution.HD_720, targetW, targetH)
+                val (w1080, h1080) = EncoderProfileSelector.resolveDimensions(ExportResolution.FHD_1080, targetW, targetH)
+                listOf(
+                    ExportPresetConfig(
+                        resolution = ExportResolution.HD_720,
+                        fps = 30,
+                        codec = ExportCodec.AVC,
+                        targetWidth = (w720 / 16) * 16,
+                        targetHeight = (h720 / 16) * 16,
+                        codecName = null,
+                        bitrateBps = 6_000_000,
+                        alignedAdjusted = false,
+                        supported = true,
+                        supportNote = "System default H.264 encoder"
+                    ),
+                    ExportPresetConfig(
+                        resolution = ExportResolution.FHD_1080,
+                        fps = 30,
+                        codec = ExportCodec.AVC,
+                        targetWidth = (w1080 / 16) * 16,
+                        targetHeight = (h1080 / 16) * 16,
+                        codecName = null,
+                        bitrateBps = 12_000_000,
+                        alignedAdjusted = false,
+                        supported = true,
+                        supportNote = "System default H.264 encoder"
+                    )
+                )
+            }
             _uiState.update { it.copy(exportPresets = presets) }
         }
     }
@@ -788,9 +862,22 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             state.copy(
                 compiled = compiled,
                 bakedTimeline = BakedTimeline(compiled, svgs, images),
-                diagnostics = compiled.diagnostics
+                diagnostics = compiled.diagnostics,
+                overlaps = compiled.overlaps
             )
         }
+    }
+
+    private fun computeLineStartOffset(text: String, oneBasedLine: Int): Int {
+        if (oneBasedLine <= 1) return 0
+        var cur = 1
+        for (i in text.indices) {
+            if (text[i] == '\n') {
+                cur++
+                if (cur == oneBasedLine) return (i + 1).coerceAtMost(text.length)
+            }
+        }
+        return text.length
     }
 
     private fun decodeSampledBitmap(file: File, maxDim: Int): Bitmap? {

@@ -368,6 +368,7 @@ fun StudioScreen(
                         DslCodeEditor(
                             scriptField = state.scriptField,
                             diagnostics = state.diagnostics,
+                            overlaps = state.overlaps,
                             canUndo = state.canUndo,
                             canRedo = state.canRedo,
                             onScriptChange = viewModel::onScriptChanged,
@@ -377,6 +378,8 @@ fun StudioScreen(
                                 if (kind == CommandInsertKind.ICON_SVG) showAssetSheet = true
                                 else activeCommandBuilder = kind
                             },
+                            onOverlapClick = viewModel::jumpToOverlap,
+                            jumpToLineEvent = state.editorJumpEvent,
                             isImeVisible = isImeVisible,
                             modifier = Modifier.weight(0.95f).fillMaxHeight()
                         )
@@ -431,6 +434,7 @@ fun StudioScreen(
                             DslCodeEditor(
                                 scriptField = state.scriptField,
                                 diagnostics = state.diagnostics,
+                                overlaps = state.overlaps,
                                 canUndo = state.canUndo,
                                 canRedo = state.canRedo,
                                 onScriptChange = viewModel::onScriptChanged,
@@ -440,6 +444,8 @@ fun StudioScreen(
                                     if (kind == CommandInsertKind.ICON_SVG) showAssetSheet = true
                                     else activeCommandBuilder = kind
                                 },
+                                onOverlapClick = viewModel::jumpToOverlap,
+                                jumpToLineEvent = state.editorJumpEvent,
                                 isImeVisible = isImeVisible,
                                 previewCollapsed = false,
                                 onTogglePreviewCollapsed = { hidePreviewWhileTyping = true },
@@ -449,6 +455,7 @@ fun StudioScreen(
                             DslCodeEditor(
                                 scriptField = state.scriptField,
                                 diagnostics = state.diagnostics,
+                                overlaps = state.overlaps,
                                 canUndo = state.canUndo,
                                 canRedo = state.canRedo,
                                 onScriptChange = viewModel::onScriptChanged,
@@ -458,6 +465,8 @@ fun StudioScreen(
                                     if (kind == CommandInsertKind.ICON_SVG) showAssetSheet = true
                                     else activeCommandBuilder = kind
                                 },
+                                onOverlapClick = viewModel::jumpToOverlap,
+                                jumpToLineEvent = state.editorJumpEvent,
                                 isImeVisible = isImeVisible,
                                 previewCollapsed = true,
                                 onTogglePreviewCollapsed = { hidePreviewWhileTyping = false },
@@ -566,8 +575,8 @@ fun StudioScreen(
             onCursorChange = viewModel::setDefaultCursor,
             onCanvasSizeChange = { w, h ->
                 viewModel.setCanvasPreset(w, h)
-                viewModel.refreshExportPresets()
             },
+            onRefreshPresets = viewModel::refreshExportPresets,
             onStartExport = viewModel::startExport,
             onCancelExport = viewModel::cancelExport,
             onResetExport = viewModel::resetExportStatus,

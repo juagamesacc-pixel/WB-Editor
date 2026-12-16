@@ -43,19 +43,29 @@ object SfxSynthesizer {
 
     private val cache = ConcurrentHashMap<SfxKind, ShortArray>()
 
-    fun getPcm(kind: SfxKind): ShortArray {
+    fun getPcm(kind: SfxKind, durationNs: Long = 0L): ShortArray {
         if (kind == SfxKind.NONE || kind == SfxKind.AUTO) return ShortArray(0)
+        val clampedMs = (durationNs / 1_000_000L).coerceIn(0L, 4_000L)
+        if (clampedMs > 0L && (kind == SfxKind.SCRIBBLE || kind == SfxKind.TICK || kind == SfxKind.ERASE)) {
+            val bucketMs = ((clampedMs + 49L) / 50L) * 50L
+            return when (kind) {
+                SfxKind.SCRIBBLE -> synthScribble(durationSec = (bucketMs / 1000f).coerceIn(0.22f, 3.0f))
+                SfxKind.TICK -> synthTickSequence(durationSec = (bucketMs / 1000f).coerceIn(0.08f, 3.0f))
+                SfxKind.ERASE -> synthErase(durationSec = (bucketMs / 1000f).coerceIn(0.28f, 2.5f))
+                else -> getPcm(kind, 0L)
+            }
+        }
         return cache.getOrPut(kind) { synthesize(kind) }
     }
 
     private fun synthesize(kind: SfxKind): ShortArray = when (kind) {
-        SfxKind.WHOOSH -> synthWhoosh(durationSec = 0.34f)
-        SfxKind.POP -> synthPop(durationSec = 0.11f)
-        SfxKind.CHIME -> synthChime(durationSec = 0.45f)
-        SfxKind.TICK -> synthTick(durationSec = 0.045f)
-        SfxKind.SCRIBBLE -> synthScribble(durationSec = 0.24f)
-        SfxKind.SWIPE -> synthSwipe(durationSec = 0.28f)
-        SfxKind.ERASE -> synthErase(durationSec = 0.36f)
+        SfxKind.WHOOSH -> synthWhoosh(durationSec = 0.36f)
+        SfxKind.POP -> synthPop(durationSec = 0.13f)
+        SfxKind.CHIME -> synthChime(durationSec = 0.48f)
+        SfxKind.TICK -> synthTick(durationSec = 0.06f)
+        SfxKind.SCRIBBLE -> synthScribble(durationSec = 0.42f)
+        SfxKind.SWIPE -> synthSwipe(durationSec = 0.30f)
+        SfxKind.ERASE -> synthErase(durationSec = 0.38f)
         SfxKind.AUTO, SfxKind.NONE -> ShortArray(0)
     }
 
@@ -70,19 +80,19 @@ object SfxSynthesizer {
 
         for (i in 0 until frames) {
             val t = i.toFloat() / frames
-            val env = sin(PI * t).toFloat() * exp(-1.6f * (t - 0.35f).coerceAtLeast(0f))
-            val cutoff = (0.04f + 0.28f * sin(PI * t).toFloat()).coerceIn(0.02f, 0.42f)
+            val env = sin(PI * t).toFloat() * exp(-1.4f * (t - 0.35f).coerceAtLeast(0f))
+            val cutoff = (0.05f + 0.30f * sin(PI * t).toFloat()).coerceIn(0.03f, 0.44f)
 
             val nL = rng.nextFloat() * 2f - 1f
             val nR = rng.nextFloat() * 2f - 1f
             lpL += cutoff * (nL - lpL)
             lpR += cutoff * (nR - lpR)
-            bpL += (cutoff * 0.45f) * (lpL - bpL)
-            bpR += (cutoff * 0.45f) * (lpR - bpR)
+            bpL += (cutoff * 0.48f) * (lpL - bpL)
+            bpR += (cutoff * 0.48f) * (lpR - bpR)
 
-            val tone = sin(2.0 * PI * (120.0 + 180.0 * t) * (i.toDouble() / SAMPLE_RATE)).toFloat() * 0.22f
-            val l = (bpL * 0.85f + tone) * env * 14_000f
-            val r = (bpR * 0.85f + tone) * env * 14_000f
+            val tone = sin(2.0 * PI * (135.0 + 195.0 * t) * (i.toDouble() / SAMPLE_RATE)).toFloat() * 0.28f
+            val l = (bpL * 1.15f + tone) * env * 22_000f
+            val r = (bpR * 1.15f + tone) * env * 22_000f
             out[i * 2] = l.roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
             out[i * 2 + 1] = r.roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
         }
@@ -95,10 +105,10 @@ object SfxSynthesizer {
         var phase = 0.0
         for (i in 0 until frames) {
             val t = i.toFloat() / frames
-            val freq = 640.0 * exp(-3.4 * t) + 180.0
+            val freq = 680.0 * exp(-3.4 * t) + 190.0
             phase += 2.0 * PI * freq / SAMPLE_RATE
-            val env = (t / 0.08f).coerceIn(0f, 1f) * exp(-6.5f * t)
-            val s = (sin(phase).toFloat() * env * 15_500f).roundToInt()
+            val env = (t / 0.06f).coerceIn(0f, 1f) * exp(-5.8f * t)
+            val s = (sin(phase).toFloat() * env * 23_000f).roundToInt()
                 .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
             out[i * 2] = s
             out[i * 2 + 1] = s
@@ -115,13 +125,13 @@ object SfxSynthesizer {
         for (i in 0 until frames) {
             val sec = i.toDouble() / SAMPLE_RATE
             val t = i.toFloat() / frames
-            val attack = (t / 0.03f).coerceIn(0f, 1f)
-            val decay = exp(-5.2f * t)
-            val w1 = sin(2.0 * PI * f1 * sec).toFloat() * 0.50f
-            val w2 = sin(2.0 * PI * f2 * sec).toFloat() * 0.34f
-            val w3 = sin(2.0 * PI * f3 * sec).toFloat() * 0.18f
-            val panL = (w1 + w2 * 0.92f + w3 * 1.05f) * attack * decay * 12_500f
-            val panR = (w1 + w2 * 1.05f + w3 * 0.92f) * attack * decay * 12_500f
+            val attack = (t / 0.025f).coerceIn(0f, 1f)
+            val decay = exp(-4.6f * t)
+            val w1 = sin(2.0 * PI * f1 * sec).toFloat() * 0.52f
+            val w2 = sin(2.0 * PI * f2 * sec).toFloat() * 0.36f
+            val w3 = sin(2.0 * PI * f3 * sec).toFloat() * 0.20f
+            val panL = (w1 + w2 * 0.92f + w3 * 1.05f) * attack * decay * 19_500f
+            val panR = (w1 + w2 * 1.05f + w3 * 0.92f) * attack * decay * 19_500f
             out[i * 2] = panL.roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
             out[i * 2 + 1] = panR.roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
         }
@@ -129,14 +139,14 @@ object SfxSynthesizer {
     }
 
     private fun synthTick(durationSec: Float): ShortArray {
-        val frames = (SAMPLE_RATE * durationSec).toInt()
+        val frames = (SAMPLE_RATE * durationSec).toInt().coerceAtLeast(1)
         val out = ShortArray(frames * 2)
         for (i in 0 until frames) {
             val sec = i.toDouble() / SAMPLE_RATE
             val t = i.toFloat() / frames
-            val env = (t / 0.05f).coerceIn(0f, 1f) * exp(-14f * t)
-            val click = (sin(2.0 * PI * 1450.0 * sec) + 0.5 * sin(2.0 * PI * 2900.0 * sec)).toFloat()
-            val s = (click * env * 11_000f).roundToInt()
+            val env = (t / 0.04f).coerceIn(0f, 1f) * exp(-11f * t)
+            val click = (sin(2.0 * PI * 1450.0 * sec) + 0.55 * sin(2.0 * PI * 2900.0 * sec)).toFloat()
+            val s = (click * env * 18_500f).roundToInt()
                 .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
             out[i * 2] = s
             out[i * 2 + 1] = s
@@ -144,27 +154,62 @@ object SfxSynthesizer {
         return out
     }
 
+    private fun synthTickSequence(durationSec: Float): ShortArray {
+        val totalFrames = (SAMPLE_RATE * durationSec).toInt().coerceAtLeast(1)
+        val out = ShortArray(totalFrames * 2)
+        val singleTick = synthTick(0.055f)
+        val tickFrames = singleTick.size / 2
+        val intervalFrames = (SAMPLE_RATE * 0.11f).toInt().coerceAtLeast(tickFrames)
+        var pos = 0
+        var tickIndex = 0
+        while (pos < totalFrames) {
+            val decay = (1f - 0.15f * (tickIndex % 3)).coerceAtLeast(0.65f)
+            val copyCount = min(tickFrames, totalFrames - pos)
+            for (j in 0 until copyCount) {
+                val idx = (pos + j) * 2
+                out[idx] = (singleTick[j * 2] * decay).roundToInt().toShort()
+                out[idx + 1] = (singleTick[j * 2 + 1] * decay).roundToInt().toShort()
+            }
+            pos += intervalFrames
+            tickIndex++
+        }
+        return out
+    }
+
     private fun synthScribble(durationSec: Float): ShortArray {
-        val frames = (SAMPLE_RATE * durationSec).toInt()
+        val frames = (SAMPLE_RATE * durationSec).toInt().coerceAtLeast(1)
         val out = ShortArray(frames * 2)
         val rng = Random(207)
-        var prevL = 0f
-        var prevR = 0f
-        var hpL = 0f
-        var hpR = 0f
+        var bpL = 0f
+        var bpR = 0f
+        var lpL = 0f
+        var lpR = 0f
+        val strokesPerSec = 5.2
         for (i in 0 until frames) {
+            val sec = i.toDouble() / SAMPLE_RATE
             val t = i.toFloat() / frames
-            // 3 soft felt pen micro-strokes
-            val strokeMod = (0.55f + 0.45f * sin(t * 3.0 * PI).toFloat().let { it * it })
-            val env = (t / 0.08f).coerceIn(0f, 1f) * ((1f - t) / 0.15f).coerceIn(0f, 1f) * strokeMod
+            // Expressive marker-on-board rhythmic strokes + subtle felt resonance
+            val strokeWave = kotlin.math.abs(sin(sec * strokesPerSec * PI)).toFloat()
+            val strokeMod = 0.35f + 0.65f * strokeWave * strokeWave
+            val attack = (sec.toFloat() / 0.035f).coerceIn(0f, 1f)
+            val release = ((durationSec - sec.toFloat()) / 0.06f).coerceIn(0f, 1f)
+            val env = attack * release * strokeMod
+
             val nL = rng.nextFloat() * 2f - 1f
             val nR = rng.nextFloat() * 2f - 1f
-            hpL = 0.72f * (hpL + nL - prevL)
-            hpR = 0.72f * (hpR + nR - prevR)
-            prevL = nL
-            prevR = nR
-            val l = (hpL * env * 5_800f).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
-            val r = (hpR * env * 5_800f).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+            // Warm band-passed marker friction (~450Hz - 2.4kHz) + light nib resonance
+            lpL += 0.24f * (nL - lpL)
+            lpR += 0.24f * (nR - lpR)
+            bpL += 0.09f * (lpL - bpL)
+            bpR += 0.09f * (lpR - bpR)
+            val texL = lpL - bpL * 0.55f
+            val texR = lpR - bpR * 0.55f
+            val nibTone = sin(2.0 * PI * (460.0 + 180.0 * strokeWave) * sec).toFloat() * 0.14f
+
+            val l = ((texL * 1.65f + nibTone) * env * 21_500f).roundToInt()
+                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+            val r = ((texR * 1.65f + nibTone) * env * 21_500f).roundToInt()
+                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
             out[i * 2] = l
             out[i * 2 + 1] = r
         }
@@ -180,11 +225,11 @@ object SfxSynthesizer {
         for (i in 0 until frames) {
             val t = i.toFloat() / frames
             val env = sin(PI * t).toFloat()
-            val freq = 340.0 + 480.0 * t
+            val freq = 340.0 + 520.0 * t
             phase += 2.0 * PI * freq / SAMPLE_RATE
             val n = rng.nextFloat() * 2f - 1f
-            bp += 0.16f * (n - bp)
-            val s = ((bp * 0.7f + sin(phase).toFloat() * 0.25f) * env * 11_000f)
+            bp += 0.18f * (n - bp)
+            val s = ((bp * 0.85f + sin(phase).toFloat() * 0.30f) * env * 19_500f)
                 .roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
             out[i * 2] = s
             out[i * 2 + 1] = s
@@ -193,19 +238,21 @@ object SfxSynthesizer {
     }
 
     private fun synthErase(durationSec: Float): ShortArray {
-        val frames = (SAMPLE_RATE * durationSec).toInt()
+        val frames = (SAMPLE_RATE * durationSec).toInt().coerceAtLeast(1)
         val out = ShortArray(frames * 2)
         val rng = Random(419)
         var lpL = 0f
         var lpR = 0f
         for (i in 0 until frames) {
-            val t = i.toFloat() / frames
-            val rub = 0.4f + 0.6f * kotlin.math.abs(sin(t * 2.5 * PI)).toFloat()
-            val env = (t / 0.1f).coerceIn(0f, 1f) * ((1f - t) / 0.12f).coerceIn(0f, 1f) * rub
-            lpL += 0.12f * ((rng.nextFloat() * 2f - 1f) - lpL)
-            lpR += 0.12f * ((rng.nextFloat() * 2f - 1f) - lpR)
-            val l = (lpL * env * 12_000f).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
-            val r = (lpR * env * 12_000f).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+            val sec = i.toDouble() / SAMPLE_RATE
+            val rub = 0.42f + 0.58f * kotlin.math.abs(sin(sec * 3.8 * PI)).toFloat()
+            val attack = (sec.toFloat() / 0.04f).coerceIn(0f, 1f)
+            val release = ((durationSec - sec.toFloat()) / 0.06f).coerceIn(0f, 1f)
+            val env = attack * release * rub
+            lpL += 0.15f * ((rng.nextFloat() * 2f - 1f) - lpL)
+            lpR += 0.15f * ((rng.nextFloat() * 2f - 1f) - lpR)
+            val l = (lpL * env * 21_000f).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+            val r = (lpR * env * 21_000f).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
             out[i * 2] = l
             out[i * 2 + 1] = r
         }
@@ -381,7 +428,7 @@ object AudioMixBuilder {
         // 1. Procedural SFX events
         for (ev in timeline.sfxEvents) {
             if (ev.timeNs < sceneWindowStartNs || ev.timeNs >= sceneWindowEndNs) continue
-            val pcm = SfxSynthesizer.getPcm(ev.kind)
+            val pcm = SfxSynthesizer.getPcm(ev.kind, ev.durationNs)
             if (pcm.isEmpty()) continue
             val relStartNs = (ev.timeNs - sceneWindowStartNs).coerceAtLeast(0L)
             val startSample = (relStartNs * SfxSynthesizer.SAMPLE_RATE.toLong()) / 1_000_000_000L
@@ -417,7 +464,7 @@ object AudioMixBuilder {
             }
 
             val startSample = ((overlapStart - sceneWindowStartNs) * SfxSynthesizer.SAMPLE_RATE.toLong()) / 1_000_000_000L
-            clips.add(SceneAudioClip(startSample48k = startSample, pcm48kStereo = trimmed, gain = 0.28f))
+            clips.add(SceneAudioClip(startSample48k = startSample, pcm48kStereo = trimmed, gain = 0.34f))
         }
 
         return clips
@@ -471,11 +518,15 @@ object AudioMixBuilder {
  * Low-latency real-time stereo AudioTrack engine for synchronized Studio playback of SFX & music.
  */
 class LiveAudioPreviewPlayer {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private var clips: List<SceneAudioClip> = emptyList()
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val audioDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val scope = CoroutineScope(SupervisorJob() + audioDispatcher)
+    @Volatile private var clips: List<SceneAudioClip> = emptyList()
     private val playing = AtomicBoolean(false)
     private val muted = AtomicBoolean(false)
     private val sampleCursor = AtomicLong(0L)
+    private val anchorSample = AtomicLong(0L)
+    private val resetAnchorRequested = AtomicBoolean(false)
     @Volatile private var totalSamples = 0L
     @Volatile private var speed = 1.0f
     private var playbackJob: Job? = null
@@ -494,12 +545,16 @@ class LiveAudioPreviewPlayer {
     }
 
     fun syncPlayhead(timeNs: Long) {
+        if (!playing.get()) return
         val targetSample = ((timeNs * SfxSynthesizer.SAMPLE_RATE.toLong()) / 1_000_000_000L)
             .coerceIn(0L, totalSamples.coerceAtLeast(1L))
-        val drift = kotlin.math.abs(targetSample - sampleCursor.get())
-        // Re-lock smoothly whenever scrub or loop jumps by more than 120ms
-        if (drift > SfxSynthesizer.SAMPLE_RATE / 8) {
+        // Compare against estimated playback position rather than raw buffered write cursor
+        val estimatedSpeakerSample = anchorSample.get()
+        val drift = kotlin.math.abs(targetSample - estimatedSpeakerSample)
+        if (drift > SfxSynthesizer.SAMPLE_RATE / 3) {
             sampleCursor.set(targetSample)
+            anchorSample.set(targetSample)
+            resetAnchorRequested.set(true)
         }
     }
 
@@ -507,12 +562,16 @@ class LiveAudioPreviewPlayer {
         val targetSample = ((timeNs * SfxSynthesizer.SAMPLE_RATE.toLong()) / 1_000_000_000L)
             .coerceIn(0L, totalSamples.coerceAtLeast(1L))
         sampleCursor.set(targetSample)
+        anchorSample.set(targetSample)
+        resetAnchorRequested.set(true)
     }
 
     fun setPlaying(isPlaying: Boolean, startAtNs: Long) {
         if (isPlaying) {
             seekTo(startAtNs)
             if (playing.compareAndSet(false, true)) {
+                startAudioLoop()
+            } else if (playbackJob?.isActive != true) {
                 startAudioLoop()
             }
         } else {
@@ -521,21 +580,27 @@ class LiveAudioPreviewPlayer {
     }
 
     private fun startAudioLoop() {
-        playbackJob?.cancel()
+        val prevJob = playbackJob
         playbackJob = scope.launch {
+            prevJob?.cancel()
+            prevJob?.join()
+            if (!playing.get()) return@launch
+
             val sr = SfxSynthesizer.SAMPLE_RATE
+            val chunkFrames = 1024
             val minBuf = AudioTrack.getMinBufferSize(
                 sr,
                 AudioFormat.CHANNEL_OUT_STEREO,
                 AudioFormat.ENCODING_PCM_16BIT
             ).coerceAtLeast(4096)
+            val bufferBytes = maxOf(minBuf * 2, chunkFrames * 2 * 2 * 4)
 
             val track = try {
                 AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                             .build()
                     )
                     .setAudioFormat(
@@ -545,24 +610,42 @@ class LiveAudioPreviewPlayer {
                             .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                             .build()
                     )
-                    .setBufferSizeInBytes(minBuf * 2)
+                    .setBufferSizeInBytes(bufferBytes)
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build()
             } catch (_: Exception) {
+                playing.set(false)
+                return@launch
+            }
+
+            if (track.state != AudioTrack.STATE_INITIALIZED) {
+                try { track.release() } catch (_: Exception) {}
+                playing.set(false)
                 return@launch
             }
 
             try {
                 track.play()
-                val chunkFrames = 1024
                 val mixShorts = ShortArray(chunkFrames * 2)
                 val emptyShorts = ShortArray(chunkFrames * 2)
+                var playedOriginSample = sampleCursor.get()
+                var headBaseFrames = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
 
                 while (isActive && playing.get()) {
-                    if (muted.get() || clips.isEmpty()) {
+                    if (resetAnchorRequested.compareAndSet(true, false)) {
+                        playedOriginSample = sampleCursor.get()
+                        headBaseFrames = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                    }
+
+                    val hwFrames = ((track.playbackHeadPosition.toLong() and 0xFFFFFFFFL) - headBaseFrames).coerceAtLeast(0L)
+                    anchorSample.set((playedOriginSample + (hwFrames * speed).roundToInt()).coerceIn(0L, totalSamples.coerceAtLeast(1L)))
+
+                    val activeClips = clips
+                    if (muted.get() || activeClips.isEmpty()) {
                         track.write(emptyShorts, 0, emptyShorts.size)
                         val advance = (chunkFrames * speed).roundToInt().coerceAtLeast(1).toLong()
-                        sampleCursor.addAndGet(advance)
+                        val cur = sampleCursor.get()
+                        sampleCursor.compareAndSet(cur, (cur + advance).coerceAtMost(totalSamples))
                         delay(16L)
                         continue
                     }
@@ -570,12 +653,12 @@ class LiveAudioPreviewPlayer {
                     val cur = sampleCursor.get()
                     val spd = speed
                     if (kotlin.math.abs(spd - 1.0f) < 0.02f) {
-                        AudioMixBuilder.mixChunk(mixShorts, chunkFrames, cur, clips)
+                        AudioMixBuilder.mixChunk(mixShorts, chunkFrames, cur, activeClips)
                         sampleCursor.compareAndSet(cur, (cur + chunkFrames).coerceAtMost(totalSamples))
                     } else {
                         val spanFrames = (chunkFrames * spd).roundToInt().coerceAtLeast(2)
                         val temp = ShortArray(spanFrames * 2)
-                        AudioMixBuilder.mixChunk(temp, spanFrames, cur, clips)
+                        AudioMixBuilder.mixChunk(temp, spanFrames, cur, activeClips)
                         val ratio = (spanFrames - 1).toDouble() / (chunkFrames - 1).coerceAtLeast(1).toDouble()
                         for (i in 0 until chunkFrames) {
                             val srcPos = i * ratio
@@ -589,10 +672,12 @@ class LiveAudioPreviewPlayer {
                         }
                         sampleCursor.compareAndSet(cur, (cur + spanFrames).coerceAtMost(totalSamples))
                     }
-                    track.write(mixShorts, 0, mixShorts.size)
+                    val written = track.write(mixShorts, 0, mixShorts.size)
+                    if (written < 0) break
                 }
             } catch (_: Exception) {
             } finally {
+                playing.set(false)
                 try { track.pause() } catch (_: Exception) {}
                 try { track.flush() } catch (_: Exception) {}
                 try { track.release() } catch (_: Exception) {}

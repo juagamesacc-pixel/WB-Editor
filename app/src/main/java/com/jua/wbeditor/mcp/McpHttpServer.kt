@@ -367,7 +367,7 @@ class McpHttpServer(
                     pathOnly.startsWith("/export/") && pathOnly.endsWith(".mp4") && request.method == "GET" -> {
                         val rawId = pathOnly.removePrefix("/export/").removeSuffix(".mp4")
                         val jobId = if (rawId == "latest" || rawId.isBlank()) null else rawId
-                        val result = registry.readExportVideoBytes(jobId)
+                        val result = toolRegistry.readExportVideoBytes(jobId)
                         if (result == null) {
                             McpStateBus.appendLog("MCP GET $pathOnly -> 404")
                             sendJson(out, 404, "Not Found", McpJson.stringify(McpJson.obj("error" to "Export not found for jobId=${jobId ?: "latest"}")), origin, closeConnection = clientWantsClose)

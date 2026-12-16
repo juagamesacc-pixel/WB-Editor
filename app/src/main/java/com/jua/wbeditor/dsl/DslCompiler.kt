@@ -1173,7 +1173,7 @@ object DslCompiler {
 
     private fun runPostCompileQualityChecks(
         ops: List<TimelineOp>,
-        scenes: List<SceneIr>,
+        scenes: List<SceneIR>,
         logicalW: Int,
         logicalH: Int,
         diagnostics: MutableList<Diagnostic>
@@ -1228,7 +1228,7 @@ object DslCompiler {
                             )
                         )
                     }
-                    val bg = p.bgColorArgb ?: sceneBg
+                    val bg = if ((p.highlightArgb ushr 24) > 0) p.highlightArgb else sceneBg
                     if (contrastRatio(p.colorArgb, bg) < 2.2) {
                         diagnostics.add(
                             Diagnostic(

@@ -43,7 +43,7 @@ enum class EasingType(val dslName: String) {
                     1f - (f * f * f) / 2f
                 }
             }
-            EXPO_OUT -> if (x >= 1f) 1f else 1f - kotlin.math.pow(2.0, (-10.0 * x)).toFloat()
+            EXPO_OUT -> if (x >= 1f) 1f else 1f - Math.pow(2.0, (-10.0 * x)).toFloat()
             BACK_OUT -> {
                 val c1 = 1.70158f
                 val c3 = c1 + 1f
@@ -60,7 +60,7 @@ enum class EasingType(val dslName: String) {
                 else if (x >= 1f) 1f
                 else {
                     val c4 = (2.0 * kotlin.math.PI / 3.0).toFloat()
-                    (kotlin.math.pow(2.0, (-10.0 * x)).toFloat() * kotlin.math.sin((x * 10f - 0.75f) * c4) + 1f)
+                    (Math.pow(2.0, (-10.0 * x)).toFloat() * kotlin.math.sin((x * 10f - 0.75f) * c4) + 1f)
                         .coerceIn(-0.08f, 1.12f)
                 }
             }

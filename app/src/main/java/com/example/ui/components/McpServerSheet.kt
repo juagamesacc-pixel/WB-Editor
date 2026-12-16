@@ -938,6 +938,12 @@ fun McpServerSheet(
             }
 
             if (showLogs) {
+                val logScrollState = rememberScrollState()
+                LaunchedEffect(showLogs, state.logs.size, state.logs.lastOrNull()) {
+                    if (showLogs && logScrollState.maxValue > 0) {
+                        logScrollState.scrollTo(logScrollState.maxValue)
+                    }
+                }
                 Surface(
                     color = Color(0xFF0F172A),
                     shape = MaterialTheme.shapes.small,
@@ -946,7 +952,7 @@ fun McpServerSheet(
                     Column(
                         modifier = Modifier
                             .padding(8.dp)
-                            .verticalScroll(rememberScrollState()),
+                            .verticalScroll(logScrollState),
                         verticalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
                         if (state.logs.isEmpty()) {

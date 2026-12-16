@@ -288,7 +288,8 @@ class McpToolRegistry(private val backend: McpBackend) {
                         "capabilities" to McpJson.obj(
                             "tools" to McpJson.obj("listChanged" to false),
                             "resources" to McpJson.obj("listChanged" to false),
-                            "prompts" to McpJson.obj("listChanged" to false)
+                            "prompts" to McpJson.obj("listChanged" to false),
+                            "logging" to McpJson.obj()
                         ),
                         "serverInfo" to McpJson.obj(
                             "name" to "ScribeForge MCP",
@@ -989,24 +990,24 @@ class McpToolRegistry(private val backend: McpBackend) {
     )
 
     private fun toolDefinitions(): List<Map<String, Any?>> = listOf(
-        toolDef("get_dsl_spec", "Get the compact ScribeForge .sf script specification, themes, fonts, charts, SFX, transitions, and current global overrides.", emptyMap()),
-        toolDef("get_default_overrides", "Get the global default 'override' rules script, parsed summaryBadges, and diagnostics applied across all projects.", emptyMap()),
+        toolDef("get_dsl_spec", "Get the compact ScribeForge .sf script specification, themes, fonts, charts, SFX, transitions, and current global overrides.", emptyMap(), readOnly = true, idempotent = true),
+        toolDef("get_default_overrides", "Get the global default 'override' rules script, parsed summaryBadges, and diagnostics applied across all projects.", emptyMap(), readOnly = true, idempotent = true),
         toolDef("set_default_overrides", "Update and persist the global default 'override' rules applied across all projects (or pass reset:true to restore defaults).", mapOf(
             "script" to prop("string", "Override settings script (e.g. 'override icon_scale:0.6..1.8 font_size:28..72 speed:0.8..1.5')"),
             "reset" to prop("boolean", "Set true to reset global overrides back to factory defaults")
-        )),
-        toolDef("reset_default_overrides", "Reset the global default 'override' rules back to factory defaults.", emptyMap()),
+        ), idempotent = true),
+        toolDef("reset_default_overrides", "Reset the global default 'override' rules back to factory defaults.", emptyMap(), idempotent = true),
         toolDef("list_icons", "List bundled vector icons available for draw icon:<name>.", mapOf(
             "category" to prop("string", "Optional category filter"),
             "query" to prop("string", "Optional keyword filter")
-        )),
+        ), readOnly = true, idempotent = true),
         toolDef("list_templates", "List starter whiteboard & infographic templates.", mapOf(
             "includeScript" to prop("boolean", "Include full DSL script (default true)")
-        )),
-        toolDef("list_projects", "List all ScribeForge video projects stored on the device.", emptyMap()),
+        ), readOnly = true, idempotent = true),
+        toolDef("list_projects", "List all ScribeForge video projects stored on the device.", emptyMap(), readOnly = true, idempotent = true),
         toolDef("get_project", "Get a project's full script, compiled scenes, elements with #opId & coordinates, and diagnostics.", mapOf(
             "projectId" to prop("string", "Project ID")
-        ), listOf("projectId")),
+        ), listOf("projectId"), readOnly = true, idempotent = true),
         toolDef("create_project", "Create a new explainer video project from scratch, from a starter template, or with a full .sf script.", mapOf(
             "title" to prop("string", "Project title"),
             "script" to prop("string", "Optional full .sf DSL script"),
@@ -1023,20 +1024,20 @@ class McpToolRegistry(private val backend: McpBackend) {
         toolDef("rename_project", "Rename an existing project.", mapOf(
             "projectId" to prop("string", "Project ID"),
             "title" to prop("string", "New project title")
-        ), listOf("projectId", "title")),
-        toolDef("delete_project", "Delete a project by ID.", mapOf("projectId" to prop("string", "Project ID")), listOf("projectId")),
+        ), listOf("projectId", "title"), idempotent = true),
+        toolDef("delete_project", "Delete a project by ID.", mapOf("projectId" to prop("string", "Project ID")), listOf("projectId"), destructive = true, idempotent = true),
         toolDef("validate_script", "Dry-run compile a .sf script without saving, returning scenes, duration, diagnostics, and spatial overlaps with culpritSegments.", mapOf(
             "script" to prop("string", "Full .sf DSL source")
-        ), listOf("script")),
+        ), listOf("script"), readOnly = true, idempotent = true),
         toolDef("get_overlaps", "Inspect all spatially overlapping elements across scenes for a projectId or raw script, highlighting exact culpritSegments (coordinates, scale/size, or colliding captions) on each line.", mapOf(
             "projectId" to prop("string", "Project ID to inspect (optional if 'script' is provided)"),
             "script" to prop("string", "Optional raw .sf DSL source to check without saving")
-        )),
+        ), readOnly = true, idempotent = true),
         toolDef("set_script", "Replace a project's full .sf script, recompile immediately, and sync live to the Studio canvas.", mapOf(
             "projectId" to prop("string", "Project ID"),
             "script" to prop("string", "Complete .sf script"),
             "title" to prop("string", "Optional updated project title")
-        ), listOf("projectId", "script")),
+        ), listOf("projectId", "script"), idempotent = true),
         toolDef("patch_script_lines", "Make a targeted edit to a project's script via search/replace or line numbers.", mapOf(
             "projectId" to prop("string", "Project ID"),
             "search" to prop("string", "Exact substring to replace"),
@@ -1055,10 +1056,10 @@ class McpToolRegistry(private val backend: McpBackend) {
             "hand" to prop("string", "marker | stylus | none"),
             "font" to prop("string", "sans | serif | mono | hand | condensed"),
             "title" to prop("string", "Optional new title")
-        ), listOf("projectId")),
+        ), listOf("projectId"), idempotent = true),
         toolDef("list_scenes", "List all scenes in a project with start/end times, transitions, music, and elements.", mapOf(
             "projectId" to prop("string", "Project ID")
-        ), listOf("projectId")),
+        ), listOf("projectId"), readOnly = true, idempotent = true),
         toolDef("add_scene", "Append or insert a new @scene with optional DSL statements and end transition.", mapOf(
             "projectId" to prop("string", "Project ID"),
             "sceneId" to prop("string", "Unique scene identifier"),
@@ -1076,11 +1077,11 @@ class McpToolRegistry(private val backend: McpBackend) {
             "music" to prop("string", "New music filename or 'none' to remove"),
             "statements" to prop("array", "Replace scene body statements"),
             "delete" to prop("boolean", "Set true to delete this scene")
-        ), listOf("projectId")),
+        ), listOf("projectId"), destructive = true),
         toolDef("reorder_scenes", "Reorder scenes in a project by passing an ordered array of scene IDs.", mapOf(
             "projectId" to prop("string", "Project ID"),
             "sceneOrder" to prop("array", "Ordered list of scene IDs")
-        ), listOf("projectId", "sceneOrder")),
+        ), listOf("projectId", "sceneOrder"), idempotent = true),
         toolDef("add_element", "Add any animated element (text, draw_icon, draw_svg, draw_image, draw_shape, chart, counter, callout, connect, camera, erase, sfx, wait, transition) to a scene cleanly.", mapOf(
             "projectId" to prop("string", "Project ID"),
             "sceneId" to prop("string", "Target scene ID (defaults to last scene)"),
@@ -1173,14 +1174,14 @@ class McpToolRegistry(private val backend: McpBackend) {
             "style" to prop("string", "New text/connector style"),
             "ease" to prop("string", "New easing curve"),
             "sfx" to prop("string", "New SFX kind")
-        ), listOf("projectId", "opId")),
+        ), listOf("projectId", "opId"), idempotent = true),
         toolDef("delete_element", "Remove an element by opId from a project script.", mapOf(
             "projectId" to prop("string", "Project ID"),
             "opId" to prop("string", "Element #id")
-        ), listOf("projectId", "opId")),
+        ), listOf("projectId", "opId"), destructive = true, idempotent = true),
         toolDef("list_project_assets", "List imported custom SVGs, photos, and audio tracks in a project.", mapOf(
             "projectId" to prop("string", "Project ID")
-        ), listOf("projectId")),
+        ), listOf("projectId"), readOnly = true, idempotent = true),
         toolDef("render_screenshot", "Render and return a PNG/JPEG screenshot image of the video canvas at ANY timestamp (timeMs, timeSec, or sceneId + sceneProgress), optionally with labeled #opId bounding boxes.", mapOf(
             "projectId" to prop("string", "Project ID"),
             "timeMs" to prop("integer", "Exact timeline timestamp in milliseconds"),
@@ -1191,7 +1192,7 @@ class McpToolRegistry(private val backend: McpBackend) {
             "height" to prop("integer", "Output image height px (optional, preserves aspect ratio)"),
             "showOpBounds" to prop("boolean", "Overlay dashed bounding boxes and #opId coordinates"),
             "format" to prop("string", "png (default) or jpeg")
-        ), listOf("projectId")),
+        ), listOf("projectId"), readOnly = true, idempotent = true),
         toolDef("render_storyboard", "Render a multi-frame storyboard sequence across the timeline (or at explicit timestampsSec) to inspect the entire explainer video in one call.", mapOf(
             "projectId" to prop("string", "Project ID"),
             "frameCount" to prop("integer", "Number of keyframes to sample across the video (1..8)"),
@@ -1199,7 +1200,7 @@ class McpToolRegistry(private val backend: McpBackend) {
             "width" to prop("integer", "Frame width px (default 640)"),
             "showOpBounds" to prop("boolean", "Overlay #opId bounding boxes"),
             "format" to prop("string", "jpeg (default) or png")
-        ), listOf("projectId")),
+        ), listOf("projectId"), readOnly = true, idempotent = true),
         toolDef("export_project_video", "Start hardware MP4 video export with 48kHz stereo SFX & music for a project.", mapOf(
             "projectId" to prop("string", "Project ID"),
             "resolution" to prop("string", "720p, 1080p (default), or 4k"),
@@ -1207,14 +1208,17 @@ class McpToolRegistry(private val backend: McpBackend) {
             "includeAudio" to prop("boolean", "Include SFX & music (default true)"),
             "sceneIndex" to prop("integer", "Optional single scene index to export")
         ), listOf("projectId")),
-        toolDef("get_export_status", "Check current MP4 video export progress or completion output.", emptyMap())
+        toolDef("get_export_status", "Check current MP4 video export progress or completion output.", emptyMap(), readOnly = true, idempotent = true)
     )
 
     private fun toolDef(
         name: String,
         description: String,
         properties: Map<String, Map<String, Any?>>,
-        required: List<String> = emptyList()
+        required: List<String> = emptyList(),
+        readOnly: Boolean = false,
+        destructive: Boolean = false,
+        idempotent: Boolean = false
     ): Map<String, Any?> = McpJson.obj(
         "name" to name,
         "description" to description,
@@ -1222,6 +1226,12 @@ class McpToolRegistry(private val backend: McpBackend) {
             "type" to "object",
             "properties" to properties,
             "required" to required
+        ),
+        "annotations" to McpJson.obj(
+            "readOnlyHint" to readOnly,
+            "destructiveHint" to destructive,
+            "idempotentHint" to idempotent,
+            "openWorldHint" to false
         )
     )
 

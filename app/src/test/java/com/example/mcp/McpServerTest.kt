@@ -437,6 +437,13 @@ class McpServerTest {
         assertTrue(toolNames.contains("render_storyboard"))
         assertTrue(toolNames.contains("create_project"))
         assertTrue(toolNames.contains("export_project_video"))
+
+        @Suppress("UNCHECKED_CAST")
+        val toolsByName = tools.mapNotNull { it as? Map<String, Any?> }.associateBy { it.str("name").orEmpty() }
+        assertEquals(true, toolsByName["get_dsl_spec"]?.objVal("annotations")?.get("readOnlyHint"))
+        assertEquals(false, toolsByName["get_dsl_spec"]?.objVal("annotations")?.get("destructiveHint"))
+        assertEquals(true, toolsByName["delete_project"]?.objVal("annotations")?.get("destructiveHint"))
+        assertEquals(false, toolsByName["delete_project"]?.objVal("annotations")?.get("readOnlyHint"))
     }
 
     @Test
@@ -843,7 +850,7 @@ class McpServerTest {
     }
 
     @Test
-    fun `McpHttpServer and McpToolRegistry support ChatGPT Streamable HTTP 2025 handshake and GET 405`() = runBlocking {
+    fun `McpHttpServer and McpToolRegistry support ChatGPT Streamable HTTP, Keep-Alive, dual GET modes, and SSE`() = runBlocking {
         val server = McpHttpServer(createTestRegistry())
         val port = server.start(
             McpTunnelConfig(
@@ -854,51 +861,117 @@ class McpServerTest {
             )
         )
         try {
-            // 1. POST /mcp/ (with trailing slash) negotiates 2025-06-18 and returns Mcp-Session-Id + Mcp-Protocol-Version
-            val initBody = """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ChatGPT","version":"1.0"}}}"""
-            val initReq = buildString {
-                append("POST /mcp/ HTTP/1.1\r\n")
-                append("Host: example-tunnel.trycloudflare.com\r\n")
-                append("Accept: application/json, text/event-stream\r\n")
-                append("Content-Type: application/json\r\n")
-                append("Content-Length: ${initBody.toByteArray(StandardCharsets.UTF_8).size}\r\n\r\n")
-                append(initBody)
-            }
-            val initResp = sendRawHttp(port, initReq)
-            assertTrue("Expected 200 OK, got:\n$initResp", initResp.startsWith("HTTP/1.1 200 OK"))
-            assertTrue("Expected Mcp-Session-Id header", initResp.contains("Mcp-Session-Id:", ignoreCase = true))
-            assertTrue("Expected Mcp-Protocol-Version: 2025-06-18", initResp.contains("Mcp-Protocol-Version: 2025-06-18", ignoreCase = true))
-            assertTrue("Expected negotiated protocolVersion in JSON body", initResp.contains("\"protocolVersion\":\"2025-06-18\""))
+            // 1. HTTP/1.1 Keep-Alive: two sequential requests on the SAME TCP socket
+            Socket("127.0.0.1", port).use { kaSocket ->
+                kaSocket.soTimeout = 5_000
+                val out = kaSocket.getOutputStream()
+                val input = BufferedInputStream(kaSocket.getInputStream())
 
-            // 2. Notification returns 202 Accepted with Content-Length: 0
-            val notifBody = """{"jsonrpc":"2.0","method":"notifications/initialized"}"""
-            val notifReq = buildString {
-                append("POST /mcp HTTP/1.1\r\n")
-                append("Host: example-tunnel.trycloudflare.com\r\n")
-                append("Mcp-Session-Id: sess-123\r\n")
-                append("Mcp-Protocol-Version: 2025-06-18\r\n")
-                append("Content-Type: application/json\r\n")
-                append("Content-Length: ${notifBody.toByteArray(StandardCharsets.UTF_8).size}\r\n\r\n")
-                append(notifBody)
-            }
-            val notifResp = sendRawHttp(port, notifReq)
-            assertTrue("Expected 202 Accepted, got:\n$notifResp", notifResp.startsWith("HTTP/1.1 202 Accepted"))
-            assertTrue(notifResp.contains("Content-Length: 0"))
+                val initBody = """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ChatGPT","version":"1.0"}}}"""
+                val initReq = buildString {
+                    append("POST /mcp/ HTTP/1.1\r\n")
+                    append("Host: example-tunnel.trycloudflare.com\r\n")
+                    append("Accept: application/json, text/event-stream\r\n")
+                    append("Content-Type: application/json\r\n")
+                    append("Content-Length: ${initBody.toByteArray(StandardCharsets.UTF_8).size}\r\n\r\n")
+                    append(initBody)
+                }
+                out.write(initReq.toByteArray(StandardCharsets.UTF_8))
+                out.flush()
 
-            // 3. GET /mcp with Accept: text/event-stream MUST return 405 Method Not Allowed (never legacy event: endpoint)
-            val getMcpResp = sendRawHttp(
+                val initResp = readSingleHttpResponse(input)
+                assertTrue("Expected 200 OK, got:\n$initResp", initResp.startsWith("HTTP/1.1 200 OK"))
+                assertTrue("Expected Keep-Alive header, got:\n$initResp", initResp.contains("Connection: keep-alive", ignoreCase = true))
+                assertTrue("Expected Mcp-Session-Id header", initResp.contains("Mcp-Session-Id:", ignoreCase = true))
+                assertTrue("Expected Mcp-Protocol-Version: 2025-06-18", initResp.contains("Mcp-Protocol-Version: 2025-06-18", ignoreCase = true))
+                assertTrue("Expected negotiated protocolVersion in JSON body", initResp.contains("\"protocolVersion\":\"2025-06-18\""))
+
+                val sessionId = initResp.lines()
+                    .firstOrNull { it.startsWith("Mcp-Session-Id:", ignoreCase = true) }
+                    ?.substringAfter(':')
+                    ?.trim()
+                    ?: error("Missing Mcp-Session-Id header")
+
+                // Second request on same keep-alive socket: notification -> 202 Accepted
+                val notifBody = """{"jsonrpc":"2.0","method":"notifications/initialized"}"""
+                val notifReq = buildString {
+                    append("POST /mcp HTTP/1.1\r\n")
+                    append("Host: example-tunnel.trycloudflare.com\r\n")
+                    append("Mcp-Session-Id: $sessionId\r\n")
+                    append("Mcp-Protocol-Version: 2025-06-18\r\n")
+                    append("Content-Type: application/json\r\n")
+                    append("Content-Length: ${notifBody.toByteArray(StandardCharsets.UTF_8).size}\r\n\r\n")
+                    append(notifBody)
+                }
+                out.write(notifReq.toByteArray(StandardCharsets.UTF_8))
+                out.flush()
+
+                val notifResp = readSingleHttpResponse(input)
+                assertTrue("Expected 202 Accepted on reused Keep-Alive socket, got:\n$notifResp", notifResp.startsWith("HTTP/1.1 202 Accepted"))
+                assertTrue(notifResp.contains("Content-Length: 0"))
+
+                // 2. GET /mcp with Accept: text/event-stream + known Streamable Mcp-Session-Id opens Streamable SSE (NO legacy event: endpoint)
+                Socket("127.0.0.1", port).use { sseSock ->
+                    sseSock.soTimeout = 3_000
+                    sseSock.getOutputStream().apply {
+                        write(
+                            ("GET /mcp HTTP/1.1\r\nHost: example-tunnel.trycloudflare.com\r\nAccept: text/event-stream\r\nMcp-Session-Id: $sessionId\r\n\r\n")
+                                .toByteArray(StandardCharsets.UTF_8)
+                        )
+                        flush()
+                    }
+                    val sseHead = readInitialBytes(sseSock.getInputStream(), "connected")
+                    assertTrue("Expected 200 OK Streamable SSE, got:\n$sseHead", sseHead.startsWith("HTTP/1.1 200 OK"))
+                    assertTrue("Expected text/event-stream, got:\n$sseHead", sseHead.contains("Content-Type: text/event-stream", ignoreCase = true))
+                    assertFalse("Streamable SSE must NOT send legacy event: endpoint", sseHead.contains("event: endpoint"))
+                }
+            }
+
+            // 3. GET /mcp without Accept: text/event-stream returns 200 OK JSON discovery metadata
+            val getDiscoveryResp = sendRawHttp(
                 port,
-                "GET /mcp HTTP/1.1\r\nHost: example-tunnel.trycloudflare.com\r\nAccept: text/event-stream\r\nMcp-Session-Id: sess-123\r\n\r\n"
+                "GET /mcp HTTP/1.1\r\nHost: example-tunnel.trycloudflare.com\r\nAccept: application/json\r\n\r\n"
             )
-            assertTrue("Expected 405 Method Not Allowed on GET /mcp, got:\n$getMcpResp", getMcpResp.startsWith("HTTP/1.1 405"))
-            assertTrue(getMcpResp.contains("Allow: POST, DELETE, HEAD, OPTIONS"))
-            assertFalse(getMcpResp.contains("event: endpoint"))
+            assertTrue("Expected 200 OK discovery on GET /mcp, got:\n$getDiscoveryResp", getDiscoveryResp.startsWith("HTTP/1.1 200 OK"))
+            assertTrue(getDiscoveryResp.contains("\"protocol\":\"streamable-http\""))
 
-            // 4. HEAD /mcp and HEAD /health return 200 OK
+            // 4. GET /mcp with Accept: text/event-stream WITHOUT Mcp-Session-Id serves legacy SSE event: endpoint
+            Socket("127.0.0.1", port).use { legacySseSock ->
+                legacySseSock.soTimeout = 3_000
+                legacySseSock.getOutputStream().apply {
+                    write(
+                        "GET /mcp HTTP/1.1\r\nHost: example-tunnel.trycloudflare.com\r\nAccept: text/event-stream\r\n\r\n"
+                            .toByteArray(StandardCharsets.UTF_8)
+                    )
+                    flush()
+                }
+                val legacyHead = readInitialBytes(legacySseSock.getInputStream(), "/mcp/messages?sessionId=")
+                assertTrue("Expected 200 OK Legacy SSE on GET /mcp, got:\n$legacyHead", legacyHead.startsWith("HTTP/1.1 200 OK"))
+                assertTrue("Expected event: endpoint for legacy SSE, got:\n$legacyHead", legacyHead.contains("event: endpoint"))
+            }
+
+            // 5. POST /mcp with Accept: text/event-stream only responds with SSE event: message
+            val ssePostBody = """{"jsonrpc":"2.0","id":99,"method":"ping"}"""
+            val ssePostResp = sendRawHttp(
+                port,
+                "POST /mcp HTTP/1.1\r\nHost: example-tunnel.trycloudflare.com\r\nAccept: text/event-stream\r\nContent-Type: application/json\r\nContent-Length: ${ssePostBody.toByteArray(StandardCharsets.UTF_8).size}\r\n\r\n$ssePostBody"
+            )
+            assertTrue("Expected 200 OK SSE on POST /mcp, got:\n$ssePostResp", ssePostResp.startsWith("HTTP/1.1 200 OK"))
+            assertTrue(ssePostResp.contains("Content-Type: text/event-stream", ignoreCase = true))
+            assertTrue(ssePostResp.contains("event: message\ndata: "))
+
+            // 6. GET /.well-known/oauth-protected-resource returns clean 404 JSON
+            val wellKnownResp = sendRawHttp(
+                port,
+                "GET /.well-known/oauth-protected-resource HTTP/1.1\r\nHost: example-tunnel.trycloudflare.com\r\n\r\n"
+            )
+            assertTrue("Expected 404 Not Found on /.well-known/*, got:\n$wellKnownResp", wellKnownResp.startsWith("HTTP/1.1 404"))
+
+            // 7. HEAD /mcp and HEAD /health return 200 OK
             val headMcp = sendRawHttp(port, "HEAD /mcp HTTP/1.1\r\nHost: example-tunnel.trycloudflare.com\r\n\r\n")
             assertTrue("Expected 200 OK on HEAD /mcp, got:\n$headMcp", headMcp.startsWith("HTTP/1.1 200 OK"))
 
-            // 5. Expect: 100-continue returns 100 Continue followed by 200 OK
+            // 8. Expect: 100-continue returns 100 Continue followed by 200 OK
             val toolsReqBody = """{"jsonrpc":"2.0","id":2,"method":"prompts/list"}"""
             val expectResp = sendRawHttp(
                 port,
@@ -908,7 +981,7 @@ class McpServerTest {
             assertTrue("Expected 200 OK after 100 Continue, got:\n$expectResp", expectResp.contains("HTTP/1.1 200 OK"))
             assertTrue("Expected prompts array, got:\n$expectResp", expectResp.contains("\"prompts\":[]"))
 
-            // 6. Batch JSON-RPC request returns JSON array of responses
+            // 9. Batch JSON-RPC request returns JSON array of responses
             val registry = createTestRegistry()
             val batchRaw = """[{"jsonrpc":"2.0","id":10,"method":"prompts/list"},{"jsonrpc":"2.0","id":11,"method":"resources/templates/list"}]"""
             val batchRes = registry.handleJsonRpc(batchRaw)
@@ -939,10 +1012,20 @@ class McpServerTest {
     }
 
     private fun sendRawHttp(port: Int, rawRequest: String): String {
+        val effectiveReq = if (rawRequest.contains("Connection:", ignoreCase = true)) {
+            rawRequest
+        } else {
+            val splitIdx = rawRequest.indexOf("\r\n\r\n")
+            if (splitIdx >= 0) {
+                rawRequest.substring(0, splitIdx) + "\r\nConnection: close" + rawRequest.substring(splitIdx)
+            } else {
+                rawRequest
+            }
+        }
         Socket("127.0.0.1", port).use { socket ->
             socket.soTimeout = 5_000
             socket.getOutputStream().apply {
-                write(rawRequest.toByteArray(StandardCharsets.UTF_8))
+                write(effectiveReq.toByteArray(StandardCharsets.UTF_8))
                 flush()
             }
             val input = BufferedInputStream(socket.getInputStream())
@@ -955,5 +1038,47 @@ class McpServerTest {
             }
             return total.toString()
         }
+    }
+
+    private fun readSingleHttpResponse(input: BufferedInputStream): String {
+        val headerBytes = java.io.ByteArrayOutputStream()
+        var matchCount = 0
+        val sep = byteArrayOf('\r'.code.toByte(), '\n'.code.toByte(), '\r'.code.toByte(), '\n'.code.toByte())
+        while (true) {
+            val b = input.read()
+            if (b < 0) break
+            headerBytes.write(b)
+            matchCount = if (b == sep[matchCount].toInt()) matchCount + 1 else if (b == sep[0].toInt()) 1 else 0
+            if (matchCount == sep.size) break
+        }
+        val headerStr = headerBytes.toString(StandardCharsets.UTF_8.name())
+        val contentLen = headerStr.lines()
+            .firstOrNull { it.startsWith("Content-Length:", ignoreCase = true) }
+            ?.substringAfter(':')
+            ?.trim()
+            ?.toIntOrNull()
+            ?: 0
+        if (contentLen <= 0) return headerStr
+        val bodyBuf = ByteArray(contentLen)
+        var off = 0
+        while (off < contentLen) {
+            val n = input.read(bodyBuf, off, contentLen - off)
+            if (n < 0) break
+            off += n
+        }
+        return headerStr + String(bodyBuf, 0, off, StandardCharsets.UTF_8)
+    }
+
+    private fun readInitialBytes(input: java.io.InputStream, stopToken: String): String {
+        val buf = ByteArray(4096)
+        val sb = StringBuilder()
+        val deadline = System.currentTimeMillis() + 2_500L
+        while (System.currentTimeMillis() < deadline) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            sb.append(String(buf, 0, n, StandardCharsets.UTF_8))
+            if (sb.contains(stopToken)) break
+        }
+        return sb.toString()
     }
 }

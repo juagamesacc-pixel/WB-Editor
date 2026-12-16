@@ -51,6 +51,7 @@ class McpHttpServer(
     )
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val sseClients = ConcurrentHashMap<String, SseClient>()
+    private val streamableSessions = ConcurrentHashMap.newKeySet<String>()
     private val rateWindows = ConcurrentHashMap<String, RateBucket>()
 
     @Volatile
@@ -86,9 +87,10 @@ class McpHttpServer(
                     try {
                         executor.execute { handleClient(client) }
                     } catch (_: RejectedExecutionException) {
+                        McpStateBus.appendLog("MCP server busy (503) — thread pool saturated")
                         try {
                             val out = client.getOutputStream()
-                            sendJson(out, 503, "Service Unavailable", McpJson.stringify(McpJson.obj("error" to "Server busy")), null)
+                            sendJson(out, 503, "Service Unavailable", McpJson.stringify(McpJson.obj("error" to "Server busy")), null, closeConnection = true)
                         } catch (_: Exception) {}
                         try { client.close() } catch (_: Exception) {}
                     }
@@ -110,6 +112,7 @@ class McpHttpServer(
         acceptJob = null
         sseClients.values.forEach { it.close() }
         sseClients.clear()
+        streamableSessions.clear()
         try {
             serverSocket?.close()
         } catch (_: Exception) {}
@@ -124,194 +127,274 @@ class McpHttpServer(
 
     private fun handleClient(socket: Socket) {
         var output: OutputStream? = null
+        var handledAnyRequest = false
         try {
-            socket.soTimeout = 90_000
+            socket.tcpNoDelay = true
             val input = BufferedInputStream(socket.getInputStream())
             val out = socket.getOutputStream()
             output = out
             val clientIp = socket.inetAddress?.hostAddress ?: "unknown"
 
-            val request = readHttpRequest(input, out) ?: return
-            val rawPathOnly = request.target.substringBefore('?')
-            val pathOnly = rawPathOnly.trimEnd('/').ifEmpty { "/" }
-            val query = parseQuery(request.target.substringAfter('?', ""))
-            val origin = request.headers["origin"]
-
-            if (!checkRateLimit(clientIp, isAuthFailure = false)) {
-                McpStateBus.appendLog("MCP ${request.method} $pathOnly -> 429 (rate limit)")
-                sendJson(out, 429, "Too Many Requests", McpJson.stringify(McpJson.obj("error" to "Rate limit exceeded")), origin)
-                return
-            }
-
-            if (request.method == "OPTIONS") {
-                sendOptionsPreflight(out, origin)
-                return
-            }
-
-            if (pathOnly == "/health") {
-                if (request.method == "HEAD") {
-                    sendResponse(out, 200, "OK", "application/json; charset=utf-8", ByteArray(0), origin)
-                    return
-                }
-                val body = McpJson.stringify(
-                    McpJson.obj(
-                        "status" to "ok",
-                        "server" to "ScribeForge MCP",
-                        "authRequired" to (config.authMode == TunnelAuthMode.TOKEN_AUTH)
-                    )
-                )
-                sendJson(out, 200, "OK", body, origin)
-                return
-            }
-
-            if (pathOnly == "/" && (request.method == "GET" || request.method == "HEAD")) {
-                if (request.method == "HEAD") {
-                    sendResponse(out, 200, "OK", "application/json; charset=utf-8", ByteArray(0), origin)
-                    return
-                }
-                val accept = request.headers["accept"].orEmpty()
-                if (!accept.contains("text/event-stream", ignoreCase = true)) {
-                    val info = McpJson.stringify(
-                        McpJson.obj(
-                            "name" to "ScribeForge MCP Server",
-                            "mcpEndpoint" to "/mcp",
-                            "sseEndpoint" to "/sse",
-                            "screenshotEndpoint" to "/screenshot?projectId=<id>&timeMs=0",
-                            "authRequired" to (config.authMode == TunnelAuthMode.TOKEN_AUTH)
-                        )
-                    )
-                    sendJson(out, 200, "OK", info, origin)
-                    return
-                }
-            }
-
-            if (!isAuthorized(request.headers)) {
-                if (!checkRateLimit(clientIp, isAuthFailure = true)) {
-                    McpStateBus.appendLog("MCP ${request.method} $pathOnly -> 429 (auth rate limit)")
-                    sendJson(out, 429, "Too Many Requests", McpJson.stringify(McpJson.obj("error" to "Too many unauthorized attempts")), origin)
-                    return
-                }
-                McpStateBus.appendLog("MCP ${request.method} $pathOnly -> 401 (unauthorized)")
-                val err = McpJson.stringify(McpJson.obj("error" to "Unauthorized: missing or invalid Bearer token"))
-                sendResponse(
-                    output = out,
-                    status = 401,
-                    reason = "Unauthorized",
-                    contentType = "application/json",
-                    body = err.toByteArray(StandardCharsets.UTF_8),
-                    origin = origin,
-                    extraHeaders = mapOf("WWW-Authenticate" to "Bearer realm=\"ScribeForge MCP\"")
-                )
-                return
-            }
-
-            when {
-                pathOnly == "/mcp" && request.method == "POST" -> {
-                    val sessionId = request.headers["mcp-session-id"]?.takeIf { it.isNotBlank() }
-                        ?: UUID.randomUUID().toString()
-                    val reqProto = request.headers["mcp-protocol-version"]?.takeIf { it.isNotBlank() }
-                    val responseJson = runBlocking { withTimeout(90_000L) { toolRegistry.handleJsonRpc(request.bodyText) } }
-                    val extraHeaders = LinkedHashMap<String, String>().apply {
-                        put("Mcp-Session-Id", sessionId)
-                        val negotiated = extractProtocolVersion(responseJson) ?: reqProto
-                        if (!negotiated.isNullOrBlank()) {
-                            put("Mcp-Protocol-Version", negotiated)
-                        }
+            while (!socket.isClosed) {
+                socket.soTimeout = 30_000
+                val request = try {
+                    readHttpRequest(input, out)
+                } catch (_: java.net.SocketTimeoutException) {
+                    if (!handledAnyRequest) {
+                        McpStateBus.appendLog("MCP client $clientIp timed out before sending request")
                     }
-                    if (responseJson == null) {
-                        McpStateBus.appendLog("MCP POST /mcp -> 202")
-                        sendResponse(
-                            out, 202, "Accepted", null, ByteArray(0), origin,
-                            extraHeaders = extraHeaders
-                        )
+                    break
+                } ?: break
+                handledAnyRequest = true
+                socket.soTimeout = 90_000
+
+                val rawPathOnly = normalizeRequestPath(request.target)
+                val pathOnly = rawPathOnly.trimEnd('/').ifEmpty { "/" }
+                val query = parseQuery(request.target.substringAfter('?', ""))
+                val origin = request.headers["origin"]
+                val connHeader = request.headers["connection"].orEmpty().lowercase(Locale.US)
+                val clientWantsClose = connHeader.contains("close") ||
+                    (request.httpVersion == "HTTP/1.0" && !connHeader.contains("keep-alive"))
+
+                if (!checkRateLimit(clientIp, isAuthFailure = false)) {
+                    McpStateBus.appendLog("MCP ${request.method} $pathOnly -> 429 (rate limit)")
+                    sendJson(out, 429, "Too Many Requests", McpJson.stringify(McpJson.obj("error" to "Rate limit exceeded")), origin, closeConnection = true)
+                    break
+                }
+
+                if (request.method == "OPTIONS") {
+                    McpStateBus.appendLog("MCP OPTIONS $pathOnly -> 204")
+                    sendOptionsPreflight(out, origin, closeConnection = clientWantsClose)
+                    if (clientWantsClose) break else continue
+                }
+
+                if (pathOnly == "/health") {
+                    McpStateBus.appendLog("MCP ${request.method} /health -> 200")
+                    if (request.method == "HEAD") {
+                        sendResponse(out, 200, "OK", "application/json; charset=utf-8", ByteArray(0), origin, closeConnection = clientWantsClose)
                     } else {
-                        McpStateBus.appendLog("MCP POST /mcp -> 200 (${responseJson.length}B)")
-                        sendResponse(
-                            out, 200, "OK", "application/json; charset=utf-8",
-                            responseJson.toByteArray(StandardCharsets.UTF_8), origin,
-                            extraHeaders = extraHeaders
+                        val body = McpJson.stringify(
+                            McpJson.obj(
+                                "status" to "ok",
+                                "server" to "ScribeForge MCP",
+                                "authRequired" to (config.authMode == TunnelAuthMode.TOKEN_AUTH)
+                            )
                         )
+                        sendJson(out, 200, "OK", body, origin, closeConnection = clientWantsClose)
+                    }
+                    if (clientWantsClose) break else continue
+                }
+
+                if (pathOnly == "/" && (request.method == "GET" || request.method == "HEAD")) {
+                    val accept = request.headers["accept"].orEmpty()
+                    if (request.method == "HEAD") {
+                        McpStateBus.appendLog("MCP HEAD / -> 200")
+                        sendResponse(out, 200, "OK", "application/json; charset=utf-8", ByteArray(0), origin, closeConnection = clientWantsClose)
+                        if (clientWantsClose) break else continue
+                    }
+                    if (!accept.contains("text/event-stream", ignoreCase = true)) {
+                        McpStateBus.appendLog("MCP GET / -> 200")
+                        val info = McpJson.stringify(
+                            McpJson.obj(
+                                "name" to "ScribeForge MCP Server",
+                                "mcpEndpoint" to "/mcp",
+                                "sseEndpoint" to "/sse",
+                                "screenshotEndpoint" to "/screenshot?projectId=<id>&timeMs=0",
+                                "authRequired" to (config.authMode == TunnelAuthMode.TOKEN_AUTH)
+                            )
+                        )
+                        sendJson(out, 200, "OK", info, origin, closeConnection = clientWantsClose)
+                        if (clientWantsClose) break else continue
                     }
                 }
 
-                pathOnly == "/mcp" && request.method == "HEAD" -> {
-                    McpStateBus.appendLog("MCP HEAD /mcp -> 200")
-                    sendResponse(
-                        out, 200, "OK", "application/json; charset=utf-8", ByteArray(0), origin,
-                        extraHeaders = mapOf("Allow" to "POST, DELETE, HEAD, OPTIONS")
+                if (pathOnly.startsWith("/.well-known/")) {
+                    McpStateBus.appendLog("MCP ${request.method} $pathOnly -> 404 (no OAuth metadata)")
+                    sendJson(
+                        out, 404, "Not Found",
+                        McpJson.stringify(McpJson.obj("error" to "OAuth discovery not configured")),
+                        origin,
+                        closeConnection = clientWantsClose
                     )
+                    if (clientWantsClose) break else continue
                 }
 
-                pathOnly == "/mcp" && request.method == "GET" -> {
-                    // Per MCP Streamable HTTP (2025-03-26 / 2025-06-18): servers that do not expose
-                    // server-initiated SSE push on /mcp MUST return 405 Method Not Allowed (not legacy event:endpoint).
-                    McpStateBus.appendLog("MCP GET /mcp -> 405 (Streamable HTTP POST-only)")
+                if (!isAuthorized(request.headers)) {
+                    if (!checkRateLimit(clientIp, isAuthFailure = true)) {
+                        McpStateBus.appendLog("MCP ${request.method} $pathOnly -> 429 (auth rate limit)")
+                        sendJson(out, 429, "Too Many Requests", McpJson.stringify(McpJson.obj("error" to "Too many unauthorized attempts")), origin, closeConnection = true)
+                        break
+                    }
+                    McpStateBus.appendLog("MCP ${request.method} $pathOnly -> 401 (unauthorized)")
+                    val err = McpJson.stringify(McpJson.obj("error" to "Unauthorized: missing or invalid Bearer token"))
                     sendResponse(
                         output = out,
-                        status = 405,
-                        reason = "Method Not Allowed",
+                        status = 401,
+                        reason = "Unauthorized",
                         contentType = "application/json; charset=utf-8",
-                        body = McpJson.stringify(
-                            McpJson.obj("error" to "Method Not Allowed: use POST /mcp for Streamable HTTP or GET /sse for legacy HTTP+SSE")
-                        ).toByteArray(StandardCharsets.UTF_8),
+                        body = err.toByteArray(StandardCharsets.UTF_8),
                         origin = origin,
-                        extraHeaders = mapOf("Allow" to "POST, DELETE, HEAD, OPTIONS")
+                        extraHeaders = mapOf("WWW-Authenticate" to "Bearer realm=\"ScribeForge MCP\""),
+                        closeConnection = clientWantsClose
                     )
+                    if (clientWantsClose) break else continue
                 }
 
-                pathOnly == "/sse" && request.method == "GET" -> {
-                    McpStateBus.appendLog("MCP GET /sse -> 200 (legacy SSE stream)")
-                    socket.soTimeout = 0
-                    streamSseSession(socket, out, origin)
-                    return // streamSseSession owns socket lifecycle
-                }
+                when {
+                    pathOnly == "/mcp" && request.method == "POST" -> {
+                        val sessionId = request.headers["mcp-session-id"]?.takeIf { it.isNotBlank() }
+                            ?: UUID.randomUUID().toString()
+                        streamableSessions.add(sessionId)
+                        if (streamableSessions.size > 512) streamableSessions.clear()
+                        val reqProto = request.headers["mcp-protocol-version"]?.takeIf { it.isNotBlank() }
+                        val accept = request.headers["accept"].orEmpty()
+                        val responseJson = runBlocking { withTimeout(90_000L) { toolRegistry.handleJsonRpc(request.bodyText) } }
+                        val extraHeaders = LinkedHashMap<String, String>().apply {
+                            put("Mcp-Session-Id", sessionId)
+                            val negotiated = extractProtocolVersion(responseJson) ?: reqProto
+                            if (!negotiated.isNullOrBlank()) {
+                                put("Mcp-Protocol-Version", negotiated)
+                            }
+                        }
+                        if (responseJson == null) {
+                            McpStateBus.appendLog("MCP POST /mcp -> 202")
+                            sendResponse(
+                                out, 202, "Accepted", null, ByteArray(0), origin,
+                                extraHeaders = extraHeaders,
+                                closeConnection = clientWantsClose
+                            )
+                        } else if (!accept.contains("application/json", ignoreCase = true) &&
+                            accept.contains("text/event-stream", ignoreCase = true)
+                        ) {
+                            val ssePayload = "event: message\ndata: $responseJson\n\n"
+                            McpStateBus.appendLog("MCP POST /mcp -> 200 SSE (${responseJson.length}B)")
+                            sendResponse(
+                                out, 200, "OK", "text/event-stream; charset=utf-8",
+                                ssePayload.toByteArray(StandardCharsets.UTF_8), origin,
+                                extraHeaders = extraHeaders,
+                                closeConnection = clientWantsClose
+                            )
+                        } else {
+                            McpStateBus.appendLog("MCP POST /mcp -> 200 (${responseJson.length}B)")
+                            sendResponse(
+                                out, 200, "OK", "application/json; charset=utf-8",
+                                responseJson.toByteArray(StandardCharsets.UTF_8), origin,
+                                extraHeaders = extraHeaders,
+                                closeConnection = clientWantsClose
+                            )
+                        }
+                    }
 
-                pathOnly == "/mcp/messages" && request.method == "POST" -> {
-                    val sessionId = query["sessionId"] ?: ""
-                    val responseJson = runBlocking { withTimeout(90_000L) { toolRegistry.handleJsonRpc(request.bodyText) } }
-                    val sse = sseClients[sessionId]
-                    if (sse != null && responseJson != null) {
-                        sse.sendEvent("message", responseJson)
-                        McpStateBus.appendLog("MCP POST /mcp/messages -> 202 (SSE)")
-                        sendJson(out, 202, "Accepted", McpJson.stringify(McpJson.obj("accepted" to true)), origin)
-                    } else if (responseJson != null) {
-                        McpStateBus.appendLog("MCP POST /mcp/messages -> 200")
-                        sendJson(out, 200, "OK", responseJson, origin)
-                    } else {
-                        McpStateBus.appendLog("MCP POST /mcp/messages -> 202")
-                        sendResponse(out, 202, "Accepted", null, ByteArray(0), origin)
+                    pathOnly == "/mcp" && request.method == "HEAD" -> {
+                        McpStateBus.appendLog("MCP HEAD /mcp -> 200")
+                        sendResponse(
+                            out, 200, "OK", "application/json; charset=utf-8", ByteArray(0), origin,
+                            extraHeaders = mapOf("Allow" to "GET, POST, DELETE, HEAD, OPTIONS"),
+                            closeConnection = clientWantsClose
+                        )
+                    }
+
+                    pathOnly == "/mcp" && request.method == "GET" -> {
+                        val accept = request.headers["accept"].orEmpty()
+                        val sid = request.headers["mcp-session-id"]?.takeIf { it.isNotBlank() }
+                        if (accept.contains("text/event-stream", ignoreCase = true)) {
+                            socket.soTimeout = 0
+                            if (sid != null && streamableSessions.contains(sid)) {
+                                // Streamable HTTP GET SSE channel (no legacy event:endpoint frame)
+                                McpStateBus.appendLog("MCP GET /mcp -> 200 (Streamable SSE)")
+                                streamStreamableSseSession(socket, out, origin, sid)
+                            } else {
+                                // Legacy HTTP+SSE compatibility when client points directly at /mcp
+                                McpStateBus.appendLog("MCP GET /mcp -> 200 (Legacy SSE)")
+                                streamSseSession(socket, out, origin)
+                            }
+                            return // SSE owns socket lifecycle
+                        } else {
+                            McpStateBus.appendLog("MCP GET /mcp -> 200 (discovery)")
+                            val discovery = McpJson.stringify(
+                                McpJson.obj(
+                                    "name" to "ScribeForge MCP Server",
+                                    "endpoint" to "/mcp",
+                                    "sseEndpoint" to "/sse",
+                                    "protocol" to "streamable-http",
+                                    "protocolVersion" to "2025-06-18"
+                                )
+                            )
+                            sendJson(out, 200, "OK", discovery, origin, closeConnection = clientWantsClose)
+                        }
+                    }
+
+                    pathOnly == "/sse" && request.method == "GET" -> {
+                        McpStateBus.appendLog("MCP GET /sse -> 200 (legacy SSE stream)")
+                        socket.soTimeout = 0
+                        streamSseSession(socket, out, origin)
+                        return // streamSseSession owns socket lifecycle
+                    }
+
+                    pathOnly == "/mcp/messages" && request.method == "POST" -> {
+                        val sessionId = query["sessionId"] ?: ""
+                        val responseJson = runBlocking { withTimeout(90_000L) { toolRegistry.handleJsonRpc(request.bodyText) } }
+                        val sse = sseClients[sessionId]
+                        if (sse != null && responseJson != null) {
+                            sse.sendEvent("message", responseJson)
+                            McpStateBus.appendLog("MCP POST /mcp/messages -> 202 (SSE)")
+                            sendJson(out, 202, "Accepted", McpJson.stringify(McpJson.obj("accepted" to true)), origin, closeConnection = clientWantsClose)
+                        } else if (responseJson != null) {
+                            McpStateBus.appendLog("MCP POST /mcp/messages -> 200")
+                            sendJson(out, 200, "OK", responseJson, origin, closeConnection = clientWantsClose)
+                        } else {
+                            McpStateBus.appendLog("MCP POST /mcp/messages -> 202")
+                            sendResponse(out, 202, "Accepted", null, ByteArray(0), origin, closeConnection = clientWantsClose)
+                        }
+                    }
+
+                    pathOnly == "/mcp" && request.method == "DELETE" -> {
+                        val sid = request.headers["mcp-session-id"]
+                        if (sid != null) {
+                            sseClients.remove(sid)?.close()
+                            streamableSessions.remove(sid)
+                        }
+                        McpStateBus.appendLog("MCP DELETE /mcp -> 200")
+                        sendJson(out, 200, "OK", McpJson.stringify(McpJson.obj("closed" to true)), origin, closeConnection = clientWantsClose)
+                    }
+
+                    pathOnly == "/screenshot" && request.method == "GET" -> {
+                        McpStateBus.appendLog("MCP GET /screenshot -> 200")
+                        handleDirectScreenshot(out, query, origin, closeConnection = clientWantsClose)
+                    }
+
+                    else -> {
+                        McpStateBus.appendLog("MCP ${request.method} $pathOnly -> 404")
+                        sendJson(out, 404, "Not Found", McpJson.stringify(McpJson.obj("error" to "Route not found: $pathOnly")), origin, closeConnection = clientWantsClose)
                     }
                 }
 
-                pathOnly == "/mcp" && request.method == "DELETE" -> {
-                    val sid = request.headers["mcp-session-id"]
-                    if (sid != null) sseClients.remove(sid)?.close()
-                    McpStateBus.appendLog("MCP DELETE /mcp -> 200")
-                    sendJson(out, 200, "OK", McpJson.stringify(McpJson.obj("closed" to true)), origin)
-                }
-
-                pathOnly == "/screenshot" && request.method == "GET" -> {
-                    McpStateBus.appendLog("MCP GET /screenshot -> 200")
-                    handleDirectScreenshot(out, query, origin)
-                }
-
-                else -> {
-                    McpStateBus.appendLog("MCP ${request.method} $pathOnly -> 404")
-                    sendJson(out, 404, "Not Found", McpJson.stringify(McpJson.obj("error" to "Route not found: $pathOnly")), origin)
-                }
+                if (clientWantsClose) break
             }
         } catch (_: PayloadTooLargeException) {
             McpStateBus.appendLog("MCP request -> 413 (payload too large)")
             try {
-                output?.let { sendJson(it, 413, "Payload Too Large", McpJson.stringify(McpJson.obj("error" to "Request exceeds 4 MB limit")), null) }
+                output?.let { sendJson(it, 413, "Payload Too Large", McpJson.stringify(McpJson.obj("error" to "Request exceeds 4 MB limit")), null, closeConnection = true) }
             } catch (_: Exception) {}
-        } catch (_: Exception) {
-            // Connection dropped, timed out, or malformed HTTP frame
-        } finally {
+        } catch (e: Exception) {
+            McpStateBus.appendLog("MCP HTTP error: ${e.javaClass.simpleName}: ${e.message ?: "malformed frame"}")
             try {
-                if (!socket.isClosed) socket.close()
+                output?.let { sendJson(it, 400, "Bad Request", McpJson.stringify(McpJson.obj("error" to (e.message ?: "Bad Request"))), null, closeConnection = true) }
             } catch (_: Exception) {}
+        } finally {
+            runCatching { if (!socket.isClosed) socket.shutdownOutput() }
+            runCatching { if (!socket.isClosed) socket.close() }
         }
+    }
+
+    private fun normalizeRequestPath(target: String): String {
+        val noQuery = target.substringBefore('?')
+        if (noQuery.startsWith("http://", ignoreCase = true) || noQuery.startsWith("https://", ignoreCase = true)) {
+            val afterScheme = noQuery.substringAfter("://")
+            val slash = afterScheme.indexOf('/')
+            return if (slash >= 0) afterScheme.substring(slash) else "/"
+        }
+        return noQuery
     }
 
     private fun extractProtocolVersion(responseJson: String?): String? {
@@ -324,11 +407,12 @@ class McpHttpServer(
     private fun handleDirectScreenshot(
         output: OutputStream,
         query: Map<String, String>,
-        origin: String?
+        origin: String?,
+        closeConnection: Boolean = true
     ) {
         val pid = query["projectId"]
         if (pid.isNullOrBlank()) {
-            sendJson(output, 400, "Bad Request", McpJson.stringify(McpJson.obj("error" to "Missing projectId")), origin)
+            sendJson(output, 400, "Bad Request", McpJson.stringify(McpJson.obj("error" to "Missing projectId")), origin, closeConnection = closeConnection)
             return
         }
         val args = McpJson.obj(
@@ -358,18 +442,53 @@ class McpHttpServer(
         val b64 = first?.str("data")
         val mime = first?.str("mimeType") ?: "image/png"
         if (b64 == null) {
-            sendJson(output, 404, "Not Found", resRaw, origin)
+            sendJson(output, 404, "Not Found", resRaw, origin, closeConnection = closeConnection)
             return
         }
         val imgBytes = decodeBase64(b64)
-        sendResponse(output, 200, "OK", mime, imgBytes, origin)
+        sendResponse(output, 200, "OK", mime, imgBytes, origin, closeConnection = closeConnection)
+    }
+
+    private fun streamStreamableSseSession(
+        socket: Socket,
+        output: OutputStream,
+        origin: String?,
+        sessionId: String
+    ) {
+        val headers = buildString {
+            append("HTTP/1.1 200 OK\r\n")
+            append("Content-Type: text/event-stream; charset=utf-8\r\n")
+            append("Cache-Control: no-cache, no-transform\r\n")
+            append("Connection: keep-alive\r\n")
+            append("Mcp-Session-Id: $sessionId\r\n")
+            appendCorsHeaders(this, origin)
+            append("\r\n")
+        }
+        output.write(headers.toByteArray(StandardCharsets.UTF_8))
+        output.flush()
+
+        val client = SseClient(sessionId, socket, output)
+        sseClients[sessionId] = client
+        try {
+            client.sendComment("streamable-http connected")
+            runBlocking {
+                while (isActive && !socket.isClosed) {
+                    delay(15_000L)
+                    if (!client.sendComment("keepalive")) break
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            sseClients.remove(sessionId)
+            client.close()
+        }
     }
 
     private fun streamSseSession(socket: Socket, output: OutputStream, origin: String?) {
         val sessionId = UUID.randomUUID().toString()
         val headers = buildString {
             append("HTTP/1.1 200 OK\r\n")
-            append("Content-Type: text/event-stream\r\n")
+            append("Content-Type: text/event-stream; charset=utf-8\r\n")
             append("Cache-Control: no-cache, no-transform\r\n")
             append("Connection: keep-alive\r\n")
             append("Mcp-Session-Id: $sessionId\r\n")
@@ -413,10 +532,11 @@ class McpHttpServer(
         )
     }
 
-    private fun sendOptionsPreflight(output: OutputStream, origin: String?) {
+    private fun sendOptionsPreflight(output: OutputStream, origin: String?, closeConnection: Boolean = true) {
         val resp = buildString {
             append("HTTP/1.1 204 No Content\r\n")
             append("Content-Length: 0\r\n")
+            append("Connection: ").append(if (closeConnection) "close" else "keep-alive").append("\r\n")
             append("Access-Control-Allow-Methods: GET, POST, DELETE, HEAD, OPTIONS\r\n")
             append("Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID, Accept\r\n")
             append("Access-Control-Expose-Headers: Mcp-Session-Id, Mcp-Protocol-Version\r\n")
@@ -427,8 +547,23 @@ class McpHttpServer(
         output.flush()
     }
 
-    private fun sendJson(output: OutputStream, status: Int, reason: String, json: String, origin: String?) {
-        sendResponse(output, status, reason, "application/json; charset=utf-8", json.toByteArray(StandardCharsets.UTF_8), origin)
+    private fun sendJson(
+        output: OutputStream,
+        status: Int,
+        reason: String,
+        json: String,
+        origin: String?,
+        closeConnection: Boolean = true
+    ) {
+        sendResponse(
+            output = output,
+            status = status,
+            reason = reason,
+            contentType = "application/json; charset=utf-8",
+            body = json.toByteArray(StandardCharsets.UTF_8),
+            origin = origin,
+            closeConnection = closeConnection
+        )
     }
 
     private fun sendResponse(
@@ -438,7 +573,8 @@ class McpHttpServer(
         contentType: String?,
         body: ByteArray,
         origin: String?,
-        extraHeaders: Map<String, String> = emptyMap()
+        extraHeaders: Map<String, String> = emptyMap(),
+        closeConnection: Boolean = true
     ) {
         val header = buildString {
             append("HTTP/1.1 $status $reason\r\n")
@@ -446,7 +582,12 @@ class McpHttpServer(
                 append("Content-Type: $contentType\r\n")
             }
             append("Content-Length: ${body.size}\r\n")
-            append("Connection: close\r\n")
+            if (closeConnection) {
+                append("Connection: close\r\n")
+            } else {
+                append("Connection: keep-alive\r\n")
+                append("Keep-Alive: timeout=30, max=100\r\n")
+            }
             append("Cache-Control: no-store\r\n")
             appendCorsHeaders(this, origin)
             for ((k, v) in extraHeaders) {
@@ -461,7 +602,7 @@ class McpHttpServer(
 
     private fun appendCorsHeaders(sb: StringBuilder, origin: String?) {
         if (origin.isNullOrBlank()) return
-        if (isSafeLocalOrigin(origin) || (config.authMode == TunnelAuthMode.NO_AUTH && origin.startsWith("https://", ignoreCase = true))) {
+        if (isSafeLocalOrigin(origin) || origin.startsWith("https://", ignoreCase = true)) {
             sb.append("Access-Control-Allow-Origin: $origin\r\n")
             sb.append("Vary: Origin\r\n")
         }
@@ -509,16 +650,22 @@ class McpHttpServer(
     private data class HttpRequest(
         val method: String,
         val target: String,
+        val httpVersion: String,
         val headers: Map<String, String>,
         val bodyText: String
     )
 
     private fun readHttpRequest(input: BufferedInputStream, output: OutputStream): HttpRequest? {
-        val requestLine = readLineCrLf(input) ?: return null
-        val parts = requestLine.split(' ')
+        var requestLine: String?
+        while (true) {
+            requestLine = readLineCrLf(input) ?: return null
+            if (requestLine.isNotEmpty()) break
+        }
+        val parts = requestLine!!.split(' ')
         if (parts.size < 2) return null
         val method = parts[0].uppercase(Locale.US)
         val target = parts[1]
+        val httpVersion = parts.getOrElse(2) { "HTTP/1.1" }.uppercase(Locale.US)
 
         val headers = LinkedHashMap<String, String>()
         while (true) {
@@ -528,7 +675,12 @@ class McpHttpServer(
             if (colon > 0) {
                 val key = line.substring(0, colon).trim().lowercase(Locale.US)
                 val valStr = line.substring(colon + 1).trim()
-                headers[key] = valStr
+                val existing = headers[key]
+                headers[key] = if (existing != null && key != "authorization" && key != "content-length" && key != "host") {
+                    "$existing, $valStr"
+                } else {
+                    valStr
+                }
             }
         }
 
@@ -549,7 +701,7 @@ class McpHttpServer(
             val contentLen = rawLen.toInt().coerceAtLeast(0)
             if (contentLen > 0) readExactBytes(input, contentLen) else ByteArray(0)
         }
-        return HttpRequest(method, target, headers, String(bodyBytes, StandardCharsets.UTF_8))
+        return HttpRequest(method, target, httpVersion, headers, String(bodyBytes, StandardCharsets.UTF_8))
     }
 
     private fun readChunkedBody(input: BufferedInputStream, maxBytes: Int): ByteArray {

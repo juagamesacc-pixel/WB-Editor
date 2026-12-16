@@ -81,7 +81,7 @@ object McpStateBus {
         val clean = line.trim()
         if (clean.isEmpty()) return
         _state.update { current ->
-            val updated = (current.logs + clean).takeLast(60)
+            val updated = (current.logs + clean).takeLast(120)
             current.copy(logs = updated)
         }
     }

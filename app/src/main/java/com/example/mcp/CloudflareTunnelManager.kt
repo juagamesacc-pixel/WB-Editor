@@ -136,10 +136,16 @@ class CloudflareTunnelManager(private val context: Context) {
         }.getOrNull()
     }
 
+    private data class TunnelLaunchProfile(
+        val name: String,
+        val args: List<String>,
+        val forceGoNetDns: Boolean?
+    )
+
     fun startQuickTunnel(
         localPort: Int,
         edgeIpVersion: EdgeIpVersion,
-        haConnections: Int
+        @Suppress("UNUSED_PARAMETER") haConnections: Int = 1
     ) {
         stopTunnel()
         var binary = resolveBinaryFile()
@@ -206,73 +212,119 @@ class CloudflareTunnelManager(private val context: Context) {
                 val cfConfig = File(context.filesDir, "cf_config").apply { mkdirs() }
                 val caPemFile = exportAndroidTrustBundle(File(cfHome, "cacert.pem"))
                 val activeDns = discoverActiveDnsServers()
+                val resolvFile = writeAndroidResolvConf(File(cfHome, "resolv.conf"), activeDns)
+                val targetUrl = "http://127.0.0.1:$localPort"
 
-                val args = listOf(
-                    binary.absolutePath,
-                    "tunnel",
-                    "--no-autoupdate",
-                    "--protocol", "http2",
-                    "--edge-ip-version", edgeIpVersion.flagValue,
-                    "--ha-connections", haConnections.coerceIn(1, 2).toString(),
-                    "--retries", "5",
-                    "--metrics", "127.0.0.1:0",
-                    "--loglevel", "info",
-                    "--url", "http://127.0.0.1:$localPort"
+                val profiles = buildLaunchProfiles(
+                    binPath = binary.absolutePath,
+                    targetUrl = targetUrl,
+                    edgeIpVersion = edgeIpVersion
                 )
 
-                val pb = ProcessBuilder(args)
-                pb.directory(cfHome)
-                pb.redirectErrorStream(true)
-                val env = pb.environment()
-                env["HOME"] = cfHome.absolutePath
-                env["TMPDIR"] = cfTmp.absolutePath
-                env["XDG_CONFIG_HOME"] = cfConfig.absolutePath
-                env["GODEBUG"] = "netdns=go"
-                env["CF_ANDROID_DNS"] = activeDns
-                env["SSL_CERT_DIR"] = "/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts"
-                if (caPemFile != null) {
-                    env["SSL_CERT_FILE"] = caPemFile.absolutePath
-                }
+                var lastFailureSummary: String? = null
+                var attemptIndex = 0
+                while (isActive && attemptIndex < profiles.size) {
+                    val profile = profiles[attemptIndex]
+                    attemptIndex++
 
-                McpStateBus.appendLog("Starting HTTP/2 tunnel (edge=${edgeIpVersion.flagValue}, ha=${haConnections.coerceIn(1, 2)}, dns=$activeDns)")
-                val proc = pb.start()
-                activeProcess = proc
+                    McpStateBus.appendLog(
+                        "Attempt $attemptIndex/${profiles.size} [${profile.name}] (dns=$activeDns)"
+                    )
 
-                BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
-                    while (isActive) {
-                        val line = reader.readLine() ?: break
-                        McpStateBus.appendLog(line)
-                        val match = tryCloudflareRegex.find(line)
-                        if (match != null) {
-                            val url = match.value
-                            McpStateBus.update {
-                                it.copy(
-                                    tunnelPhase = TunnelPhase.ONLINE,
-                                    tunnelPublicUrl = url,
-                                    errorMessage = null
-                                )
+                    val pb = ProcessBuilder(profile.args)
+                    pb.directory(cfHome)
+                    pb.redirectErrorStream(true)
+                    val env = pb.environment()
+                    env["HOME"] = cfHome.absolutePath
+                    env["TMPDIR"] = cfTmp.absolutePath
+                    env["XDG_CONFIG_HOME"] = cfConfig.absolutePath
+                    env["CF_ANDROID_DNS"] = activeDns
+                    if (resolvFile != null) {
+                        env["CF_ANDROID_RESOLV_CONF"] = resolvFile.absolutePath
+                        env["RESOLV_CONF"] = resolvFile.absolutePath
+                    }
+                    when (profile.forceGoNetDns) {
+                        true -> env["GODEBUG"] = "netdns=go"
+                        false -> env["GODEBUG"] = "netdns=cgo"
+                        null -> env.remove("GODEBUG")
+                    }
+                    env["SSL_CERT_DIR"] = "/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts"
+                    if (caPemFile != null && caPemFile.length() > 100L) {
+                        env["SSL_CERT_FILE"] = caPemFile.absolutePath
+                    }
+
+                    val proc = pb.start()
+                    activeProcess = proc
+
+                    var reachedOnline = false
+                    val recentLines = ArrayDeque<String>(24)
+
+                    BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
+                        while (isActive) {
+                            val line = reader.readLine() ?: break
+                            val trimmed = line.trim()
+                            if (trimmed.isNotEmpty()) {
+                                if (recentLines.size >= 24) recentLines.removeFirst()
+                                recentLines.addLast(trimmed)
                             }
-                        } else if (line.contains("Registered tunnel connection", ignoreCase = true)) {
-                            McpStateBus.update { st ->
-                                if (st.tunnelPublicUrl != null) st.copy(tunnelPhase = TunnelPhase.ONLINE) else st
+                            McpStateBus.appendLog(line)
+                            val match = tryCloudflareRegex.find(line)
+                            if (match != null) {
+                                reachedOnline = true
+                                val url = match.value
+                                McpStateBus.update {
+                                    it.copy(
+                                        tunnelPhase = TunnelPhase.ONLINE,
+                                        tunnelPublicUrl = url,
+                                        errorMessage = null
+                                    )
+                                }
+                            } else if (line.contains("Registered tunnel connection", ignoreCase = true)) {
+                                reachedOnline = true
+                                McpStateBus.update { st ->
+                                    if (st.tunnelPublicUrl != null) st.copy(tunnelPhase = TunnelPhase.ONLINE, errorMessage = null) else st
+                                }
                             }
                         }
                     }
+
+                    val exitCode = proc.waitFor()
+                    activeProcess = null
+                    McpStateBus.appendLog("cloudflared [${profile.name}] exited with code $exitCode")
+
+                    if (McpStateBus.state.value.tunnelPhase == TunnelPhase.STOPPED || !isActive) {
+                        return@launch
+                    }
+
+                    lastFailureSummary = summarizeFailure(exitCode, recentLines.toList())
+
+                    // If DNS explicitly refused [::1]:53, retrying with netdns=cgo won't fix a static Go binary unless it supports CGO;
+                    // still try remaining profiles once if it didn't even get online, unless it's clearly a stopped signal.
+                    val hasMoreAttempts = attemptIndex < profiles.size
+                    if (hasMoreAttempts && !reachedOnline) {
+                        delay(450L)
+                        continue
+                    } else if (hasMoreAttempts && reachedOnline) {
+                        // Drop after being online: reconnect using primary profile after a short backoff
+                        McpStateBus.update { it.copy(tunnelPhase = TunnelPhase.STARTING, tunnelPublicUrl = null) }
+                        delay(1_200L)
+                        attemptIndex = 0
+                        continue
+                    }
+                    break
                 }
 
-                val exitCode = proc.waitFor()
-                McpStateBus.appendLog("cloudflared exited with code $exitCode")
                 McpStateBus.update { st ->
                     if (st.tunnelPhase != TunnelPhase.STOPPED) {
                         st.copy(
                             tunnelPhase = TunnelPhase.ERROR,
                             tunnelPublicUrl = null,
-                            errorMessage = st.errorMessage ?: "Tunnel stopped (exit $exitCode)"
+                            errorMessage = lastFailureSummary ?: "Tunnel stopped unexpectedly"
                         )
                     } else st
                 }
             } catch (e: Exception) {
-                if (isActive) {
+                if (isActive && McpStateBus.state.value.tunnelPhase != TunnelPhase.STOPPED) {
                     val err = e.message ?: "Failed launching cloudflared"
                     McpStateBus.appendLog("Tunnel error: $err")
                     McpStateBus.update {
@@ -286,6 +338,87 @@ class CloudflareTunnelManager(private val context: Context) {
             } finally {
                 activeProcess = null
             }
+        }
+    }
+
+    private fun buildLaunchProfiles(
+        binPath: String,
+        targetUrl: String,
+        edgeIpVersion: EdgeIpVersion
+    ): List<TunnelLaunchProfile> {
+        val list = mutableListOf(
+            // Profile 1: HTTP/2 + user edge preference, NO --ha-connections (invalid for quick tunnels), default Go/CGO DNS
+            TunnelLaunchProfile(
+                name = "http2-${edgeIpVersion.flagValue}",
+                args = listOf(
+                    binPath,
+                    "tunnel",
+                    "--no-autoupdate",
+                    "--protocol", "http2",
+                    "--edge-ip-version", edgeIpVersion.flagValue,
+                    "--retries", "5",
+                    "--loglevel", "info",
+                    "--url", targetUrl
+                ),
+                forceGoNetDns = null
+            ),
+            // Profile 2: HTTP/2 + auto dual-stack IPv4/IPv6 + netdns=go (handles IPv6-only carriers and minimal flag sets)
+            TunnelLaunchProfile(
+                name = "http2-auto-netdns-go",
+                args = listOf(
+                    binPath,
+                    "tunnel",
+                    "--no-autoupdate",
+                    "--protocol", "http2",
+                    "--edge-ip-version", "auto",
+                    "--url", targetUrl
+                ),
+                forceGoNetDns = true
+            ),
+            // Profile 3: Auto protocol (QUIC/HTTP2 fallback) + no optional flags (compatible with custom/older Android forks)
+            TunnelLaunchProfile(
+                name = "minimal-auto",
+                args = listOf(
+                    binPath,
+                    "tunnel",
+                    "--no-autoupdate",
+                    "--url", targetUrl
+                ),
+                forceGoNetDns = null
+            ),
+            // Profile 4: Bare minimum quick tunnel command
+            TunnelLaunchProfile(
+                name = "bare-quick-tunnel",
+                args = listOf(
+                    binPath,
+                    "tunnel",
+                    "--url", targetUrl
+                ),
+                forceGoNetDns = null
+            )
+        )
+        // If user already chose AUTO, avoid duplicate edge-ip flag wait in profile 2 by keeping distinct protocol/netdns coverage
+        return list
+    }
+
+    private fun summarizeFailure(exitCode: Int, lines: List<String>): String {
+        val joined = lines.joinToString("\n")
+        if (joined.contains("[::1]:53", ignoreCase = true) || joined.contains("127.0.0.1:53", ignoreCase = true)) {
+            return "DNS lookup blocked on Android ([::1]:53 refused, exit $exitCode). Rebuild with the CI Android-patched libcloudflared.so (or check Private DNS / network)."
+        }
+        val errLine = lines.lastOrNull { line ->
+            line.contains("ERR ", ignoreCase = false) ||
+                line.contains("failed", ignoreCase = true) ||
+                line.contains("Incorrect Usage", ignoreCase = true) ||
+                line.contains("flag provided", ignoreCase = true) ||
+                line.contains("error", ignoreCase = true) ||
+                line.contains("Permission denied", ignoreCase = true) ||
+                line.contains("not executable", ignoreCase = true)
+        } ?: lines.lastOrNull()
+        return if (!errLine.isNullOrBlank()) {
+            "Tunnel failed (exit $exitCode): ${errLine.take(180)}"
+        } else {
+            "Tunnel stopped (exit $exitCode)"
         }
     }
 
@@ -331,6 +464,23 @@ class CloudflareTunnelManager(private val context: Context) {
         servers.add("1.0.0.1:53")
         servers.add("8.8.8.8:53")
         return servers.joinToString(",")
+    }
+
+    private fun writeAndroidResolvConf(destFile: File, activeDnsCsv: String): File? {
+        return try {
+            val lines = buildString {
+                activeDnsCsv.split(',')
+                    .map { it.trim().substringBefore(':') }
+                    .filter { it.isNotEmpty() }
+                    .distinct()
+                    .forEach { ip -> append("nameserver ").append(ip).append('\n') }
+                append("options ndots:1 timeout:3 attempts:2\n")
+            }
+            destFile.writeText(lines)
+            destFile
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun exportAndroidTrustBundle(destFile: File): File? {

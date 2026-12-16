@@ -8,6 +8,7 @@ import com.example.dsl.CursorStyle
 import com.example.dsl.DslCompiler
 import com.example.dsl.LlmPromptSpec
 import com.example.dsl.OpPayload
+import com.example.dsl.OverlapIssue
 import com.example.dsl.StarterTemplate
 import com.example.dsl.TimelineOp
 import com.example.encoder.EncoderProfileSelector
@@ -219,7 +220,7 @@ class McpToolRegistry(private val backend: McpBackend) {
                         "name" to "ScribeForge MCP",
                         "version" to "1.0.0"
                     ),
-                    "instructions" to "ScribeForge creates animated whiteboard & infographic explainer videos using .sf scripts. Use get_dsl_spec and list_icons first, create_project or add_scene/add_element/set_script to build videos, and render_screenshot/render_storyboard to visually inspect frames at any timestamp."
+                    "instructions" to "ScribeForge creates animated whiteboard & infographic videos from .sf scripts. Follow this workflow: 1) Call get_dsl_spec and list_icons (or list_templates) to inspect valid .sf syntax and icon names. 2) Write/edit the script with create_project, set_script, add_scene, add_element, or patch_script_lines. 3) Check overlaps/overlapCount (via get_overlaps, validate_script, or project responses) and inspect each entry's culpritSegments (exact snippet, columns, and reason); resolve overlaps by adjusting at (x, y), scale:, size:, or using erase. 4) Visually inspect key timestamps with render_screenshot or render_storyboard (showOpBounds:true) to verify spacing and caption clearance. 5) Call export_project_video + get_export_status when finished."
                 )
                 "ping" -> emptyMap<String, Any?>()
                 "tools/list" -> McpJson.obj("tools" to toolDefinitions())
@@ -278,6 +279,14 @@ class McpToolRegistry(private val backend: McpBackend) {
             "get_dsl_spec" -> textToolResult(
                 McpJson.obj(
                     "spec" to LlmPromptSpec.buildCompactSpec(BundledIconCatalog.iconNames, emptyList()),
+                    "workflow" to listOf(
+                        "1. Read get_dsl_spec and list_icons (or list_templates) before writing .sf code.",
+                        "2. Build or edit the script via create_project, set_script, add_scene, add_element, or patch_script_lines.",
+                        "3. Run get_overlaps or inspect the 'overlaps' array on validate_script / mutation responses; fix every item's culpritSegments (adjust coordinates at (x,y), reduce scale:/size:, use row/col layout, or erase earlier elements).",
+                        "4. Visually verify composition with render_screenshot or render_storyboard (showOpBounds:true).",
+                        "5. Export final MP4 via export_project_video and poll get_export_status."
+                    ),
+                    "overlapCheckHint" to "Every compile/edit tool returns overlapCount and overlaps[].culpritSegments showing the exact offending tokens (at (x,y), scale:, or colliding caption).",
                     "themes" to listOf("whiteboard_modern", "warm_paper", "dark_slate"),
                     "fonts" to listOf("sans", "serif", "mono", "hand", "condensed"),
                     "hands" to listOf("marker", "stylus", "none"),
@@ -386,7 +395,36 @@ class McpToolRegistry(private val backend: McpBackend) {
                         "totalDurationMs" to compiled.totalDurationNs / 1_000_000L,
                         "sceneCount" to compiled.scenes.size,
                         "opCount" to compiled.ops.size,
+                        "overlapCount" to compiled.overlaps.size,
+                        "overlaps" to compiled.overlaps.map { overlapToJson(it, compiled.ops) },
                         "diagnostics" to compiled.diagnostics.map { diagToJson(it) }
+                    )
+                )
+            }
+
+            "get_overlaps" -> {
+                val pid = args.str("projectId")
+                val rawScript = args.rawStr("script")
+                val scriptToCheck = when {
+                    rawScript != null -> rawScript
+                    pid != null -> backend.getProject(pid)?.scriptContent
+                        ?: return toolError("Project '$pid' not found")
+                    else -> return toolError("Provide either 'projectId' or 'script'")
+                }
+                val compiled = DslCompiler.compile(scriptToCheck)
+                val overlapsJson = compiled.overlaps.map { overlapToJson(it, compiled.ops) }
+                textToolResult(
+                    McpJson.obj(
+                        "projectId" to pid,
+                        "valid" to compiled.diagnostics.none { it.severity.name == "ERROR" },
+                        "overlapCount" to compiled.overlaps.size,
+                        "hasOverlaps" to compiled.overlaps.isNotEmpty(),
+                        "workflowTip" to if (compiled.overlaps.isEmpty()) {
+                            "No spatial overlaps detected. Proceed to render_screenshot or render_storyboard for visual inspection."
+                        } else {
+                            "Inspect culpritSegments on each overlap entry and adjust at (x,y), scale:/size:, row/col layout, or insert 'erase <opId>' before placing the colliding element."
+                        },
+                        "overlaps" to overlapsJson
                     )
                 )
             }
@@ -729,6 +767,8 @@ class McpToolRegistry(private val backend: McpBackend) {
             )
         }
         map["ops"] = c.ops.map { opToJson(it) }
+        map["overlapCount"] = c.overlaps.size
+        map["overlaps"] = c.overlaps.map { overlapToJson(it, c.ops) }
         map["diagnostics"] = c.diagnostics.map { diagToJson(it) }
         if (includeScript) map["script"] = p.scriptContent
         return map
@@ -764,6 +804,39 @@ class McpToolRegistry(private val backend: McpBackend) {
         "message" to d.message,
         "hint" to d.hint
     )
+
+    private fun overlapToJson(issue: OverlapIssue, ops: List<TimelineOp>): Map<String, Any?> {
+        val opBounds = ops.firstOrNull { it.opId == issue.opId && it.line == issue.line }?.bounds
+        val boundsMap = opBounds?.let {
+            McpJson.obj(
+                "cx" to it.cx.roundToInt(),
+                "cy" to it.cy.roundToInt(),
+                "width" to it.width.roundToInt(),
+                "height" to it.height.roundToInt()
+            )
+        }
+        return McpJson.obj(
+            "line" to issue.line,
+            "sceneIndex" to issue.sceneIndex,
+            "sceneId" to issue.sceneId,
+            "opId" to issue.opId,
+            "startMs" to issue.startNs / 1_000_000L,
+            "overlappingWithLines" to issue.overlappingWithLines,
+            "summary" to issue.summary,
+            "lineCode" to issue.lineCode,
+            "bounds" to boundsMap,
+            "culpritSegments" to issue.causeSpans.map { span ->
+                McpJson.obj(
+                    "snippet" to span.snippet,
+                    "startCol" to span.startCol,
+                    "endCol" to span.endCol,
+                    "lineOffsetStart" to span.lineOffsetStart,
+                    "lineOffsetEnd" to span.lineOffsetEnd,
+                    "reason" to span.reason
+                )
+            }
+        )
+    }
 
     private fun templateToJson(t: StarterTemplate, includeScript: Boolean): Map<String, Any?> {
         val m = LinkedHashMap<String, Any?>()
@@ -818,9 +891,13 @@ class McpToolRegistry(private val backend: McpBackend) {
             "title" to prop("string", "New project title")
         ), listOf("projectId", "title")),
         toolDef("delete_project", "Delete a project by ID.", mapOf("projectId" to prop("string", "Project ID")), listOf("projectId")),
-        toolDef("validate_script", "Dry-run compile a .sf script without saving, returning scenes, duration, and diagnostics.", mapOf(
+        toolDef("validate_script", "Dry-run compile a .sf script without saving, returning scenes, duration, diagnostics, and spatial overlaps with culpritSegments.", mapOf(
             "script" to prop("string", "Full .sf DSL source")
         ), listOf("script")),
+        toolDef("get_overlaps", "Inspect all spatially overlapping elements across scenes for a projectId or raw script, highlighting exact culpritSegments (coordinates, scale/size, or colliding captions) on each line.", mapOf(
+            "projectId" to prop("string", "Project ID to inspect (optional if 'script' is provided)"),
+            "script" to prop("string", "Optional raw .sf DSL source to check without saving")
+        )),
         toolDef("set_script", "Replace a project's full .sf script, recompile immediately, and sync live to the Studio canvas.", mapOf(
             "projectId" to prop("string", "Project ID"),
             "script" to prop("string", "Complete .sf script"),

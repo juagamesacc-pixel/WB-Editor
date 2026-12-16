@@ -225,9 +225,9 @@ object McpServerController {
         val authMode = prefs.getString(KEY_AUTH_MODE, TunnelAuthMode.TOKEN_AUTH.name)
             ?.let { name -> TunnelAuthMode.entries.firstOrNull { it.name == name } }
             ?: TunnelAuthMode.TOKEN_AUTH
-        val edgeIp = prefs.getString(KEY_EDGE_IP, EdgeIpVersion.IPV4.name)
+        val edgeIp = prefs.getString(KEY_EDGE_IP, EdgeIpVersion.AUTO.name)
             ?.let { name -> EdgeIpVersion.entries.firstOrNull { it.name == name } }
-            ?: EdgeIpVersion.IPV4
+            ?: EdgeIpVersion.AUTO
 
         return McpTunnelConfig(
             port = prefs.getInt(KEY_PORT, 8765).coerceIn(1024, 65535),

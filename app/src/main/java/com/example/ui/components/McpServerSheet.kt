@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Hub
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
@@ -59,6 +60,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -73,12 +75,14 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.R
 import com.example.ScribeForgeApp
 import com.example.mcp.EdgeIpVersion
 import com.example.mcp.McpJson
@@ -112,7 +116,13 @@ fun McpServerSheet(
     var allowLan by remember(savedConfig) { mutableStateOf(savedConfig.allowLanAccess) }
     var edgeIp by remember(savedConfig) { mutableStateOf(savedConfig.edgeIpVersion) }
     var portText by remember(savedConfig) { mutableStateOf(savedConfig.port.toString()) }
-    var showLogs by remember { mutableStateOf(false) }
+    var showLogs by remember { mutableStateOf(state.tunnelPhase == TunnelPhase.ERROR) }
+
+    LaunchedEffect(state.tunnelPhase) {
+        if (state.tunnelPhase == TunnelPhase.ERROR) {
+            showLogs = true
+        }
+    }
 
     // Interactive screenshot tester state
     var testScreenshotResult by remember { mutableStateOf<ScreenshotRenderResult?>(null) }
@@ -518,9 +528,9 @@ fun McpServerSheet(
                         Text("Android Mobile Network Tuning", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
                     }
                     Text(
-                        text = "• Protocol: Forced HTTP/2 over TCP (avoids mobile UDP/QUIC packet drop)\n" +
+                        text = "• Protocol: Multi-profile HTTP/2 & Auto fallback ladder (avoids carrier UDP blocks & flag mismatches)\n" +
                             "• Trust: System & APEX CA trust store exported to sandbox\n" +
-                            "• DNS: Active interface resolvers (1.1.1.1 fallback)",
+                            "• DNS: Active Android resolvers via resolv.conf + CF_ANDROID_DNS (1.1.1.1 / 8.8.8.8 fallback)",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -577,6 +587,73 @@ fun McpServerSheet(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth().testTag("mcp_port_input")
             )
+
+            HorizontalDivider()
+
+            // Mini AI Agent MCP Workflow Guide
+            val mcpWorkflowGuide = remember {
+                "ScribeForge MCP AI Workflow:\n" +
+                    "1. Syntax & Icons: Call get_dsl_spec and list_icons (or list_templates) to inspect valid .sf headers, commands, and icon names.\n" +
+                    "2. Draft / Edit Script: Use create_project, set_script, add_scene, add_element, or patch_script_lines.\n" +
+                    "3. Check & Fix Overlaps: Call get_overlaps (or inspect overlaps[] on validate_script / mutation responses). Read culpritSegments (exact snippet, columns, and reason) and adjust at (x, y), scale:/size:, row/col layout, or insert 'erase <opId>'.\n" +
+                    "4. Visual QA & Export: Call render_screenshot or render_storyboard (showOpBounds:true) to inspect spacing, then export_project_video."
+            }
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.medium,
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Info,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = stringResource(R.string.mcp_workflow_title),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = { copyToClipboard("MCP AI Workflow", mcpWorkflowGuide) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("copy_mcp_workflow_button")
+                        ) {
+                            Icon(Icons.Filled.ContentCopy, null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = stringResource(R.string.mcp_workflow_copy),
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                    }
+                    Text(
+                        text = "1. Syntax & Icons: Call get_dsl_spec + list_icons before authoring .sf scenes.\n" +
+                            "2. Edit Script: Use create_project, set_script, add_element, or patch_script_lines.\n" +
+                            "3. Check Overlaps: Call get_overlaps (or inspect overlaps[].culpritSegments) to locate colliding coordinates, scale/size, or captions and adjust spacing.\n" +
+                            "4. Visual QA & Export: Verify frames via render_screenshot(showOpBounds:true), then export_project_video.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
 
             HorizontalDivider()
 

@@ -53,7 +53,11 @@ data class BakedSvg(
     val contours: List<BakedContour>,
     val totalLength: Float,
     val rasterFallback: Bitmap? = null,
-    val warning: String? = null
+    val warning: String? = null,
+    val contentMinX: Float = -500f,
+    val contentMinY: Float = -500f,
+    val contentMaxX: Float = 500f,
+    val contentMaxY: Float = 500f
 )
 
 data class SvgSafetyReport(
@@ -547,6 +551,9 @@ class SvgAssetRepository(private val appAssetsDirProvider: () -> File) {
         val pos = FloatArray(2)
         val cBounds = RectF()
 
+        val contentBounds = RectF()
+        var hasContentBounds = false
+
         for (prim in primitives) {
             if (prim.hasStroke) anyStroke = true
             if (prim.hasFill) anyFill = true
@@ -562,6 +569,12 @@ class SvgAssetRepository(private val appAssetsDirProvider: () -> File) {
                     pm.getPosTan(len, pos, null)
                     val ex = pos[0]; val ey = pos[1]
                     contourPath.computeBounds(cBounds, true)
+                    if (!hasContentBounds) {
+                        contentBounds.set(cBounds)
+                        hasContentBounds = true
+                    } else {
+                        contentBounds.union(cBounds)
+                    }
 
                     rawContours.add(
                         BakedContour(
@@ -576,7 +589,7 @@ class SvgAssetRepository(private val appAssetsDirProvider: () -> File) {
                             fillColor = prim.fillColor,
                             hasStroke = prim.hasStroke,
                             hasFill = prim.hasFill,
-                            strokeWidthNormalized = (prim.strokeWidth * scale).coerceIn(4f, 80f),
+                            strokeWidthNormalized = (prim.strokeWidth * scale).coerceIn(4f, 46f),
                             startX = sx,
                             startY = sy,
                             endX = ex,
@@ -646,7 +659,11 @@ class SvgAssetRepository(private val appAssetsDirProvider: () -> File) {
             kind = kind,
             contours = bakedContours,
             totalLength = cumulative.coerceAtLeast(1f),
-            warning = warning
+            warning = warning,
+            contentMinX = if (hasContentBounds) contentBounds.left else -500f,
+            contentMinY = if (hasContentBounds) contentBounds.top else -500f,
+            contentMaxX = if (hasContentBounds) contentBounds.right else 500f,
+            contentMaxY = if (hasContentBounds) contentBounds.bottom else 500f
         )
     }
 

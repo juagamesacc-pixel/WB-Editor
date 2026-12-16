@@ -37,6 +37,9 @@
     <string name="overlap_tab_none">No overlapping elements detected across scenes.</string>
     <string name="overlap_tab_handle">Overlaps</string>
     <string name="overlap_close_cd">Close overlaps panel</string>
+    <string name="overlap_culprit_prefix">Cause: %1$s</string>
+    <string name="mcp_workflow_title">AI AGENT MCP WORKFLOW</string>
+    <string name="mcp_workflow_copy">Copy Workflow</string>
     <string name="probing_encoders">Checking device video encoders…</string>
 </resources>
 

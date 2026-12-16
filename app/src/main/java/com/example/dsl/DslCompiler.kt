@@ -133,8 +133,13 @@ object DslCompiler {
                         )
                         val clamped = clampPoint(cx, cy, logicalW, logicalH, 60f)
                         val sizePair = parseSizePair(cmd.props["size"])
-                        val w = sizePair?.first ?: (slotBounds?.width ?: baseSize)
-                        val h = sizePair?.second ?: (slotBounds?.height ?: baseSize)
+                        val hasExplicitScale = cmd.props.containsKey("scale")
+                        val w = sizePair?.first ?: if (slotBounds != null) {
+                            if (hasExplicitScale) slotBounds.width * scale else slotBounds.width
+                        } else baseSize
+                        val h = sizePair?.second ?: if (slotBounds != null) {
+                            if (hasExplicitScale) slotBounds.height * scale else slotBounds.height
+                        } else baseSize
                         val bounds = AnchorBounds(clamped.first, clamped.second, w, h)
                         anchors[opId] = bounds
 
@@ -826,15 +831,15 @@ object DslCompiler {
         val lines = source.split('\n')
         val sceneMap = scenes.associateBy { it.index }
         val opsByScene = ops.groupBy { it.sceneIndex }
-        val conflictMap = linkedMapOf<Int, MutableSet<Int>>()
-        val repOpByLine = linkedMapOf<Int, TimelineOp>()
+        val conflictMap = linkedMapOf<Int, MutableList<VisibleOpWindow>>()
+        val windowByLine = linkedMapOf<Int, VisibleOpWindow>()
 
         for ((sceneIdx, sceneOps) in opsByScene) {
             val scene = sceneMap[sceneIdx] ?: continue
             val erases = sceneOps.filter { it.payload is OpPayload.Erase }
 
             val visibleOps = sceneOps.mapNotNull { op ->
-                val rect = computeVisualRect(op) ?: return@mapNotNull null
+                val rect = computeVisualRect(op, includeCaption = true) ?: return@mapNotNull null
                 val eraseEndNs = erases
                     .filter { er ->
                         val payload = er.payload as OpPayload.Erase
@@ -866,10 +871,10 @@ object DslCompiler {
                     val minArea = minOf(a.rect.area, b.rect.area).coerceAtLeast(1f)
                     val interArea = interW * interH
                     if (interArea / minArea >= 0.03f || minOf(interW, interH) >= 16f) {
-                        conflictMap.getOrPut(a.op.line) { sortedSetOf() }.add(b.op.line)
-                        conflictMap.getOrPut(b.op.line) { sortedSetOf() }.add(a.op.line)
-                        repOpByLine.putIfAbsent(a.op.line, a.op)
-                        repOpByLine.putIfAbsent(b.op.line, b.op)
+                        conflictMap.getOrPut(a.op.line) { mutableListOf() }.add(b)
+                        conflictMap.getOrPut(b.op.line) { mutableListOf() }.add(a)
+                        windowByLine.putIfAbsent(a.op.line, a)
+                        windowByLine.putIfAbsent(b.op.line, b)
                     }
                 }
             }
@@ -877,18 +882,31 @@ object DslCompiler {
 
         return conflictMap.entries
             .sortedBy { it.key }
-            .mapNotNull { (lineNum, peers) ->
-                val op = repOpByLine[lineNum] ?: return@mapNotNull null
+            .mapNotNull { (lineNum, peerWindows) ->
+                val win = windowByLine[lineNum] ?: return@mapNotNull null
+                val op = win.op
                 val scene = sceneMap[op.sceneIndex] ?: return@mapNotNull null
-                val rawLine = lines.getOrNull(lineNum - 1)?.trim().orEmpty()
-                val lineCode = rawLine.ifEmpty {
+                val rawLine = lines.getOrNull(lineNum - 1).orEmpty()
+                val leadingIndent = rawLine.indexOfFirst { !it.isWhitespace() }.let { if (it < 0) 0 else it }
+                val trimmed = rawLine.trim()
+                val lineCode = trimmed.ifEmpty {
                     val span = op.sourceSpan
                     if (span.startOffset in 0..source.length && span.endOffset in span.startOffset..source.length) {
                         source.substring(span.startOffset, span.endOffset).trim()
                     } else op.opId
                 }
-                val peerList = peers.toList().sorted()
+                val distinctPeers = peerWindows.distinctBy { it.op.line }.sortedBy { it.op.line }
+                val peerList = distinctPeers.map { it.op.line }
                 val peerSummary = peerList.joinToString(", ") { "L$it" }
+                val causeSpans = extractCauseSpans(
+                    op = op,
+                    myRect = win.rect,
+                    rawLine = rawLine.ifEmpty { lineCode },
+                    leadingIndent = if (rawLine.isNotEmpty()) leadingIndent else 0,
+                    lineCode = lineCode,
+                    peers = distinctPeers,
+                    peerSummary = peerSummary
+                )
                 OverlapIssue(
                     line = lineNum,
                     sceneId = scene.id,
@@ -898,26 +916,142 @@ object DslCompiler {
                     sourceSpan = op.sourceSpan,
                     lineCode = lineCode,
                     overlappingWithLines = peerList,
-                    summary = "Overlaps with $peerSummary"
+                    summary = "Overlaps with $peerSummary",
+                    causeSpans = causeSpans
                 )
             }
     }
 
-    private fun computeVisualRect(op: TimelineOp): VisualRect? {
+    private fun extractCauseSpans(
+        op: TimelineOp,
+        myRect: VisualRect,
+        rawLine: String,
+        leadingIndent: Int,
+        lineCode: String,
+        peers: List<VisibleOpWindow>,
+        peerSummary: String
+    ): List<OverlapCauseSpan> {
+        val candidates = mutableListOf<OverlapCauseSpan>()
+
+        fun addRawMatch(rawStart: Int, rawEnd: Int, reason: String) {
+            if (rawStart < 0 || rawEnd <= rawStart || rawEnd > rawLine.length) return
+            val trimStart = (rawStart - leadingIndent).coerceIn(0, lineCode.length)
+            val trimEnd = (rawEnd - leadingIndent).coerceIn(trimStart, lineCode.length)
+            if (trimEnd <= trimStart) return
+            val snippet = lineCode.substring(trimStart, trimEnd)
+            // Avoid duplicating exact same range
+            if (candidates.any { it.startCol == trimStart && it.endCol == trimEnd }) return
+            candidates.add(
+                OverlapCauseSpan(
+                    startCol = trimStart,
+                    endCol = trimEnd,
+                    lineOffsetStart = rawStart,
+                    lineOffsetEnd = rawEnd,
+                    snippet = snippet,
+                    reason = reason
+                )
+            )
+        }
+
+        // 1. Spatial position: `at (x, y)` or `at slot N`
+        val atPosRegex = Regex("""\bat\s*(?:\([^)]*\)|slot\s*\d+)""", RegexOption.IGNORE_CASE)
+        val atMatch = atPosRegex.find(rawLine)
+        if (atMatch != null) {
+            addRawMatch(
+                atMatch.range.first,
+                atMatch.range.last + 1,
+                "position overlaps $peerSummary"
+            )
+        } else {
+            // Missing explicit `at (...)` (default center or row/col slot)
+            val cmdRegex = Regex(
+                """\b(?:draw\s+(?:icon:\S+|svg:"[^"]*"|img:"[^"]*"|shape:\S+|\S+)|chart\s+\S+|counter\b|text\s+"[^"]*")""",
+                RegexOption.IGNORE_CASE
+            )
+            cmdRegex.find(rawLine)?.let { m ->
+                addRawMatch(
+                    m.range.first,
+                    m.range.last + 1,
+                    "implicit/layout placement overlaps $peerSummary"
+                )
+            }
+        }
+
+        // 2. Scale / size / width / font size causing bounds expansion
+        val hasLargeScale = when (val pl = op.payload) {
+            is OpPayload.DrawSvg -> pl.scale > 1.05f
+            is OpPayload.DrawImage -> pl.scale > 1.05f
+            is OpPayload.Text -> pl.fontSize >= 48f || pl.maxWidth >= 600f
+            is OpPayload.Chart -> true
+            else -> false
+        }
+        val sizePropRegex = Regex("""\b(?:scale|size|width):(?:\([^)]*\)|\S+)""", RegexOption.IGNORE_CASE)
+        for (m in sizePropRegex.findAll(rawLine)) {
+            val key = m.value.substringBefore(':').lowercase()
+            if (key == "scale" && !hasLargeScale) continue
+            addRawMatch(
+                m.range.first,
+                m.range.last + 1,
+                "$key expands bounds into $peerSummary"
+            )
+        }
+
+        // 3. Caption / label collision check for icons & images
+        val bodyOnlyRect = computeVisualRect(op, includeCaption = false)
+        if (bodyOnlyRect != null && (op.payload is OpPayload.DrawSvg || op.payload is OpPayload.DrawImage || op.payload is OpPayload.Counter)) {
+            val captionSpecificallyCollides = peers.any { peer ->
+                val interL = maxOf(bodyOnlyRect.left, peer.rect.left)
+                val interT = maxOf(bodyOnlyRect.top, peer.rect.top)
+                val interR = minOf(bodyOnlyRect.right, peer.rect.right)
+                val interB = minOf(bodyOnlyRect.bottom, peer.rect.bottom)
+                val bodyIntersects = (interR - interL) > 8f && (interB - interT) > 8f
+                val fullInterTop = maxOf(myRect.top, peer.rect.top)
+                !bodyIntersects || fullInterTop >= bodyOnlyRect.bottom - 8f
+            }
+            if (captionSpecificallyCollides) {
+                // Find the quoted caption after icon/svg/counter target
+                val captionRegex = Regex("""(?:icon:\S+|svg:"[^"]*"|img:"[^"]*"|shape:\S+|to\s+\S+)\s+("[^"]*")""", RegexOption.IGNORE_CASE)
+                val capMatch = captionRegex.find(rawLine)
+                val group = capMatch?.groups?.get(1)
+                if (group != null) {
+                    addRawMatch(
+                        group.range.first,
+                        group.range.last + 1,
+                        "caption text collides with $peerSummary"
+                    )
+                }
+            }
+        }
+
+        // Fallback if nothing matched cleanly
+        if (candidates.isEmpty() && lineCode.isNotEmpty()) {
+            addRawMatch(leadingIndent, (leadingIndent + lineCode.length).coerceAtMost(rawLine.length), "element overlaps $peerSummary")
+        }
+
+        return candidates.sortedBy { it.startCol }
+    }
+
+    private fun computeVisualRect(op: TimelineOp, includeCaption: Boolean = true): VisualRect? {
         val b = op.bounds
         return when (val p = op.payload) {
             is OpPayload.DrawSvg -> {
                 val drawSize = minOf(b.width, b.height)
                 val half = drawSize * 0.5f
-                var left = b.cx - half
-                var right = b.cx + half
-                val top = b.cy - half
-                var bottom = b.cy + half
-                if (!p.label.isNullOrBlank()) {
-                    val textSize = (drawSize * 0.14f).coerceIn(24f, 84f)
-                    val iconVisualBottom = half + p.strokeWidth * 0.5f
-                    val captionGap = maxOf(drawSize * 0.085f, textSize * 0.55f, 16f)
-                    bottom = b.cy + iconVisualBottom + captionGap + textSize * 1.15f
+                val normToLogical = drawSize / 1000f
+                val scaleDampener = if (p.scale > 1.25f) {
+                    (1.25f / p.scale) * kotlin.math.sqrt((p.scale / 1.25f).toDouble()).toFloat()
+                } else 1f
+                val effectiveStroke = maxOf(p.strokeWidth, 46f * scaleDampener * normToLogical)
+                val strokePad = effectiveStroke * 0.62f
+                var left = b.cx - half - strokePad
+                var right = b.cx + half + strokePad
+                val top = b.cy - half - strokePad
+                var bottom = b.cy + half + strokePad
+                if (includeCaption && !p.label.isNullOrBlank()) {
+                    val textSize = (drawSize * 0.135f).coerceIn(24f, 72f)
+                    val iconVisualBottom = half + strokePad
+                    val captionGap = maxOf(drawSize * 0.12f, textSize * 0.72f, effectiveStroke * 0.85f, 22f)
+                    bottom = b.cy + iconVisualBottom + captionGap + textSize * 1.18f
                     val halfCapW = (p.label.length * textSize * 0.54f) * 0.5f
                     left = minOf(left, b.cx - halfCapW)
                     right = maxOf(right, b.cx + halfCapW)
@@ -931,7 +1065,7 @@ object DslCompiler {
                 var right = b.cx + halfW
                 val top = b.cy - halfH
                 var bottom = b.cy + halfH
-                if (!p.label.isNullOrBlank()) {
+                if (includeCaption && !p.label.isNullOrBlank()) {
                     val minDim = minOf(b.width, b.height)
                     val textSize = (minDim * 0.10f).coerceIn(22f, 56f)
                     val captionGap = maxOf(minDim * 0.06f, textSize * 0.5f, 14f)
@@ -951,10 +1085,10 @@ object DslCompiler {
                 }
                 val numW = maxOf(maxSample.length * p.fontSize * 0.62f, p.fontSize * 1.4f)
                 val labelTextSize = (p.fontSize * 0.34f).coerceIn(24f, 40f)
-                val labelW = if (!p.label.isNullOrBlank()) p.label.length * labelTextSize * 0.55f else 0f
+                val labelW = if (includeCaption && !p.label.isNullOrBlank()) p.label.length * labelTextSize * 0.55f else 0f
                 val halfW = maxOf(numW, labelW) * 0.5f
                 val top = b.cy - p.fontSize * 0.92f
-                val bottom = if (!p.label.isNullOrBlank()) {
+                val bottom = if (includeCaption && !p.label.isNullOrBlank()) {
                     b.cy + p.fontSize * 0.52f + labelTextSize * 0.35f
                 } else {
                     b.cy + p.fontSize * 0.25f

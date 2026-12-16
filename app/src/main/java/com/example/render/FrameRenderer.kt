@@ -764,6 +764,10 @@ class DeterministicFrameRenderer(
 
             val targetLen = baked.totalLength * strokeProg
             val minLogicalStroke = (1.6f / effectiveScale.coerceAtLeast(0.2f))
+            val scaleDampener = if (payload.scale > 1.25f) {
+                (1.25f / payload.scale) * kotlin.math.sqrt((payload.scale / 1.25f).toDouble()).toFloat()
+            } else 1f
+            var maxAppliedLogicalStroke = payload.strokeWidth
 
             canvas.save()
             canvas.scale(normToLogical, normToLogical)
@@ -811,11 +815,13 @@ class DeterministicFrameRenderer(
                         val baseColor = if (c.hasStroke && c.strokeColor != 0) c.strokeColor else payload.colorArgb
                         scratch.strokePaint.color = baseColor
                         scratch.strokePaint.alpha = (255 * outlineFade * eraseAlpha).roundToInt()
+                        val scaledContourNorm = c.strokeWidthNormalized * scaleDampener
                         val sw = maxOf(
                             payload.strokeWidth / normToLogical,
-                            c.strokeWidthNormalized,
+                            scaledContourNorm,
                             minLogicalStroke / normToLogical
                         )
+                        maxAppliedLogicalStroke = maxOf(maxAppliedLogicalStroke, sw * normToLogical)
                         scratch.strokePaint.strokeWidth = sw
 
                         if (complete) {
@@ -849,18 +855,22 @@ class DeterministicFrameRenderer(
             }
         }
 
-        // Optional icon caption label — placed below visual stroke bottom with proportional breathing room
+        // Optional icon caption label — placed cleanly below true visual bottom + rounded stroke cap overhang
         if (!payload.label.isNullOrBlank() && progress > 0.45f) {
             val labelAlpha = (((progress - 0.45f) / 0.35f).coerceIn(0f, 1f) * eraseAlpha * 255).roundToInt()
-            val maxContourStroke = baked.contours.maxOfOrNull { it.strokeWidthNormalized * normToLogical } ?: 0f
+            val scaleDampener = if (payload.scale > 1.25f) {
+                (1.25f / payload.scale) * kotlin.math.sqrt((payload.scale / 1.25f).toDouble()).toFloat()
+            } else 1f
+            val maxContourStroke = baked.contours.maxOfOrNull { it.strokeWidthNormalized * scaleDampener * normToLogical } ?: 0f
             val effectiveStroke = maxOf(payload.strokeWidth, maxContourStroke)
-            val iconVisualBottom = drawSize * 0.5f + effectiveStroke * 0.5f
-            val textSize = (drawSize * 0.14f).coerceIn(24f, 84f)
+            val actualMaxY = maxOf(drawSize * 0.5f, baked.contentMaxY * normToLogical)
+            val iconVisualBottom = actualMaxY + effectiveStroke * 0.62f
+            val textSize = (drawSize * 0.135f).coerceIn(24f, 72f)
             scratch.labelPaint.color = payload.colorArgb
             scratch.labelPaint.alpha = labelAlpha
             scratch.labelPaint.textSize = textSize
             val fm = scratch.labelPaint.fontMetrics
-            val captionGap = maxOf(drawSize * 0.085f, textSize * 0.55f, 16f)
+            val captionGap = maxOf(drawSize * 0.12f, textSize * 0.72f, effectiveStroke * 0.85f, 22f)
             val baselineY = iconVisualBottom + captionGap - fm.ascent
             canvas.drawText(payload.label, 0f, baselineY, scratch.labelPaint)
         }

@@ -232,6 +232,29 @@ class DslCompilerTest {
     }
 
     @Test
+    fun `overlap detector pinpoints exact culprit spans for position, scale, and caption collisions`() {
+        val script = """
+            @canvas 1920x1080
+            @scene transformer
+              #id:net draw icon:cpu "NEURAL NETWORK" at (1120, 540) scale:2.2 in 1.0s
+              text "Multiple layers progressively transform information." at (1120, 740) size:36 in 0.8s
+        """.trimIndent()
+
+        val timeline = DslCompiler.compile(script)
+        assertEquals(2, timeline.overlaps.size)
+
+        val cpuIssue = timeline.overlaps.first { it.line == 3 }
+        assertTrue(cpuIssue.causeSpans.isNotEmpty())
+        for (span in cpuIssue.causeSpans) {
+            assertEquals(span.snippet, cpuIssue.lineCode.substring(span.startCol, span.endCol))
+            assertTrue(span.reason.isNotBlank())
+        }
+        val snippets = cpuIssue.causeSpans.map { it.snippet }
+        assertTrue("Expected at (1120, 540) in $snippets", snippets.any { it == "at (1120, 540)" })
+        assertTrue("Expected scale:2.2 in $snippets", snippets.any { it == "scale:2.2" })
+    }
+
+    @Test
     fun `duplicate canvas directive emits warning`() {
         val script = """
             @canvas 1080x1920

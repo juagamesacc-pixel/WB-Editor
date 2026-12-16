@@ -316,10 +316,13 @@ class McpServerTest {
         val serverInfo = result.objVal("serverInfo")
         assertNotNull(serverInfo)
         assertTrue(serverInfo!!.str("name")?.contains("ScribeForge") == true)
+        val instructions = result.str("instructions") ?: ""
+        assertTrue(instructions.contains("get_overlaps"))
+        assertTrue(instructions.contains("culpritSegments"))
     }
 
     @Test
-    fun `McpToolRegistry lists all 25 tools with schemas`() = runBlocking {
+    fun `McpToolRegistry lists all 26 tools with schemas`() = runBlocking {
         val registry = createTestRegistry()
 
         val reqJson = McpJson.stringify(
@@ -340,7 +343,7 @@ class McpServerTest {
 
         val tools = result!!.listVal("tools")
         assertNotNull(tools)
-        assertEquals(25, tools!!.size)
+        assertEquals(26, tools!!.size)
 
         @Suppress("UNCHECKED_CAST")
         val toolNames = tools.mapNotNull { (it as? Map<String, Any?>)?.str("name") }
@@ -348,6 +351,7 @@ class McpServerTest {
         assertTrue(toolNames.contains("list_icons"))
         assertTrue(toolNames.contains("list_templates"))
         assertTrue(toolNames.contains("validate_script"))
+        assertTrue(toolNames.contains("get_overlaps"))
         assertTrue(toolNames.contains("render_screenshot"))
         assertTrue(toolNames.contains("render_storyboard"))
         assertTrue(toolNames.contains("create_project"))
@@ -381,8 +385,11 @@ class McpServerTest {
         assertNotNull(contentList)
         @Suppress("UNCHECKED_CAST")
         val firstItem = contentList!![0] as Map<String, Any?>
-        assertTrue(firstItem.str("text")?.contains("ScribeForge") == true)
-        assertTrue(firstItem.str("text")?.contains("@canvas") == true)
+        val specText = firstItem.str("text") ?: ""
+        assertTrue(specText.contains("ScribeForge"))
+        assertTrue(specText.contains("@canvas"))
+        assertTrue(specText.contains("workflow"))
+        assertTrue(specText.contains("get_overlaps"))
 
         // 2. Test validate_script tool on a valid script
         val validScript = """
@@ -415,6 +422,54 @@ class McpServerTest {
         assertTrue(valJson!!.boolVal("valid") ?: false)
         assertEquals(1, valJson.intVal("sceneCount") ?: 0)
         assertEquals(1, valJson.intVal("opCount") ?: 0)
+        assertEquals(0, valJson.intVal("overlapCount") ?: -1)
+    }
+
+    @Test
+    fun `McpToolRegistry get_overlaps exposes overlapping lines and culpritSegments`() = runBlocking {
+        val registry = createTestRegistry()
+        val collidingScript = """
+            @canvas 1920x1080
+            @scene transformer
+              #id:net draw icon:cpu "NEURAL NETWORK" at (1100, 540) scale:2.1 in 1.0s
+              text "Multiple layers progressively transform information." at (1100, 740) size:36 in 0.8s
+        """.trimIndent()
+
+        val reqJson = McpJson.stringify(
+            McpJson.obj(
+                "jsonrpc" to "2.0",
+                "id" to 15L,
+                "method" to "tools/call",
+                "params" to McpJson.obj(
+                    "name" to "get_overlaps",
+                    "arguments" to McpJson.obj("script" to collidingScript)
+                )
+            )
+        )
+
+        val rawRes = registry.handleJsonRpc(reqJson)
+        assertNotNull(rawRes)
+        val res = McpJson.parseObject(rawRes!!)
+        val text = (res?.objVal("result")?.listVal("content")?.get(0) as? Map<*, *>)?.get("text") as? String
+        assertNotNull(text)
+        val payload = McpJson.parseObject(text!!)
+        assertNotNull(payload)
+        assertTrue(payload!!.boolVal("hasOverlaps") ?: false)
+        assertEquals(2, payload.intVal("overlapCount") ?: 0)
+
+        val overlaps = payload.listVal("overlaps")
+        assertNotNull(overlaps)
+        assertEquals(2, overlaps!!.size)
+        @Suppress("UNCHECKED_CAST")
+        val firstOverlap = overlaps[0] as Map<String, Any?>
+        assertEquals(3, firstOverlap.intVal("line"))
+        val culprits = firstOverlap.listVal("culpritSegments")
+        assertNotNull(culprits)
+        assertTrue(culprits!!.isNotEmpty())
+        @Suppress("UNCHECKED_CAST")
+        val snippets = culprits.mapNotNull { (it as? Map<String, Any?>)?.str("snippet") }
+        assertTrue("Expected at (...) culprit, got $snippets", snippets.any { it.contains("at (1100, 540)") })
+        assertTrue("Expected scale:2.1 culprit, got $snippets", snippets.any { it.contains("scale:2.1") })
     }
 
     @Test

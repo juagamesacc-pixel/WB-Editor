@@ -36,7 +36,7 @@ data class McpTunnelConfig(
     val authMode: TunnelAuthMode = TunnelAuthMode.TOKEN_AUTH,
     val authToken: String = "",
     val enableCloudflareTunnel: Boolean = true,
-    val edgeIpVersion: EdgeIpVersion = EdgeIpVersion.IPV4,
+    val edgeIpVersion: EdgeIpVersion = EdgeIpVersion.AUTO,
     val haConnections: Int = 1
 )
 
@@ -52,7 +52,7 @@ data class McpRuntimeState(
     val tunnelPublicUrl: String? = null,
     val cloudflaredBinaryAvailable: Boolean = false,
     val cloudflaredBinaryPath: String = "",
-    val edgeIpVersion: EdgeIpVersion = EdgeIpVersion.IPV4,
+    val edgeIpVersion: EdgeIpVersion = EdgeIpVersion.AUTO,
     val haConnections: Int = 1,
     val requestCount: Long = 0L,
     val lastToolCall: String? = null,

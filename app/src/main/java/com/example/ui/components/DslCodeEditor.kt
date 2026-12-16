@@ -135,13 +135,14 @@ fun DslCodeEditor(
     val errorLines = remember(diagnostics) {
         diagnostics.filter { it.severity == DiagnosticSeverity.ERROR }.map { it.line }.toSet()
     }
-    val overlapLines = remember(overlaps) {
-        overlaps.map { it.line }.toSet()
+    val overlapsByLine = remember(overlaps) {
+        overlaps.associateBy { it.line }
     }
+    val overlapLines = overlapsByLine.keys
     val firstDiag = diagnostics.firstOrNull()
 
-    val visualTransformation = remember(syntaxColors, errorLines, overlapLines) {
-        DslSyntaxTransformation(syntaxColors, errorLines, overlapLines)
+    val visualTransformation = remember(syntaxColors, errorLines, overlapsByLine) {
+        DslSyntaxTransformation(syntaxColors, errorLines, overlapsByLine)
     }
 
     LaunchedEffect(jumpToLineEvent) {
@@ -457,20 +458,50 @@ fun DslCodeEditor(
                                                     modifier = Modifier.weight(1f)
                                                 )
                                             }
+                                            val highlightedCode = remember(issue, syntaxColors) {
+                                                buildAnnotatedString {
+                                                    append(issue.lineCode)
+                                                    issue.causeSpans.forEach { cs ->
+                                                        val s = cs.startCol.coerceIn(0, issue.lineCode.length)
+                                                        val e = cs.endCol.coerceIn(s, issue.lineCode.length)
+                                                        if (e > s) {
+                                                            addStyle(
+                                                                SpanStyle(
+                                                                    background = syntaxColors.overlapCauseBg,
+                                                                    fontWeight = FontWeight.Bold,
+                                                                    textDecoration = TextDecoration.Underline
+                                                                ),
+                                                                s,
+                                                                e
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
                                             Text(
-                                                text = issue.lineCode,
+                                                text = highlightedCode,
                                                 style = TextStyle(
                                                     fontFamily = MonoFontFamily,
                                                     fontSize = 11.5.sp,
                                                     color = MaterialTheme.colorScheme.onSurface
                                                 ),
-                                                maxLines = 1,
+                                                maxLines = 2,
                                                 overflow = TextOverflow.Ellipsis,
                                                 modifier = Modifier
                                                     .fillMaxWidth()
                                                     .background(syntaxColors.overlapHighlightBg, RoundedCornerShape(4.dp))
                                                     .padding(horizontal = 6.dp, vertical = 3.dp)
                                             )
+                                            if (issue.causeSpans.isNotEmpty()) {
+                                                val causeSummary = issue.causeSpans.joinToString(" · ") { it.snippet }
+                                                Text(
+                                                    text = stringResource(R.string.overlap_culprit_prefix, causeSummary),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = syntaxColors.overlapGutterAccent,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -631,7 +662,7 @@ private fun CommandChip(
 private class DslSyntaxTransformation(
     private val colors: SyntaxColors,
     private val errorLines: Set<Int>,
-    private val overlapLines: Set<Int>
+    private val overlapsByLine: Map<Int, OverlapIssue>
 ) : VisualTransformation {
 
     private val directiveRegex = Regex("@(?:canvas|fps|theme|hand|font|version|scene)\\b")
@@ -651,7 +682,7 @@ private class DslSyntaxTransformation(
             var lineStart = 0
             lines.forEachIndexed { idx, line ->
                 val lineNum = idx + 1
-                if (lineNum in overlapLines && line.isNotBlank()) {
+                if (overlapsByLine.containsKey(lineNum) && line.isNotBlank()) {
                     addStyle(
                         SpanStyle(background = colors.overlapHighlightBg),
                         lineStart,
@@ -685,6 +716,24 @@ private class DslSyntaxTransformation(
                 val lineNum = idx + 1
                 commentRegex.find(line)?.let { m ->
                     addStyle(SpanStyle(color = colors.comment), offset + m.range.first, offset + m.range.last + 1)
+                }
+                val overlapIssue = overlapsByLine[lineNum]
+                if (overlapIssue != null && line.isNotBlank()) {
+                    overlapIssue.causeSpans.forEach { cs ->
+                        val s = (offset + cs.lineOffsetStart).coerceIn(offset, offset + line.length)
+                        val e = (offset + cs.lineOffsetEnd).coerceIn(s, offset + line.length)
+                        if (e > s) {
+                            addStyle(
+                                SpanStyle(
+                                    background = colors.overlapCauseBg,
+                                    fontWeight = FontWeight.Bold,
+                                    textDecoration = TextDecoration.Underline
+                                ),
+                                s,
+                                e
+                            )
+                        }
+                    }
                 }
                 if (lineNum in errorLines && line.isNotBlank()) {
                     addStyle(

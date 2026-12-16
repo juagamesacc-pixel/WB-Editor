@@ -475,6 +475,15 @@ data class SfxEvent(
     val gain: Float = 0.75f
 )
 
+data class OverlapCauseSpan(
+    val startCol: Int,
+    val endCol: Int,
+    val lineOffsetStart: Int,
+    val lineOffsetEnd: Int,
+    val snippet: String,
+    val reason: String
+)
+
 data class OverlapIssue(
     val line: Int,
     val sceneId: String,
@@ -484,7 +493,8 @@ data class OverlapIssue(
     val sourceSpan: SourceSpan,
     val lineCode: String,
     val overlappingWithLines: List<Int>,
-    val summary: String
+    val summary: String,
+    val causeSpans: List<OverlapCauseSpan> = emptyList()
 )
 
 data class CompiledTimeline(

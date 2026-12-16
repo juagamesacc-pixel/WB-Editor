@@ -270,7 +270,7 @@ class McpToolRegistry(private val backend: McpBackend) {
             ?: return jsonRpcError(id, -32600, "Invalid Request: missing 'method'")
         val params = req.objVal("params") ?: emptyMap()
 
-        if (method == "notifications/initialized" || method == "notifications/cancelled") {
+        if (method.startsWith("notifications/")) {
             return if (id != null) jsonRpcResult(id, emptyMap<String, Any?>()) else null
         }
 
@@ -363,6 +363,9 @@ class McpToolRegistry(private val backend: McpBackend) {
 
     private suspend fun dispatchTool(name: String, args: Map<String, Any?>): Map<String, Any?> {
         return when (name) {
+            "search" -> handleSearch(args.rawStr("query").orEmpty())
+            "fetch" -> handleFetch(args.str("id") ?: return toolError("Missing 'id'"))
+
             "get_dsl_spec" -> textToolResult(
                 McpJson.obj(
                     "spec" to LlmPromptSpec.buildCompactSpec(BundledIconCatalog.iconNames, emptyList()),
@@ -838,6 +841,184 @@ class McpToolRegistry(private val backend: McpBackend) {
         }
     }
 
+    private suspend fun handleSearch(rawQuery: String): Map<String, Any?> {
+        val q = rawQuery.trim()
+        val baseUrl = McpStateBus.state.value.tunnelPublicUrl?.trimEnd('/') ?: "https://scribeforge.local"
+        val results = mutableListOf<Map<String, Any?>>()
+
+        val projects = backend.listProjects()
+        for (p in projects) {
+            if (q.isEmpty() || q == "*" || p.title.contains(q, true) || p.id.contains(q, true) || p.scriptContent.contains(q, true)) {
+                results.add(
+                    McpJson.obj(
+                        "id" to "project:${p.id}",
+                        "title" to "${p.title} (ScribeForge Project)",
+                        "url" to "$baseUrl/projects/${p.id}"
+                    )
+                )
+            }
+        }
+
+        for (t in LlmPromptSpec.starterTemplates) {
+            if (q.isEmpty() || q == "*" || t.title.contains(q, true) || t.subtitle.contains(q, true) || t.id.contains(q, true) || t.script.contains(q, true)) {
+                results.add(
+                    McpJson.obj(
+                        "id" to "template:${t.id}",
+                        "title" to "${t.title} (Starter Template)",
+                        "url" to "$baseUrl/templates/${t.id}"
+                    )
+                )
+            }
+        }
+
+        if (q.isEmpty() || q == "*" ||
+            listOf("dsl", "spec", "syntax", "script", "chart", "scene", "override", "animation", "scribeforge").any { q.contains(it, true) || it.contains(q, true) }
+        ) {
+            results.add(
+                McpJson.obj(
+                    "id" to "doc:dsl-spec",
+                    "title" to "ScribeForge .sf DSL Specification",
+                    "url" to "$baseUrl/docs/dsl-spec"
+                )
+            )
+            results.add(
+                McpJson.obj(
+                    "id" to "doc:default-overrides",
+                    "title" to "ScribeForge Global Default Overrides",
+                    "url" to "$baseUrl/docs/default-overrides"
+                )
+            )
+        }
+
+        if (q.isNotEmpty() && q != "*") {
+            BundledIconCatalog.icons
+                .filter { it.name.contains(q, true) || it.category.contains(q, true) }
+                .take(10)
+                .forEach { icon ->
+                    results.add(
+                        McpJson.obj(
+                            "id" to "icon:${icon.name}",
+                            "title" to "Icon: ${icon.name} (${icon.category})",
+                            "url" to "$baseUrl/icons/${icon.name}"
+                        )
+                    )
+                }
+        }
+
+        if (results.isEmpty()) {
+            results.add(
+                McpJson.obj(
+                    "id" to "doc:dsl-spec",
+                    "title" to "ScribeForge .sf DSL Specification",
+                    "url" to "$baseUrl/docs/dsl-spec"
+                )
+            )
+            projects.take(5).forEach { p ->
+                results.add(
+                    McpJson.obj(
+                        "id" to "project:${p.id}",
+                        "title" to "${p.title} (ScribeForge Project)",
+                        "url" to "$baseUrl/projects/${p.id}"
+                    )
+                )
+            }
+        }
+
+        return textToolResult(McpJson.obj("results" to results.take(20)))
+    }
+
+    private suspend fun handleFetch(rawId: String): Map<String, Any?> {
+        val baseUrl = McpStateBus.state.value.tunnelPublicUrl?.trimEnd('/') ?: "https://scribeforge.local"
+        val cleanId = rawId.trim()
+        val normalized = when {
+            cleanId.contains("/projects/") -> "project:" + cleanId.substringAfter("/projects/").substringBefore('?')
+            cleanId.contains("/templates/") -> "template:" + cleanId.substringAfter("/templates/").substringBefore('?')
+            cleanId.contains("/docs/") -> "doc:" + cleanId.substringAfter("/docs/").substringBefore('?')
+            cleanId.contains("/icons/") -> "icon:" + cleanId.substringAfter("/icons/").substringBefore('?')
+            else -> cleanId
+        }
+
+        when {
+            normalized == "doc:dsl-spec" -> {
+                val spec = LlmPromptSpec.buildCompactSpec(BundledIconCatalog.iconNames, emptyList())
+                return textToolResult(
+                    McpJson.obj(
+                        "id" to "doc:dsl-spec",
+                        "title" to "ScribeForge .sf DSL Specification",
+                        "text" to spec,
+                        "url" to "$baseUrl/docs/dsl-spec",
+                        "metadata" to McpJson.obj("type" to "documentation", "iconCount" to BundledIconCatalog.icons.size)
+                    )
+                )
+            }
+            normalized == "doc:default-overrides" -> {
+                val snap = backend.getDefaultOverrides() ?: run {
+                    val raw = backend.getDefaultOverrideSource() ?: com.example.dsl.OverrideScriptHelper.DEFAULT_SETTINGS_SCRIPT
+                    OverrideSettingsSnapshot(raw, com.example.dsl.OverrideScriptHelper.parseOverrideOnly(raw))
+                }
+                return textToolResult(
+                    McpJson.obj(
+                        "id" to "doc:default-overrides",
+                        "title" to "ScribeForge Global Default Overrides",
+                        "text" to snap.script,
+                        "url" to "$baseUrl/docs/default-overrides",
+                        "metadata" to McpJson.obj("badges" to snap.parseResult.summaryBadges)
+                    )
+                )
+            }
+            normalized.startsWith("template:") -> {
+                val tid = normalized.removePrefix("template:")
+                val tpl = LlmPromptSpec.starterTemplates.firstOrNull { it.id == tid }
+                    ?: return toolError("Template '$tid' not found")
+                return textToolResult(
+                    McpJson.obj(
+                        "id" to "template:${tpl.id}",
+                        "title" to "${tpl.title} (Starter Template)",
+                        "text" to "${tpl.subtitle}\nAspect Ratio: ${tpl.aspectRatio}\n\n${tpl.script}",
+                        "url" to "$baseUrl/templates/${tpl.id}",
+                        "metadata" to McpJson.obj("aspectRatio" to tpl.aspectRatio, "templateId" to tpl.id)
+                    )
+                )
+            }
+            normalized.startsWith("icon:") -> {
+                val iconName = normalized.removePrefix("icon:")
+                val icon = BundledIconCatalog.icons.firstOrNull { it.name.equals(iconName, ignoreCase = true) }
+                    ?: return toolError("Icon '$iconName' not found")
+                return textToolResult(
+                    McpJson.obj(
+                        "id" to "icon:${icon.name}",
+                        "title" to "Icon: ${icon.name} (${icon.category})",
+                        "text" to "Bundled vector icon '${icon.name}' in category '${icon.category}'.\nDSL usage:\ndraw icon:${icon.name} at (960, 540) scale:1.2 label \"${icon.name}\"",
+                        "url" to "$baseUrl/icons/${icon.name}",
+                        "metadata" to McpJson.obj("category" to icon.category, "name" to icon.name)
+                    )
+                )
+            }
+            else -> {
+                val pid = normalized.removePrefix("project:")
+                val project = backend.getProject(pid)
+                    ?: return toolError("Document '$cleanId' not found")
+                val compiled = compileScript(project.scriptContent)
+                return textToolResult(
+                    McpJson.obj(
+                        "id" to "project:${project.id}",
+                        "title" to project.title,
+                        "text" to project.scriptContent,
+                        "url" to "$baseUrl/projects/${project.id}",
+                        "metadata" to McpJson.obj(
+                            "projectId" to project.id,
+                            "aspectRatio" to project.aspectRatio,
+                            "fps" to project.fps,
+                            "sceneCount" to compiled.scenes.size,
+                            "totalDurationMs" to compiled.totalDurationNs / 1_000_000L,
+                            "overlapCount" to compiled.overlaps.size
+                        )
+                    )
+                )
+            }
+        }
+    }
+
     private fun textToolResult(payload: Any): Map<String, Any?> = McpJson.obj(
         "content" to listOf(
             McpJson.obj("type" to "text", "text" to McpJson.stringify(payload))
@@ -990,6 +1171,12 @@ class McpToolRegistry(private val backend: McpBackend) {
     )
 
     private fun toolDefinitions(): List<Map<String, Any?>> = listOf(
+        toolDef("search", "Search ScribeForge projects, starter templates, bundled icons, and .sf DSL documentation.", mapOf(
+            "query" to prop("string", "Search query string")
+        ), listOf("query"), readOnly = true, idempotent = true),
+        toolDef("fetch", "Fetch the full script, documentation, or asset details for a result ID returned by search.", mapOf(
+            "id" to prop("string", "Document ID from search results (e.g. project:<id>, template:<id>, doc:dsl-spec, icon:<name>)")
+        ), listOf("id"), readOnly = true, idempotent = true),
         toolDef("get_dsl_spec", "Get the compact ScribeForge .sf script specification, themes, fonts, charts, SFX, transitions, and current global overrides.", emptyMap(), readOnly = true, idempotent = true),
         toolDef("get_default_overrides", "Get the global default 'override' rules script, parsed summaryBadges, and diagnostics applied across all projects.", emptyMap(), readOnly = true, idempotent = true),
         toolDef("set_default_overrides", "Update and persist the global default 'override' rules applied across all projects (or pass reset:true to restore defaults).", mapOf(

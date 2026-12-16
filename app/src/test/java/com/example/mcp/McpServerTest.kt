@@ -421,10 +421,12 @@ class McpServerTest {
 
         val tools = result!!.listVal("tools")
         assertNotNull(tools)
-        assertEquals(29, tools!!.size)
+        assertEquals(31, tools!!.size)
 
         @Suppress("UNCHECKED_CAST")
         val toolNames = tools.mapNotNull { (it as? Map<String, Any?>)?.str("name") }
+        assertTrue(toolNames.contains("search"))
+        assertTrue(toolNames.contains("fetch"))
         assertTrue(toolNames.contains("get_dsl_spec"))
         assertTrue(toolNames.contains("get_default_overrides"))
         assertTrue(toolNames.contains("set_default_overrides"))
@@ -440,10 +442,81 @@ class McpServerTest {
 
         @Suppress("UNCHECKED_CAST")
         val toolsByName = tools.mapNotNull { it as? Map<String, Any?> }.associateBy { it.str("name").orEmpty() }
+        assertEquals(true, toolsByName["search"]?.objVal("annotations")?.get("readOnlyHint"))
+        assertEquals(true, toolsByName["fetch"]?.objVal("annotations")?.get("readOnlyHint"))
         assertEquals(true, toolsByName["get_dsl_spec"]?.objVal("annotations")?.get("readOnlyHint"))
         assertEquals(false, toolsByName["get_dsl_spec"]?.objVal("annotations")?.get("destructiveHint"))
         assertEquals(true, toolsByName["delete_project"]?.objVal("annotations")?.get("destructiveHint"))
         assertEquals(false, toolsByName["delete_project"]?.objVal("annotations")?.get("readOnlyHint"))
+    }
+
+    @Test
+    fun `McpToolRegistry search and fetch return OpenAI connector compatible results`() = runBlocking {
+        val registry = createTestRegistry()
+
+        // Search across seeded project and DSL docs
+        val searchReq = McpJson.stringify(
+            McpJson.obj(
+                "jsonrpc" to "2.0",
+                "id" to 101L,
+                "method" to "tools/call",
+                "params" to McpJson.obj(
+                    "name" to "search",
+                    "arguments" to McpJson.obj("query" to "Demo")
+                )
+            )
+        )
+        val searchPayload = extractToolPayload(registry.handleJsonRpc(searchReq)!!)
+        val results = searchPayload.listVal("results")
+        assertNotNull(results)
+        assertTrue("Expected search results", results!!.isNotEmpty())
+        @Suppress("UNCHECKED_CAST")
+        val firstResult = results.first() as Map<String, Any?>
+        assertNotNull(firstResult.str("id"))
+        assertNotNull(firstResult.str("title"))
+        assertTrue(firstResult.str("url")?.startsWith("https://") == true)
+
+        // Fetch the project returned by search
+        val fetchProjReq = McpJson.stringify(
+            McpJson.obj(
+                "jsonrpc" to "2.0",
+                "id" to 102L,
+                "method" to "tools/call",
+                "params" to McpJson.obj(
+                    "name" to "fetch",
+                    "arguments" to McpJson.obj("id" to firstResult.str("id"))
+                )
+            )
+        )
+        val fetchedProj = extractToolPayload(registry.handleJsonRpc(fetchProjReq)!!)
+        assertEquals(firstResult.str("id"), fetchedProj.str("id"))
+        assertTrue(fetchedProj.str("text")?.contains("@scene") == true)
+        assertTrue(fetchedProj.str("url")?.startsWith("https://") == true)
+        assertNotNull(fetchedProj.objVal("metadata"))
+
+        // Fetch DSL spec doc
+        val fetchDocReq = McpJson.stringify(
+            McpJson.obj(
+                "jsonrpc" to "2.0",
+                "id" to 103L,
+                "method" to "tools/call",
+                "params" to McpJson.obj(
+                    "name" to "fetch",
+                    "arguments" to McpJson.obj("id" to "doc:dsl-spec")
+                )
+            )
+        )
+        val fetchedDoc = extractToolPayload(registry.handleJsonRpc(fetchDocReq)!!)
+        assertEquals("doc:dsl-spec", fetchedDoc.str("id"))
+        assertTrue(fetchedDoc.str("text")?.contains("@scene") == true)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun extractToolPayload(rawRpc: String): Map<String, Any?> {
+        val resp = McpJson.parseObject(rawRpc)!!
+        val content = resp.objVal("result")!!.listVal("content")!!
+        val text = (content.first() as Map<String, Any?>).str("text")!!
+        return McpJson.parseObject(text)!!
     }
 
     @Test

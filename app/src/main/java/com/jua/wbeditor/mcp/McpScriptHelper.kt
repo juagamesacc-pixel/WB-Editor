@@ -1,0 +1,871 @@
+package com.jua.wbeditor.mcp
+
+import com.jua.wbeditor.dsl.DslCompiler
+import com.jua.wbeditor.dsl.OpPayload
+import com.jua.wbeditor.dsl.TimelineOp
+import java.util.Locale
+import kotlin.math.roundToInt
+
+data class ParsedSceneBlock(
+    val index: Int,
+    val id: String,
+    val headerLine: String,
+    val bodyLines: List<String>
+)
+
+data class SplitScript(
+    val headerLines: List<String>,
+    val scenes: List<ParsedSceneBlock>,
+    val footerLines: List<String> = emptyList()
+)
+
+/**
+ * Pure-Kotlin deterministic DSL editor helpers used by MCP tools to safely create, edit,
+ * reorder, and patch ScribeForge scripts without breaking formatting or timing.
+ */
+object McpScriptHelper {
+
+    private val sceneHeaderRegex = Regex("^\\s*@scene\\s+([A-Za-z0-9_.-]+)(.*)$")
+
+    fun buildDefaultScript(
+        aspectRatio: String = "16:9",
+        fps: Int = 30,
+        theme: String = "whiteboard_modern",
+        hand: String = "marker",
+        font: String = "sans",
+        sceneId: String = "intro",
+        bg: String? = null
+    ): String {
+        val (w, h) = when (aspectRatio.trim()) {
+            "9:16" -> 1080 to 1920
+            "1:1" -> 1080 to 1080
+            "4:5" -> 1080 to 1350
+            else -> 1920 to 1080
+        }
+        val defaultBg = bg?.takeIf { it.isNotBlank() } ?: when (theme.lowercase(Locale.US)) {
+            "dark_slate", "blueprint" -> "#0F172A"
+            "warm_paper" -> "#FBF7EE"
+            else -> "#FAFAFA"
+        }
+        val cleanId = sanitizeId(sceneId, "intro")
+        return """
+            @canvas ${w}x${h}
+            @fps ${fps.coerceIn(15, 60)}
+            @theme $theme
+            @hand $hand
+            @font $font
+
+            @scene $cleanId | bg:$defaultBg
+              wait 0.5s
+        """.trimIndent()
+    }
+
+    fun splitScenes(script: String): SplitScript {
+        val lines = script.replace("\r\n", "\n").split('\n')
+        val header = mutableListOf<String>()
+        val scenes = mutableListOf<ParsedSceneBlock>()
+        val footer = mutableListOf<String>()
+        var currentId: String? = null
+        var currentHeader: String? = null
+        var currentBody = mutableListOf<String>()
+
+        fun flush() {
+            val id = currentId ?: return
+            val hdr = currentHeader ?: return
+            while (currentBody.isNotEmpty() && currentBody.last().isBlank()) {
+                currentBody.removeAt(currentBody.lastIndex)
+            }
+            scenes.add(ParsedSceneBlock(scenes.size, id, hdr, currentBody.toList()))
+        }
+
+        for (line in lines) {
+            val match = sceneHeaderRegex.matchEntire(line)
+            if (match != null) {
+                flush()
+                currentId = match.groupValues[1]
+                currentHeader = line.trim()
+                currentBody = mutableListOf()
+            } else if (currentId == null) {
+                header.add(line)
+            } else {
+                currentBody.add(line)
+            }
+        }
+        flush()
+        while (header.isNotEmpty() && header.last().isBlank()) {
+            header.removeAt(header.lastIndex)
+        }
+
+        if (scenes.isNotEmpty()) {
+            val last = scenes.last()
+            val overrideIdx = last.bodyLines.indexOfFirst { line ->
+                val trimmed = line.trim()
+                trimmed.startsWith("override", ignoreCase = true) ||
+                    trimmed.startsWith("@override", ignoreCase = true)
+            }
+            if (overrideIdx >= 0) {
+                val keptBody = last.bodyLines.subList(0, overrideIdx).toMutableList()
+                while (keptBody.isNotEmpty() && keptBody.last().isBlank()) {
+                    keptBody.removeAt(keptBody.lastIndex)
+                }
+                val rawFooter = last.bodyLines.subList(overrideIdx, last.bodyLines.size)
+                footer.addAll(rawFooter.map { it.trimStart() })
+                scenes[scenes.lastIndex] = last.copy(bodyLines = keptBody)
+            }
+        }
+
+        return SplitScript(header, scenes, footer)
+    }
+
+    fun reassemble(split: SplitScript): String {
+        val out = mutableListOf<String>()
+        out.addAll(split.headerLines)
+        for (scene in split.scenes) {
+            if (out.isNotEmpty() && out.last().isNotBlank()) out.add("")
+            out.add(scene.headerLine)
+            out.addAll(scene.bodyLines)
+        }
+        if (split.footerLines.isNotEmpty()) {
+            if (out.isNotEmpty() && out.last().isNotBlank()) out.add("")
+            out.addAll(split.footerLines)
+        }
+        return out.joinToString("\n").trimEnd() + "\n"
+    }
+
+    fun updateSettings(
+        script: String,
+        width: Int? = null,
+        height: Int? = null,
+        fps: Int? = null,
+        theme: String? = null,
+        hand: String? = null,
+        font: String? = null
+    ): String {
+        var result = script.replace("\r\n", "\n")
+        if (width != null && height != null) {
+            result = upsertHeaderDirective(result, "canvas", "${width.coerceIn(320, 3840)}x${height.coerceIn(320, 3840)}")
+        }
+        if (fps != null) {
+            result = upsertHeaderDirective(result, "fps", fps.coerceIn(15, 60).toString())
+        }
+        if (!theme.isNullOrBlank()) {
+            result = upsertHeaderDirective(result, "theme", theme.trim())
+        }
+        if (!hand.isNullOrBlank()) {
+            result = upsertHeaderDirective(result, "hand", hand.trim())
+        }
+        if (!font.isNullOrBlank()) {
+            result = upsertHeaderDirective(result, "font", font.trim())
+        }
+        return result
+    }
+
+    private fun upsertHeaderDirective(script: String, name: String, value: String): String {
+        val regex = Regex("^\\s*@${Regex.escape(name)}\\s+\\S+.*$", RegexOption.MULTILINE)
+        val replacement = "@$name $value"
+        if (regex.containsMatchIn(script)) {
+            return regex.replaceFirst(script, replacement)
+        }
+        val firstSceneIdx = Regex("^\\s*@scene\\b", RegexOption.MULTILINE).find(script)?.range?.first
+        return if (firstSceneIdx != null && firstSceneIdx > 0) {
+            script.substring(0, firstSceneIdx).trimEnd() + "\n$replacement\n\n" + script.substring(firstSceneIdx)
+        } else {
+            "$replacement\n$script"
+        }
+    }
+
+    fun addScene(
+        script: String,
+        sceneId: String,
+        bg: String? = null,
+        music: String? = null,
+        statements: List<String> = emptyList(),
+        transition: String? = null,
+        insertAtIndex: Int? = null
+    ): String {
+        val split = splitScenes(script)
+        val cleanId = sanitizeId(sceneId, "scene_${split.scenes.size + 1}")
+        val hdrParts = mutableListOf("@scene $cleanId")
+        if (!bg.isNullOrBlank()) hdrParts.add("bg:${bg.trim()}")
+        if (!music.isNullOrBlank()) hdrParts.add("music:\"${escapeQuotes(music.trim())}\"")
+        val headerLine = hdrParts.joinToString(" | ")
+
+        val body = mutableListOf<String>()
+        for (raw in statements) {
+            for (subLine in raw.lines()) {
+                val trimmed = subLine.trim()
+                if (trimmed.isNotEmpty()) body.add("  $trimmed")
+            }
+        }
+        if (!transition.isNullOrBlank()) {
+            val t = transition.trim()
+            body.add(if (t.startsWith("transition")) "  $t" else "  transition $t in 0.5s")
+        }
+        if (body.isEmpty()) {
+            body.add("  wait 0.6s")
+        }
+
+        val list = split.scenes.toMutableList()
+        val targetIdx = insertAtIndex?.coerceIn(0, list.size) ?: list.size
+        list.add(targetIdx, ParsedSceneBlock(targetIdx, cleanId, headerLine, body))
+        return reassemble(split.copy(scenes = list))
+    }
+
+    fun updateScene(
+        script: String,
+        sceneSelector: String,
+        newBg: String? = null,
+        newMusic: String? = null,
+        replaceStatements: List<String>? = null,
+        deleteScene: Boolean = false
+    ): Result<String> {
+        val split = splitScenes(script)
+        val idx = resolveSceneIndex(split.scenes, sceneSelector)
+            ?: return Result.failure(IllegalArgumentException("Scene '$sceneSelector' not found"))
+        val mutable = split.scenes.toMutableList()
+        if (deleteScene) {
+            if (mutable.size <= 1) {
+                return Result.failure(IllegalArgumentException("Cannot delete the only remaining scene"))
+            }
+            mutable.removeAt(idx)
+            return Result.success(reassemble(split.copy(scenes = mutable)))
+        }
+        val target = mutable[idx]
+        var hdr = target.headerLine
+        if (newBg != null) {
+            hdr = upsertSceneProp(hdr, "bg", newBg.trim())
+        }
+        if (newMusic != null) {
+            hdr = if (newMusic.isBlank() || newMusic.equals("none", ignoreCase = true)) {
+                hdr.replace(Regex("\\s*\\|\\s*music:\"[^\"]*\""), "")
+            } else {
+                upsertSceneProp(hdr, "music", "\"${escapeQuotes(newMusic.trim())}\"")
+            }
+        }
+        val newBody = if (replaceStatements != null) {
+            val formatted = replaceStatements.flatMap { it.lines() }
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .map { "  $it" }
+            formatted.ifEmpty { listOf("  wait 0.5s") }
+        } else {
+            target.bodyLines
+        }
+        mutable[idx] = target.copy(headerLine = hdr, bodyLines = newBody)
+        return Result.success(reassemble(split.copy(scenes = mutable)))
+    }
+
+    fun reorderScenes(script: String, orderedIds: List<String>): Result<String> {
+        val split = splitScenes(script)
+        if (split.scenes.isEmpty()) return Result.failure(IllegalArgumentException("Script has no scenes"))
+        val byId = split.scenes.associateBy { it.id.lowercase(Locale.US) }
+        val reordered = mutableListOf<ParsedSceneBlock>()
+        val used = mutableSetOf<String>()
+        for (rawId in orderedIds) {
+            val key = rawId.trim().lowercase(Locale.US)
+            val match = byId[key] ?: return Result.failure(IllegalArgumentException("Unknown scene id '$rawId'"))
+            if (used.add(key)) reordered.add(match)
+        }
+        for (s in split.scenes) {
+            val key = s.id.lowercase(Locale.US)
+            if (used.add(key)) reordered.add(s)
+        }
+        return Result.success(reassemble(split.copy(scenes = reordered)))
+    }
+
+    fun appendStatementToScene(
+        script: String,
+        sceneSelector: String?,
+        statementDsl: String,
+        beforeTransition: Boolean = true
+    ): Result<String> {
+        val split = splitScenes(script)
+        if (split.scenes.isEmpty()) {
+            return Result.success(
+                addScene(script, sceneId = sceneSelector ?: "scene_1", statements = listOf(statementDsl))
+            )
+        }
+        val idx = if (sceneSelector.isNullOrBlank()) {
+            split.scenes.lastIndex
+        } else {
+            resolveSceneIndex(split.scenes, sceneSelector)
+                ?: return Result.failure(IllegalArgumentException("Scene '$sceneSelector' not found"))
+        }
+        val mutable = split.scenes.toMutableList()
+        val scene = mutable[idx]
+        val body = scene.bodyLines.toMutableList()
+        val insertPos = if (beforeTransition) {
+            body.indexOfFirst { it.trimStart().startsWith("transition ", ignoreCase = true) }
+                .let { if (it >= 0) it else body.size }
+        } else {
+            body.size
+        }
+        val linesToInsert = statementDsl.lines().map { "  ${it.trim()}" }.filter { it.isNotBlank() }
+        body.addAll(insertPos, linesToInsert)
+        mutable[idx] = scene.copy(bodyLines = body)
+        return Result.success(reassemble(split.copy(scenes = mutable)))
+    }
+
+    fun buildElementStatement(args: Map<String, Any?>): Result<String> {
+        val kind = (args.str("kind") ?: args.str("type") ?: "").lowercase(Locale.US)
+        if (kind.isEmpty()) return Result.failure(IllegalArgumentException("Missing required 'kind'"))
+
+        val idPrefix = args.str("id")?.let { "#id:${sanitizeId(it, "el")} " } ?: ""
+        val timing = args.str("timing")?.let { "${it.trim()} " } ?: ""
+        val dur = args.floatVal("durationSec")?.let {
+            String.format(Locale.US, "%.2fs", it.coerceIn(0.15f, 20f))
+        }
+        val pos = run {
+            val x = args.floatVal("x")
+            val y = args.floatVal("y")
+            if (x != null && y != null) "at (${x.toInt()}, ${y.toInt()})" else null
+        }
+
+        val props = mutableListOf<String>()
+        args.str("color")?.let { props.add("color:${ensureHashColor(it)}") }
+        args.str("accent")?.let { props.add("accent:${ensureHashColor(it)}") }
+        args.str("bg")?.let { props.add("bg:${ensureHashColor(it)}") }
+        args.str("hand")?.let { props.add("hand:${it.trim()}") }
+        args.str("sfx")?.let { props.add("sfx:${it.trim()}") }
+        args.str("ease")?.let { props.add("ease:${it.trim()}") }
+        args.floatVal("scale")?.let { props.add("scale:${String.format(Locale.US, "%.2f", it)}") }
+
+        val line = when (kind) {
+            "text" -> {
+                val content = args.rawStr("text") ?: args.rawStr("content")
+                    ?: return Result.failure(IllegalArgumentException("'text' requires 'text' or 'content'"))
+                val sb = StringBuilder("$timing${idPrefix}text \"${escapeQuotes(content)}\"")
+                pos?.let { sb.append(" $it") }
+                args.intVal("size")?.let { sb.append(" size:${it.coerceIn(18, 180)}") }
+                args.intVal("width")?.let { sb.append(" width:${it.coerceIn(120, 3600)}") }
+                args.str("style")?.let { sb.append(" style:${it.trim()}") }
+                args.str("align")?.let { sb.append(" align:${it.trim()}") }
+                props.forEach { sb.append(" $it") }
+                sb.append(" in ${dur ?: "0.8s"}")
+                sb.toString()
+            }
+            "draw_icon", "icon" -> {
+                val icon = args.str("icon") ?: args.str("asset") ?: "sparkles"
+                val label = args.rawStr("label")?.takeIf { it.isNotBlank() }?.let { " \"${escapeQuotes(it)}\"" } ?: ""
+                val sb = StringBuilder("$timing${idPrefix}draw icon:$icon$label")
+                pos?.let { sb.append(" $it") }
+                args.str("outline")?.let { sb.append(" outline:$it") }
+                args.floatVal("stroke")?.let { sb.append(" stroke:$it") }
+                props.forEach { sb.append(" $it") }
+                sb.append(" in ${dur ?: "1.1s"}")
+                sb.toString()
+            }
+            "draw_svg", "svg" -> {
+                val path = args.str("svg") ?: args.str("path") ?: args.str("asset")
+                    ?: return Result.failure(IllegalArgumentException("'draw_svg' requires 'svg' or 'path'"))
+                val label = args.rawStr("label")?.takeIf { it.isNotBlank() }?.let { " \"${escapeQuotes(it)}\"" } ?: ""
+                val sb = StringBuilder("$timing${idPrefix}draw svg:\"${escapeQuotes(path)}\"$label")
+                pos?.let { sb.append(" $it") }
+                args.str("outline")?.let { sb.append(" outline:$it") }
+                props.forEach { sb.append(" $it") }
+                sb.append(" in ${dur ?: "1.2s"}")
+                sb.toString()
+            }
+            "draw_image", "image", "img" -> {
+                val path = args.str("image") ?: args.str("path") ?: args.str("asset")
+                    ?: return Result.failure(IllegalArgumentException("'draw_image' requires 'image' or 'path'"))
+                val label = args.rawStr("label")?.takeIf { it.isNotBlank() }?.let { " \"${escapeQuotes(it)}\"" } ?: ""
+                val sb = StringBuilder("$timing${idPrefix}draw img:\"${escapeQuotes(path)}\"$label")
+                pos?.let { sb.append(" $it") }
+                args.floatVal("radius")?.let { sb.append(" radius:${it.toInt()}") }
+                props.forEach { sb.append(" $it") }
+                sb.append(" in ${dur ?: "1.0s"}")
+                sb.toString()
+            }
+            "draw_shape", "shape" -> {
+                val shape = args.str("shape") ?: args.str("asset") ?: "box"
+                val label = args.rawStr("label")?.takeIf { it.isNotBlank() }?.let { " \"${escapeQuotes(it)}\"" } ?: ""
+                val sb = StringBuilder("$timing${idPrefix}draw shape:$shape$label")
+                pos?.let { sb.append(" $it") }
+                props.forEach { sb.append(" $it") }
+                sb.append(" in ${dur ?: "0.9s"}")
+                sb.toString()
+            }
+            "chart" -> {
+                val chartKind = (args.str("chartKind") ?: args.str("chartType") ?: "bar").lowercase(Locale.US)
+                val entriesText = formatChartEntries(args) ?: "A:25, B:55, C:85"
+                val sb = StringBuilder("$timing${idPrefix}chart $chartKind [$entriesText]")
+                args.rawStr("title")?.takeIf { it.isNotBlank() }?.let { sb.append(" title:\"${escapeQuotes(it)}\"") }
+                pos?.let { sb.append(" $it") }
+                val w = args.intVal("width")
+                val h = args.intVal("height")
+                if (w != null && h != null) sb.append(" size:(${w.coerceIn(220, 1800)}, ${h.coerceIn(180, 1600)})")
+                props.forEach { sb.append(" $it") }
+                sb.append(" in ${dur ?: "1.4s"}")
+                sb.toString()
+            }
+            "counter" -> {
+                val from = args.floatVal("from") ?: 0f
+                val to = args.floatVal("to") ?: 100f
+                val label = args.rawStr("label")?.takeIf { it.isNotBlank() }?.let { " \"${escapeQuotes(it)}\"" } ?: ""
+                val sb = StringBuilder("$timing${idPrefix}counter $from to $to$label")
+                pos?.let { sb.append(" $it") }
+                args.rawStr("prefix")?.takeIf { it.isNotEmpty() }?.let { sb.append(" prefix:\"${escapeQuotes(it)}\"") }
+                args.rawStr("suffix")?.takeIf { it.isNotEmpty() }?.let { sb.append(" suffix:\"${escapeQuotes(it)}\"") }
+                args.intVal("decimals")?.let { sb.append(" decimals:${it.coerceIn(0, 4)}") }
+                args.intVal("size")?.let { sb.append(" size:${it.coerceIn(24, 240)}") }
+                props.forEach { sb.append(" $it") }
+                sb.append(" in ${dur ?: "1.2s"}")
+                sb.toString()
+            }
+            "callout" -> {
+                val text = args.rawStr("text") ?: args.rawStr("content")
+                    ?: return Result.failure(IllegalArgumentException("'callout' requires 'text'"))
+                val target = args.str("target")
+                    ?: return Result.failure(IllegalArgumentException("'callout' requires 'target' (e.g. 'hero' or 'bars.item[1]')"))
+                val sb = StringBuilder("$timing${idPrefix}callout \"${escapeQuotes(text)}\" to $target")
+                val ox = args.intVal("offsetX")
+                val oy = args.intVal("offsetY")
+                if (ox != null && oy != null) sb.append(" offset:($ox, $oy)")
+                props.forEach { sb.append(" $it") }
+                sb.append(" in ${dur ?: "0.6s"}")
+                sb.toString()
+            }
+            "connect" -> {
+                val fromT = args.str("fromTarget")
+                    ?: return Result.failure(IllegalArgumentException("'connect' requires 'fromTarget'"))
+                val toT = args.str("toTarget")
+                    ?: return Result.failure(IllegalArgumentException("'connect' requires 'toTarget'"))
+                val sb = StringBuilder("$timing${idPrefix}connect $fromT to $toT")
+                args.str("style")?.let { sb.append(" style:${it.trim()}") }
+                args.boolVal("dashed")?.let { sb.append(" dashed:$it") }
+                props.forEach { sb.append(" $it") }
+                sb.append(" in ${dur ?: "0.6s"}")
+                sb.toString()
+            }
+            "camera" -> {
+                val zoom = args.floatVal("zoom") ?: 1.25f
+                val sb = StringBuilder("${timing}camera zoom:${String.format(Locale.US, "%.2f", zoom.coerceIn(0.4f, 4.0f))}")
+                val target = args.str("target")
+                when {
+                    target != null -> sb.append(" to $target")
+                    args.floatVal("x") != null && args.floatVal("y") != null ->
+                        sb.append(" pan:(${args.floatVal("x")!!.toInt()}, ${args.floatVal("y")!!.toInt()})")
+                }
+                sb.append(" in ${dur ?: "0.8s"}")
+                args.str("ease")?.let { sb.append(" ease:${it.trim()}") }
+                sb.toString()
+            }
+            "erase" -> {
+                val target = args.str("target") ?: "all"
+                "${timing}erase $target in ${dur ?: "0.6s"}"
+            }
+            "sfx" -> {
+                val sound = args.str("sfx") ?: args.str("sound") ?: "chime"
+                "${timing}sfx $sound"
+            }
+            "wait" -> "wait ${dur ?: "0.5s"}"
+            "transition" -> {
+                val style = args.str("style") ?: args.str("transition") ?: "wipe_left"
+                val sfx = args.str("sfx")?.let { " sfx:$it" } ?: ""
+                "transition $style$sfx in ${dur ?: "0.5s"}"
+            }
+            else -> return Result.failure(IllegalArgumentException("Unsupported element kind '$kind'"))
+        }
+        return Result.success(line.trim())
+    }
+
+    fun updateElementById(
+        script: String,
+        op: TimelineOp,
+        args: Map<String, Any?>
+    ): String {
+        var current = script
+        fun recompile(s: String): TimelineOp =
+            DslCompiler.compile(s).ops.firstOrNull { it.opId == op.opId } ?: op
+
+        fun patchSpan(transform: (String) -> String) {
+            val freshOp = recompile(current)
+            val span = freshOp.sourceSpan
+            if (span.startOffset in 0..current.length && span.endOffset in span.startOffset..current.length) {
+                val line = current.substring(span.startOffset, span.endOffset)
+                val updated = transform(line)
+                if (updated != line) {
+                    current = current.substring(0, span.startOffset) + updated + current.substring(span.endOffset)
+                }
+            }
+        }
+
+        // 1. Timing prefix (e.g. "+0.3s", "@1.5s", "->", or "sequential"/"none" to clear)
+        args.str("timing")?.let { rawTiming ->
+            patchSpan { line ->
+                val stripped = line.replace(Regex("^(?:->|[+@]\\d+(?:\\.\\d+)?(?:ms|s))\\s*"), "")
+                val t = rawTiming.trim()
+                if (t.isEmpty() || t.equals("sequential", true) || t.equals("none", true)) {
+                    stripped
+                } else {
+                    "$t $stripped"
+                }
+            }
+        }
+
+        // 2. Position (x, y) — supports partial x or y, and maps camera to pan:(x, y)
+        val reqX = args.floatVal("x")
+        val reqY = args.floatVal("y")
+        if (reqX != null || reqY != null) {
+            val freshOp = recompile(current)
+            if (freshOp.payload is OpPayload.Camera) {
+                val nx = (reqX ?: freshOp.bounds.cx).roundToInt()
+                val ny = (reqY ?: freshOp.bounds.cy).roundToInt()
+                patchSpan { line ->
+                    val panRegex = Regex("\\bpan:\\([^)]*\\)", RegexOption.IGNORE_CASE)
+                    val targetRegex = Regex("\\bto\\s+[A-Za-z0-9_.-]+(?:\\.[A-Za-z0-9_.-]+(?:\\[\\d+\\])?)?", RegexOption.IGNORE_CASE)
+                    when {
+                        panRegex.containsMatchIn(line) -> panRegex.replaceFirst(line, "pan:($nx, $ny)")
+                        targetRegex.containsMatchIn(line) -> targetRegex.replaceFirst(line, "pan:($nx, $ny)")
+                        else -> insertBeforeInClause(line, "pan:($nx, $ny)")
+                    }
+                }
+            } else if (freshOp.payload !is OpPayload.Callout &&
+                freshOp.payload !is OpPayload.Connect &&
+                freshOp.payload !is OpPayload.Erase
+            ) {
+                val nx = reqX ?: freshOp.bounds.cx
+                val ny = reqY ?: freshOp.bounds.cy
+                current = DslCompiler.patchPositionInScript(current, freshOp, nx, ny)
+            }
+        }
+
+        // 3. Asset / structural updates
+        val currentPayload = recompile(current).payload
+        if (currentPayload is OpPayload.DrawSvg || currentPayload is OpPayload.DrawImage) {
+            val newAssetToken = when {
+                args.str("icon") != null -> "icon:${args.str("icon")!!.trim()}"
+                args.str("shape") != null -> "shape:${args.str("shape")!!.trim()}"
+                args.str("svg") != null -> "svg:\"${escapeQuotes(args.str("svg")!!.trim())}\""
+                args.str("image") != null -> "img:\"${escapeQuotes(args.str("image")!!.trim())}\""
+                else -> null
+            }
+            if (newAssetToken != null) {
+                patchSpan { line ->
+                    val regex = Regex("\\bdraw\\s+(?:icon|svg|shape|img|image|photo):(?:\"(?:[^\"\\\\]|\\\\.)*\"|\\S+)", RegexOption.IGNORE_CASE)
+                    regex.replaceFirst(line, Regex.escapeReplacement("draw $newAssetToken"))
+                }
+            }
+        }
+
+        if (currentPayload is OpPayload.Chart) {
+            (args.str("chartKind") ?: args.str("chartType"))?.let { ck ->
+                patchSpan { line ->
+                    Regex("\\bchart\\s+\\S+", RegexOption.IGNORE_CASE)
+                        .replaceFirst(line, Regex.escapeReplacement("chart ${ck.trim().lowercase(Locale.US)}"))
+                }
+            }
+            formatChartEntries(args)?.let { entriesText ->
+                patchSpan { line ->
+                    Regex("\\[[^\\]]*\\]")
+                        .replaceFirst(line, Regex.escapeReplacement("[$entriesText]"))
+                }
+            }
+        }
+
+        if (currentPayload is OpPayload.Counter) {
+            val newFrom = args.floatVal("from")
+            val newTo = args.floatVal("to")
+            if (newFrom != null || newTo != null) {
+                val f = newFrom ?: currentPayload.fromValue
+                val t = newTo ?: currentPayload.toValue
+                patchSpan { line ->
+                    val regex = Regex("\\bcounter\\s+[-+]?\\d+(?:\\.\\d+)?(?:\\s+to\\s+[-+]?\\d+(?:\\.\\d+)?)?", RegexOption.IGNORE_CASE)
+                    regex.replaceFirst(line, "counter ${fmtNum(f)} to ${fmtNum(t)}")
+                }
+            }
+        }
+
+        args.str("target")?.let { rawTarget ->
+            val t = rawTarget.trim()
+            if (t.isNotEmpty()) {
+                when (recompile(current).payload) {
+                    is OpPayload.Callout -> patchSpan { line ->
+                        Regex("\\bto\\s+[A-Za-z0-9_.-]+(?:\\.[A-Za-z0-9_.-]+(?:\\[\\d+\\])?)?", RegexOption.IGNORE_CASE)
+                            .replaceFirst(line, Regex.escapeReplacement("to $t"))
+                    }
+                    is OpPayload.Erase -> patchSpan { line ->
+                        Regex("\\berase\\s+(?:all|[A-Za-z0-9_.-]+(?:\\.[A-Za-z0-9_.-]+(?:\\[\\d+\\])?)?)", RegexOption.IGNORE_CASE)
+                            .replaceFirst(line, Regex.escapeReplacement("erase $t"))
+                    }
+                    is OpPayload.Camera -> patchSpan { line ->
+                        val targetRegex = Regex("\\bto\\s+[A-Za-z0-9_.-]+(?:\\.[A-Za-z0-9_.-]+(?:\\[\\d+\\])?)?", RegexOption.IGNORE_CASE)
+                        val panRegex = Regex("\\bpan:\\([^)]*\\)", RegexOption.IGNORE_CASE)
+                        when {
+                            targetRegex.containsMatchIn(line) -> targetRegex.replaceFirst(line, Regex.escapeReplacement("to $t"))
+                            panRegex.containsMatchIn(line) -> panRegex.replaceFirst(line, Regex.escapeReplacement("to $t"))
+                            else -> insertBeforeInClause(line, "to $t")
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+        }
+
+        val newFromT = args.str("fromTarget")
+        val newToT = args.str("toTarget")
+        if ((newFromT != null || newToT != null) && recompile(current).payload is OpPayload.Connect) {
+            patchSpan { line ->
+                val regex = Regex("\\bconnect\\s+(\\S+)\\s+to\\s+(\\S+)", RegexOption.IGNORE_CASE)
+                val match = regex.find(line)
+                if (match != null) {
+                    val f = newFromT?.trim()?.takeIf { it.isNotEmpty() } ?: match.groupValues[1]
+                    val t = newToT?.trim()?.takeIf { it.isNotEmpty() } ?: match.groupValues[2]
+                    regex.replaceFirst(line, Regex.escapeReplacement("connect $f to $t"))
+                } else {
+                    line
+                }
+            }
+        }
+
+        // 4. Text / caption / label update (safe across draw svg:"..." and counter prefix/suffix)
+        val newText = args.rawStr("text") ?: args.rawStr("content") ?: args.rawStr("label")
+        if (newText != null) {
+            val escapedQuoted = "\"${escapeQuotes(newText)}\""
+            when (recompile(current).payload) {
+                is OpPayload.Text -> patchSpan { line ->
+                    val r = Regex("(\\btext\\s+)\"(?:[^\"\\\\]|\\\\.)*\"", RegexOption.IGNORE_CASE)
+                    val m = r.find(line)
+                    if (m != null) {
+                        line.substring(0, m.range.first) + m.groupValues[1] + escapedQuoted + line.substring(m.range.last + 1)
+                    } else line
+                }
+                is OpPayload.Callout -> patchSpan { line ->
+                    val r = Regex("(\\bcallout\\s+)\"(?:[^\"\\\\]|\\\\.)*\"", RegexOption.IGNORE_CASE)
+                    val m = r.find(line)
+                    if (m != null) {
+                        line.substring(0, m.range.first) + m.groupValues[1] + escapedQuoted + line.substring(m.range.last + 1)
+                    } else line
+                }
+                is OpPayload.DrawSvg, is OpPayload.DrawImage -> patchSpan { line ->
+                    val r = Regex("(\\bdraw\\s+(?:icon|svg|shape|img|image|photo):(?:\"(?:[^\"\\\\]|\\\\.)*\"|\\S+))(\\s+\"(?:[^\"\\\\]|\\\\.)*\")?", RegexOption.IGNORE_CASE)
+                    val m = r.find(line)
+                    if (m != null) {
+                        val replacement = if (newText.isEmpty()) m.groupValues[1] else "${m.groupValues[1]} $escapedQuoted"
+                        line.substring(0, m.range.first) + replacement + line.substring(m.range.last + 1)
+                    } else line
+                }
+                is OpPayload.Counter -> patchSpan { line ->
+                    val r = Regex("(\\bcounter\\s+[-+]?\\d+(?:\\.\\d+)?(?:\\s+to\\s+[-+]?\\d+(?:\\.\\d+)?)?)(\\s+\"(?:[^\"\\\\]|\\\\.)*\")?", RegexOption.IGNORE_CASE)
+                    val m = r.find(line)
+                    if (m != null) {
+                        val replacement = if (newText.isEmpty()) m.groupValues[1] else "${m.groupValues[1]} $escapedQuoted"
+                        line.substring(0, m.range.first) + replacement + line.substring(m.range.last + 1)
+                    } else line
+                }
+                else -> Unit
+            }
+        }
+
+        // 5. Duration & prop:value attributes
+        args.floatVal("durationSec")?.let { dur ->
+            current = DslCompiler.patchDurationInScript(current, recompile(current), dur)
+        }
+        args.str("color")?.let { col ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "color", ensureHashColor(col))
+        }
+        args.str("accent")?.let { acc ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "accent", ensureHashColor(acc))
+        }
+        args.str("bg")?.let { bg ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "bg", ensureHashColor(bg))
+        }
+        args.floatVal("scale")?.let { sc ->
+            current = DslCompiler.patchPropertyInScript(
+                current,
+                recompile(current),
+                "scale",
+                String.format(Locale.US, "%.2f", sc.coerceIn(0.2f, 5f))
+            )
+        }
+        args.intVal("size")?.let { sz ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "size", sz.toString())
+        }
+        val reqW = args.intVal("width")
+        val reqH = args.intVal("height")
+        if (reqW != null || reqH != null) {
+            val freshOp = recompile(current)
+            when (freshOp.payload) {
+                is OpPayload.Text -> if (reqW != null) {
+                    current = DslCompiler.patchPropertyInScript(current, freshOp, "width", reqW.coerceIn(120, 3600).toString())
+                }
+                is OpPayload.Chart -> {
+                    val w = (reqW ?: freshOp.bounds.width.roundToInt()).coerceIn(220, 1800)
+                    val h = (reqH ?: freshOp.bounds.height.roundToInt()).coerceIn(180, 1600)
+                    current = DslCompiler.patchPropertyInScript(current, freshOp, "size", "($w, $h)")
+                }
+                is OpPayload.DrawSvg, is OpPayload.DrawImage -> if (reqW != null && reqH != null) {
+                    current = DslCompiler.patchPropertyInScript(
+                        current,
+                        freshOp,
+                        "size",
+                        "(${reqW.coerceIn(48, 3600)}, ${reqH.coerceIn(48, 3600)})"
+                    )
+                }
+                else -> Unit
+            }
+        }
+        args.str("hand")?.let { h ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "hand", h.trim())
+        }
+        args.str("style")?.let { st ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "style", st.trim())
+        }
+        args.str("align")?.let { al ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "align", al.trim())
+        }
+        args.str("ease")?.let { ea ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "ease", ea.trim())
+        }
+        args.str("sfx")?.let { sfx ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "sfx", sfx.trim())
+        }
+        args.str("outline")?.let { ol ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "outline", ol.trim())
+        }
+        args.str("order")?.let { ord ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "order", ord.trim())
+        }
+        args.floatVal("stroke")?.let { st ->
+            current = DslCompiler.patchPropertyInScript(
+                current,
+                recompile(current),
+                "stroke",
+                String.format(Locale.US, "%.1f", st.coerceIn(1f, 32f))
+            )
+        }
+        args.floatVal("radius")?.let { rad ->
+            current = DslCompiler.patchPropertyInScript(
+                current,
+                recompile(current),
+                "radius",
+                rad.toInt().coerceIn(0, 80).toString()
+            )
+        }
+        args.boolVal("dashed")?.let { d ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "dashed", d.toString())
+        }
+        args.floatVal("zoom")?.let { z ->
+            current = DslCompiler.patchPropertyInScript(
+                current,
+                recompile(current),
+                "zoom",
+                String.format(Locale.US, "%.2f", z.coerceIn(0.4f, 4.0f))
+            )
+        }
+        args.intVal("decimals")?.let { dec ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "decimals", dec.coerceIn(0, 4).toString())
+        }
+        args.rawStr("prefix")?.let { p ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "prefix", "\"${escapeQuotes(p)}\"")
+        }
+        args.rawStr("suffix")?.let { s ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "suffix", "\"${escapeQuotes(s)}\"")
+        }
+        args.rawStr("title")?.let { t ->
+            current = DslCompiler.patchPropertyInScript(current, recompile(current), "title", "\"${escapeQuotes(t)}\"")
+        }
+        val reqOx = args.intVal("offsetX")
+        val reqOy = args.intVal("offsetY")
+        if ((reqOx != null || reqOy != null) && recompile(current).payload is OpPayload.Callout) {
+            val freshOp = recompile(current)
+            val span = freshOp.sourceSpan
+            val line = if (span.startOffset in 0..current.length && span.endOffset in span.startOffset..current.length) {
+                current.substring(span.startOffset, span.endOffset)
+            } else ""
+            val curOffsetMatch = Regex("\\boffset:\\(\\s*(-?\\d+)\\s*,\\s*(-?\\d+)\\s*\\)", RegexOption.IGNORE_CASE).find(line)
+            val ox = reqOx ?: curOffsetMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+            val oy = reqOy ?: curOffsetMatch?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
+            current = DslCompiler.patchPropertyInScript(current, freshOp, "offset", "($ox, $oy)")
+        }
+
+        return current
+    }
+
+    private fun formatChartEntries(args: Map<String, Any?>): String? {
+        val entriesList = args.listVal("entries") ?: args.listVal("data")
+        if (entriesList != null) {
+            return entriesList.mapNotNull { item ->
+                when (item) {
+                    is Map<*, *> -> {
+                        val lbl = item["label"]?.toString()?.ifBlank { "Item" } ?: "Item"
+                        val v = (item["value"] as? Number)?.toFloat() ?: 0f
+                        "$lbl:$v"
+                    }
+                    is String -> item
+                    else -> null
+                }
+            }.joinToString(", ")
+        }
+        return args.str("entries") ?: args.str("data")
+    }
+
+    private fun insertBeforeInClause(line: String, token: String): String {
+        val inMatch = Regex("\\s+in\\s+\\d+(?:\\.\\d+)?(?:ms|s)\\b", RegexOption.IGNORE_CASE).find(line)
+        return if (inMatch != null) {
+            line.substring(0, inMatch.range.first) + " $token" + line.substring(inMatch.range.first)
+        } else {
+            "$line $token"
+        }
+    }
+
+    private fun fmtNum(v: Float): String =
+        if (v % 1f == 0f) v.toInt().toString() else String.format(Locale.US, "%.2f", v).trimEnd('0').trimEnd('.')
+
+    fun patchLines(
+        script: String,
+        search: String? = null,
+        replace: String? = null,
+        startLine: Int? = null,
+        endLine: Int? = null,
+        newText: String? = null
+    ): Result<String> {
+        val normalized = script.replace("\r\n", "\n")
+        if (search != null && replace != null) {
+            if (!normalized.contains(search)) {
+                return Result.failure(IllegalArgumentException("Search snippet not found in script"))
+            }
+            return Result.success(normalized.replaceFirst(search, replace))
+        }
+        if (startLine != null && newText != null) {
+            val lines = normalized.split('\n').toMutableList()
+            val sIdx = (startLine - 1).coerceIn(0, lines.size)
+            val eIdx = ((endLine ?: startLine) - 1).coerceIn(sIdx - 1, lines.lastIndex)
+            val replacementLines = newText.replace("\r\n", "\n").split('\n')
+            val before = lines.subList(0, sIdx).toList()
+            val after = if (eIdx + 1 <= lines.size) lines.subList(eIdx + 1, lines.size).toList() else emptyList()
+            return Result.success((before + replacementLines + after).joinToString("\n"))
+        }
+        return Result.failure(IllegalArgumentException("Provide either (search + replace) or (startLine + newText)"))
+    }
+
+    private fun resolveSceneIndex(scenes: List<ParsedSceneBlock>, selector: String): Int? {
+        val s = selector.trim()
+        val byId = scenes.indexOfFirst { it.id.equals(s, ignoreCase = true) }
+        if (byId >= 0) return byId
+        val idx = s.toIntOrNull() ?: return null
+        return idx.takeIf { it in scenes.indices }
+    }
+
+    private fun upsertSceneProp(header: String, key: String, valStr: String): String {
+        val regex = Regex("\\|\\s*${Regex.escape(key)}:(?:\"[^\"]*\"|\\S+)", RegexOption.IGNORE_CASE)
+        return if (regex.containsMatchIn(header)) {
+            regex.replaceFirst(header, "| $key:$valStr")
+        } else {
+            "$header | $key:$valStr"
+        }
+    }
+
+    private fun ensureHashColor(raw: String): String {
+        val t = raw.trim()
+        return if (t.startsWith("#")) t else "#$t"
+    }
+
+    private fun sanitizeId(raw: String, fallback: String): String {
+        val cleaned = raw.trim().replace(Regex("[^A-Za-z0-9_.-]"), "_")
+        return cleaned.ifEmpty { fallback }
+    }
+
+    private fun escapeQuotes(s: String): String = s.replace("\\", "\\\\").replace("\"", "\\\"")
+}

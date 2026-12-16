@@ -13,6 +13,6 @@
 -keep @androidx.room.Dao class * { *; }
 
 # Preserve MCP server, tools, and JSON models
--keep class com.example.mcp.** { *; }
--dontwarn com.example.mcp.**
+-keep class com.jua.wbeditor.mcp.** { *; }
+-dontwarn com.jua.wbeditor.mcp.**
 

@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">ScribeForge</string>
+    <string name="app_name">WB Editor</string>
     <string name="studio_tagline">Whiteboard &amp; Infographic DSL Studio</string>
     <string name="starter_templates_header">STARTER TEMPLATES</string>
     <string name="tap_to_clone">Tap to clone</string>
@@ -25,20 +25,20 @@
     <string name="action_rename">Rename</string>
     <string name="action_duplicate">Duplicate</string>
     <string name="export_channel_name">Video Exports</string>
-    <string name="export_notif_title">ScribeForge Export</string>
+    <string name="export_notif_title">WB Editor Export</string>
     <string name="export_notif_preparing">Preparing %1$s export…</string>
     <string name="export_notif_starting">Starting encoder…</string>
     <string name="export_timeout_error">Export paused by system time limit</string>
     <string name="mcp_channel_name">MCP &amp; Cloudflare Tunnel</string>
     <string name="mcp_channel_desc">Persistent status notification while the AI agent MCP server is running in the background</string>
-    <string name="mcp_notif_title">ScribeForge MCP Server Running</string>
-    <string name="mcp_notif_starting">Starting ScribeForge MCP server…</string>
+    <string name="mcp_notif_title">WB Editor MCP Server Running</string>
+    <string name="mcp_notif_starting">Starting WB Editor MCP server…</string>
     <string name="mcp_action_stop">Stop</string>
     <string name="mcp_notif_perm_missing_title">Notification permission disabled</string>
     <string name="mcp_notif_perm_missing_body">Enable notifications so Android can display the persistent MCP foreground service status bar icon.</string>
     <string name="mcp_notif_perm_enable">Enable Notifications</string>
     <string name="mcp_battery_opt_title">Battery optimization is active</string>
-    <string name="mcp_battery_opt_body">Android may sleep background network tunnels under battery restrictions. Set ScribeForge battery usage to Unrestricted for reliable 24/7 MCP access.</string>
+    <string name="mcp_battery_opt_body">Android may sleep background network tunnels under battery restrictions. Set WB Editor battery usage to Unrestricted for reliable 24/7 MCP access.</string>
     <string name="mcp_battery_opt_action">Battery Settings</string>
     <string name="overlap_tab_title">Overlapping Code (%1$d)</string>
     <string name="overlap_tab_none">No overlapping elements detected across scenes.</string>

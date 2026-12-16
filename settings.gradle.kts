@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "ScribeForge"
+rootProject.name = "WB Editor"
 
 include(":app")

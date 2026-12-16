@@ -1,0 +1,1844 @@
+package com.jua.wbeditor.render
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.DashPathEffect
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PathMeasure
+import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
+import android.text.TextUtils
+import android.util.LruCache
+import androidx.core.content.res.ResourcesCompat
+import com.jua.wbeditor.R
+import com.jua.wbeditor.dsl.ChartKind
+import com.jua.wbeditor.dsl.CompiledTimeline
+import com.jua.wbeditor.dsl.CursorStyle
+import com.jua.wbeditor.dsl.EasingType
+import com.jua.wbeditor.dsl.IconLayoutMetrics
+import com.jua.wbeditor.dsl.OpPayload
+import com.jua.wbeditor.dsl.SceneIR
+import com.jua.wbeditor.dsl.SvgFillMode
+import com.jua.wbeditor.dsl.TextAnimStyle
+import com.jua.wbeditor.dsl.TimelineOp
+import com.jua.wbeditor.dsl.TransitionKind
+import com.jua.wbeditor.svg.BakedSvg
+import com.jua.wbeditor.svg.SvgDrawKind
+import java.util.Locale
+import kotlin.math.atan2
+import kotlin.math.ceil
+import kotlin.math.cos
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sin
+
+data class Viewport(val widthPx: Int, val heightPx: Int)
+
+data class CameraState(val zoom: Float, val panX: Float, val panY: Float)
+
+fun resolveSceneCameraState(
+    compiled: CompiledTimeline,
+    sceneIndex: Int,
+    timeNs: Long
+): CameraState {
+    val logW = compiled.logicalWidth.toFloat().coerceAtLeast(1f)
+    val logH = compiled.logicalHeight.toFloat().coerceAtLeast(1f)
+    val motionScale = (compiled.overrideSpec.movement?.apply(1.0f) ?: 1.0f).coerceIn(0f, 3.5f)
+    var camZoom = 1.0f
+    var camPanX = logW * 0.5f
+    var camPanY = logH * 0.5f
+    val sceneOps = compiled.opsForScene(sceneIndex)
+    for (op in sceneOps) {
+        val payload = op.payload
+        if (payload is OpPayload.Camera && timeNs >= op.startNs) {
+            val rawT = ((timeNs - op.startNs).toFloat() / (op.endNs - op.startNs).coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+            val eased = op.easing.apply(rawT)
+            val scaledZoomTarget = 1.0f + (payload.targetZoom - 1.0f) * motionScale
+            val scaledPanXTarget = logW * 0.5f + (payload.targetPanX - logW * 0.5f) * motionScale
+            val scaledPanYTarget = logH * 0.5f + (payload.targetPanY - logH * 0.5f) * motionScale
+            camZoom += (scaledZoomTarget - camZoom) * eased
+            camPanX += (scaledPanXTarget - camPanX) * eased
+            camPanY += (scaledPanYTarget - camPanY) * eased
+        }
+    }
+    return CameraState(camZoom.coerceAtLeast(0.05f), camPanX, camPanY)
+}
+
+data class BakedTimeline(
+    val compiled: CompiledTimeline,
+    val svgs: Map<String, BakedSvg>,
+    val images: Map<String, Bitmap> = emptyMap()
+)
+
+data class TextCacheKey(
+    val text: String,
+    val size: Float,
+    val maxW: Int,
+    val alignCenter: Boolean,
+    val fontName: String = "sans"
+)
+
+class RenderScratchpad {
+    val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+    }
+    val labelPaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+        textAlign = Paint.Align.CENTER
+    }
+    val layerPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    val selectionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFF5B7CFA.toInt()
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+        pathEffect = DashPathEffect(floatArrayOf(12f, 8f), 0f)
+    }
+    val scratchPath = Path()
+    val measurePath = Path()
+    val pathMeasure = PathMeasure()
+    val matrix = Matrix()
+    val rectF = RectF()
+    val srcRect = Rect()
+    val pos = FloatArray(2)
+    val tan = FloatArray(2)
+    val handDrawer = HandCursorDrawer()
+    val textCache = LruCache<TextCacheKey, StaticLayout>(128)
+    val bakedTextCache = LruCache<TextCacheKey, BakedTextLayout>(64)
+}
+
+interface FrameRenderer {
+    fun render(
+        canvas: Canvas,
+        timeline: BakedTimeline,
+        timeNs: Long,
+        viewport: Viewport,
+        selectedOpId: String? = null
+    )
+}
+
+class DeterministicFrameRenderer(
+    private val context: Context? = null
+) : FrameRenderer {
+
+    private val scratch = RenderScratchpad()
+    private val appContext = context?.applicationContext
+
+    private val chartPalette = intArrayOf(
+        0xFF3B5BDB.toInt(),
+        0xFF0284C7.toInt(),
+        0xFFE03131.toInt(),
+        0xFF15803D.toInt(),
+        0xFFD97706.toInt(),
+        0xFF7C3AED.toInt()
+    )
+
+    override fun render(
+        canvas: Canvas,
+        timeline: BakedTimeline,
+        timeNs: Long,
+        viewport: Viewport,
+        selectedOpId: String?
+    ) {
+        val compiled = timeline.compiled
+        if (viewport.widthPx <= 0 || viewport.heightPx <= 0) return
+        val scene = compiled.sceneAt(timeNs) ?: return
+
+        scratch.textPaint.typeface = resolveTypeface(compiled.fontName, bold = true)
+        scratch.labelPaint.typeface = resolveTypeface(compiled.fontName, bold = false)
+
+        val logW = compiled.logicalWidth.toFloat().coerceAtLeast(1f)
+        val logH = compiled.logicalHeight.toFloat().coerceAtLeast(1f)
+        val scaleX = viewport.widthPx / logW
+        val scaleY = viewport.heightPx / logH
+        val uniformScale = min(scaleX, scaleY)
+        val offsetX = (viewport.widthPx - logW * uniformScale) * 0.5f
+        val offsetY = (viewport.heightPx - logH * uniformScale) * 0.5f
+
+        canvas.save()
+        canvas.translate(offsetX, offsetY)
+        canvas.scale(uniformScale, uniformScale)
+        canvas.clipRect(0f, 0f, logW, logH)
+
+        // Check if we are inside a scene-end transition into the next scene
+        val sceneIdx = scene.index
+        val nextScene = compiled.scenes.getOrNull(sceneIdx + 1)
+        val transDur = scene.transitionDurationNs
+        val inTransition = nextScene != null &&
+            scene.transitionKind != TransitionKind.NONE &&
+            transDur > 0L &&
+            timeNs >= (scene.endNs - transDur)
+
+        if (inTransition && nextScene != null) {
+            val rawT = ((timeNs - (scene.endNs - transDur)).toFloat() / transDur.toFloat()).coerceIn(0f, 1f)
+            val easedT = EasingType.CUBIC_IN_OUT.apply(rawT)
+            renderSceneTransition(
+                canvas = canvas,
+                timeline = timeline,
+                outgoing = scene,
+                incoming = nextScene,
+                timeNs = timeNs,
+                kind = scene.transitionKind,
+                progress = easedT,
+                logW = logW,
+                logH = logH,
+                viewportScale = uniformScale,
+                selectedOpId = selectedOpId
+            )
+        } else {
+            renderSceneContent(canvas, timeline, scene, timeNs, logW, logH, uniformScale, selectedOpId)
+        }
+
+        canvas.restore()
+    }
+
+    private fun resolveTypeface(fontName: String, bold: Boolean): Typeface {
+        val style = if (bold) Typeface.BOLD else Typeface.NORMAL
+        return when (fontName.lowercase(Locale.US)) {
+            "serif" -> Typeface.create(Typeface.SERIF, style)
+            "mono", "monospace", "code" -> {
+                val base = loadBundledFont(R.font.jetbrains_mono) ?: Typeface.MONOSPACE
+                Typeface.create(base, style)
+            }
+            "hand", "cursive", "script" -> Typeface.create("cursive", style)
+            "condensed", "narrow" -> Typeface.create("sans-serif-condensed", style)
+            "inter" -> {
+                val base = loadBundledFont(R.font.inter) ?: Typeface.SANS_SERIF
+                Typeface.create(base, style)
+            }
+            else -> {
+                val base = loadBundledFont(R.font.plus_jakarta_sans) ?: Typeface.SANS_SERIF
+                Typeface.create(base, style)
+            }
+        }
+    }
+
+    private fun loadBundledFont(resId: Int): Typeface? {
+        val ctx = appContext ?: return null
+        return bundledFontCache.getOrPut(resId) {
+            try {
+                ResourcesCompat.getFont(ctx, resId)
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
+    companion object {
+        private val bundledFontCache = java.util.concurrent.ConcurrentHashMap<Int, Typeface?>()
+    }
+
+    private fun renderSceneTransition(
+        canvas: Canvas,
+        timeline: BakedTimeline,
+        outgoing: SceneIR,
+        incoming: SceneIR,
+        timeNs: Long,
+        kind: TransitionKind,
+        progress: Float,
+        logW: Float,
+        logH: Float,
+        viewportScale: Float,
+        selectedOpId: String?
+    ) {
+        val incomingTimeNs = incoming.startNs
+        when (kind) {
+            TransitionKind.WIPE_LEFT -> {
+                renderSceneContent(canvas, timeline, outgoing, timeNs, logW, logH, viewportScale, selectedOpId)
+                val splitX = logW * (1f - progress)
+                canvas.save()
+                canvas.clipRect(splitX, 0f, logW, logH)
+                renderSceneContent(canvas, timeline, incoming, incomingTimeNs, logW, logH, viewportScale, null)
+                canvas.restore()
+            }
+            TransitionKind.WIPE_RIGHT -> {
+                renderSceneContent(canvas, timeline, outgoing, timeNs, logW, logH, viewportScale, selectedOpId)
+                val splitX = logW * progress
+                canvas.save()
+                canvas.clipRect(0f, 0f, splitX, logH)
+                renderSceneContent(canvas, timeline, incoming, incomingTimeNs, logW, logH, viewportScale, null)
+                canvas.restore()
+            }
+            TransitionKind.PUSH_LEFT -> {
+                canvas.save()
+                canvas.translate(-logW * progress, 0f)
+                renderSceneContent(canvas, timeline, outgoing, timeNs, logW, logH, viewportScale, selectedOpId)
+                canvas.restore()
+
+                canvas.save()
+                canvas.translate(logW * (1f - progress), 0f)
+                renderSceneContent(canvas, timeline, incoming, incomingTimeNs, logW, logH, viewportScale, null)
+                canvas.restore()
+            }
+            TransitionKind.PUSH_RIGHT -> {
+                canvas.save()
+                canvas.translate(logW * progress, 0f)
+                renderSceneContent(canvas, timeline, outgoing, timeNs, logW, logH, viewportScale, selectedOpId)
+                canvas.restore()
+
+                canvas.save()
+                canvas.translate(-logW * (1f - progress), 0f)
+                renderSceneContent(canvas, timeline, incoming, incomingTimeNs, logW, logH, viewportScale, null)
+                canvas.restore()
+            }
+            TransitionKind.ZOOM_OUT -> {
+                val outScale = lerp(1f, 0.84f, progress)
+                canvas.save()
+                canvas.translate(logW * 0.5f, logH * 0.5f)
+                canvas.scale(outScale, outScale)
+                canvas.translate(-logW * 0.5f, -logH * 0.5f)
+                renderSceneContent(canvas, timeline, outgoing, timeNs, logW, logH, viewportScale * outScale, selectedOpId)
+                canvas.restore()
+
+                val inAlpha = (255 * progress).roundToInt().coerceIn(0, 255)
+                if (inAlpha > 2) {
+                    val inScale = lerp(1.08f, 1.0f, progress)
+                    scratch.layerPaint.alpha = inAlpha
+                    canvas.saveLayer(0f, 0f, logW, logH, scratch.layerPaint)
+                    canvas.translate(logW * 0.5f, logH * 0.5f)
+                    canvas.scale(inScale, inScale)
+                    canvas.translate(-logW * 0.5f, -logH * 0.5f)
+                    renderSceneContent(canvas, timeline, incoming, incomingTimeNs, logW, logH, viewportScale * inScale, null)
+                    canvas.restore()
+                }
+            }
+            TransitionKind.FADE -> {
+                renderSceneContent(canvas, timeline, outgoing, timeNs, logW, logH, viewportScale, selectedOpId)
+                val inAlpha = (255 * progress).roundToInt().coerceIn(0, 255)
+                if (inAlpha > 2) {
+                    scratch.layerPaint.alpha = inAlpha
+                    canvas.saveLayer(0f, 0f, logW, logH, scratch.layerPaint)
+                    renderSceneContent(canvas, timeline, incoming, incomingTimeNs, logW, logH, viewportScale, null)
+                    canvas.restore()
+                }
+            }
+            TransitionKind.NONE -> {
+                renderSceneContent(canvas, timeline, outgoing, timeNs, logW, logH, viewportScale, selectedOpId)
+            }
+        }
+    }
+
+    private fun renderSceneContent(
+        canvas: Canvas,
+        timeline: BakedTimeline,
+        scene: SceneIR,
+        timeNs: Long,
+        logW: Float,
+        logH: Float,
+        viewportScale: Float,
+        selectedOpId: String?
+    ) {
+        // Solid scene whiteboard/slate background
+        scratch.fillPaint.color = scene.bgColorArgb
+        scratch.fillPaint.alpha = 255
+        canvas.drawRect(0f, 0f, logW, logH, scratch.fillPaint)
+
+        // Subtle studio paper dot texture for whiteboard feel
+        drawSubtleBoardTexture(canvas, scene.bgColorArgb, logW, logH)
+
+        val sceneOps = timeline.compiled.opsForScene(scene.index)
+
+        // Resolve virtual 2D camera state at timeNs
+        val cam = resolveSceneCameraState(timeline.compiled, scene.index, timeNs)
+        val camZoom = cam.zoom
+        val camPanX = cam.panX
+        val camPanY = cam.panY
+
+        canvas.save()
+        canvas.translate(logW * 0.5f, logH * 0.5f)
+        canvas.scale(camZoom, camZoom)
+        canvas.translate(-camPanX, -camPanY)
+
+        // Compute erase cutoffs per target
+        var eraseAllProgress = 0f
+        val erasedOps = mutableMapOf<String, Float>()
+        for (op in sceneOps) {
+            val payload = op.payload
+            if (payload is OpPayload.Erase && timeNs >= op.startNs) {
+                val p = ((timeNs - op.startNs).toFloat() / (op.endNs - op.startNs).coerceAtLeast(1L)).coerceIn(0f, 1f)
+                if (payload.eraseAll) eraseAllProgress = maxOf(eraseAllProgress, p)
+                else payload.targetOpId?.let { tid -> erasedOps[tid] = maxOf(erasedOps[tid] ?: 0f, p) }
+            }
+        }
+
+        // Per-op active hand cursors (1 op drawing -> 1 cursor, 2 -> 2, N -> N)
+        val activeHands = mutableListOf<ActiveHandCursor>()
+        val activeErasers = mutableListOf<Triple<Float, Float, Float>>()
+
+        var lastCompletedEndX: Float? = null
+        var lastCompletedEndY: Float? = null
+        var lastCompletedEndNs = Long.MIN_VALUE
+
+        var nextPendingOpStartPt: Pair<Float, Float>? = null
+        var nextPendingOpStartNs = Long.MAX_VALUE
+        var nextPendingOpHand = CursorStyle.NONE
+        var nextPendingOpColor = 0xFF181C24.toInt()
+
+        for (op in sceneOps) {
+            if (op.payload is OpPayload.Camera || op.payload is OpPayload.Erase) continue
+            if (timeNs < op.startNs) {
+                val candHand = opHandStyle(op, scene)
+                if (candHand != CursorStyle.NONE && op.startNs < nextPendingOpStartNs) {
+                    nextPendingOpStartNs = op.startNs
+                    nextPendingOpStartPt = estimateOpStartPoint(op, timeline)
+                    nextPendingOpHand = candHand
+                    nextPendingOpColor = opInkColor(op)
+                }
+                continue
+            }
+
+            val eraseProgress = erasedOps[op.opId] ?: 0f
+            val eraseAlpha = 1f - eraseProgress
+            if (eraseAlpha <= 0.01f) continue
+
+            val durNs = (op.endNs - op.startNs).coerceAtLeast(1L)
+            val dur = durNs.toFloat()
+            val rawProgress = ((timeNs - op.startNs).toFloat() / dur).coerceIn(0f, 1f)
+            val effectiveScale = viewportScale * camZoom
+            val opHand = opHandStyle(op, scene)
+
+            // If this op finished recently, record its end point for smooth sequential inter-op travel
+            if (rawProgress >= 0.999f) {
+                val endPt = estimateOpEndPoint(op, timeline)
+                if (opHand != CursorStyle.NONE && op.endNs >= lastCompletedEndNs) {
+                    lastCompletedEndNs = op.endNs
+                    lastCompletedEndX = endPt.first
+                    lastCompletedEndY = endPt.second
+                }
+            }
+
+            // Smooth touch-down glide only when strictly sequential (not overlapping another active hand op)
+            val overlapsAnother = opHand != CursorStyle.NONE && sceneOps.any { other ->
+                other.opId != op.opId &&
+                    opHandStyle(other, scene) != CursorStyle.NONE &&
+                    (op.startNs in other.startNs until other.endNs ||
+                        other.startNs in op.startNs..(op.startNs + 140_000_000L))
+            }
+            val hasRecentPrev = !overlapsAnother &&
+                lastCompletedEndX != null && lastCompletedEndY != null &&
+                opHand != CursorStyle.NONE &&
+                (op.startNs - lastCompletedEndNs) in 0L..250_000_000L
+            val glideSpanNs = if (hasRecentPrev) minOf(140_000_000L, (durNs * 0.12f).toLong()) else 0L
+            val elapsedNs = (timeNs - op.startNs).coerceAtLeast(0L)
+            val inArrivalGlide = hasRecentPrev && elapsedNs < glideSpanNs && rawProgress < 0.999f
+            val drawProgress = if (glideSpanNs > 0L && elapsedNs >= glideSpanNs) {
+                ((elapsedNs - glideSpanNs).toFloat() / (durNs - glideSpanNs).coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+            } else if (inArrivalGlide) {
+                0f
+            } else {
+                rawProgress
+            }
+
+            val isActivelyDrawing = rawProgress in 0.0001f..0.9985f
+
+            fun recordOpHand(sample: HandSample?, fallbackVel: Float = 0f) {
+                if (!isActivelyDrawing || opHand == CursorStyle.NONE) return
+                if (inArrivalGlide) {
+                    val gt = (elapsedNs.toFloat() / glideSpanNs.toFloat()).coerceIn(0f, 1f)
+                    val easeGt = gt * gt * (3f - 2f * gt)
+                    val startPt = estimateOpStartPoint(op, timeline)
+                    activeHands.add(
+                        ActiveHandCursor(
+                            style = opHand,
+                            x = lerp(lastCompletedEndX!!, startPt.first, easeGt),
+                            y = lerp(lastCompletedEndY!!, startPt.second, easeGt),
+                            inkColor = opInkColor(op),
+                            lift = gt,
+                            velX = if (fallbackVel != 0f) fallbackVel else ((startPt.first - lastCompletedEndX!!) / 300f).coerceIn(-1f, 1f)
+                        )
+                    )
+                } else if (sample != null) {
+                    activeHands.add(
+                        ActiveHandCursor(
+                            style = opHand,
+                            x = sample.x,
+                            y = sample.y,
+                            inkColor = opInkColor(op),
+                            lift = sample.lift,
+                            velX = sample.velX
+                        )
+                    )
+                }
+            }
+
+            val isActivelyErasing = eraseProgress in 0.001f..0.99f
+            if (isActivelyErasing) {
+                val eb = op.bounds
+                val wipeLeft = eb.cx - eb.width * 0.56f
+                val wipeRight = eb.cx + eb.width * 0.56f
+                val cutX = lerp(wipeLeft, wipeRight, eraseProgress)
+                canvas.save()
+                canvas.clipRect(cutX, eb.cy - eb.height * 0.72f, logW * 2f, eb.cy + eb.height * 0.72f)
+                activeErasers.add(Triple(cutX, eb.cy, eraseProgress))
+            }
+
+            val motionScale = (timeline.compiled.overrideSpec.movement?.apply(1.0f) ?: 1.0f).coerceIn(0f, 3.5f)
+
+            when (val p = op.payload) {
+                is OpPayload.DrawSvg -> {
+                    val key = "${p.asset}:${p.naturalOrder}"
+                    val baked = timeline.svgs[key] ?: timeline.svgs.values.firstOrNull()
+                    if (baked != null) {
+                        val handState = drawSvgOp(canvas, op, p, baked, drawProgress, eraseAlpha, effectiveScale, motionScale)
+                        recordOpHand(handState)
+                    }
+                }
+                is OpPayload.DrawImage -> {
+                    val handState = drawImageOp(canvas, op, p, timeline.images[p.path], drawProgress, eraseAlpha, motionScale)
+                    recordOpHand(handState)
+                }
+                is OpPayload.Chart -> {
+                    val handPt = drawChartOp(canvas, op, p, drawProgress, eraseAlpha, effectiveScale)
+                    recordOpHand(handPt)
+                }
+                is OpPayload.Counter -> drawCounterOp(canvas, op, p, op.easing.apply(rawProgress), eraseAlpha)
+                is OpPayload.Text -> {
+                    val tip = drawTextOp(canvas, op, p, timeline.compiled.fontName, drawProgress, eraseAlpha, effectiveScale, motionScale)
+                    if (p.style == TextAnimStyle.WRITE || p.style == TextAnimStyle.HIGHLIGHT) {
+                        recordOpHand(tip, fallbackVel = 0.2f)
+                    }
+                }
+                is OpPayload.Callout -> {
+                    val tip = drawCalloutOp(canvas, p, op.easing.apply(drawProgress), eraseAlpha, effectiveScale, motionScale)
+                    recordOpHand(tip)
+                }
+                is OpPayload.Connect -> {
+                    val tip = drawConnectOp(canvas, p, op.easing.apply(drawProgress), eraseAlpha, effectiveScale, motionScale)
+                    recordOpHand(tip)
+                }
+                is OpPayload.Camera, is OpPayload.Erase -> Unit
+            }
+
+            if (isActivelyErasing) {
+                canvas.restore()
+            }
+
+            // Preview-only selection outline for drag positioning
+            if (selectedOpId != null && selectedOpId == op.opId) {
+                val b = op.bounds
+                scratch.rectF.set(
+                    b.cx - b.width * 0.52f,
+                    b.cy - b.height * 0.52f,
+                    b.cx + b.width * 0.52f,
+                    b.cy + b.height * 0.52f
+                )
+                canvas.drawRoundRect(scratch.rectF, 14f, 14f, scratch.selectionPaint)
+            }
+        }
+
+        // Smooth inter-op bridge during short gaps/waits between two sequential hand-drawn ops
+        if (activeHands.isEmpty() &&
+            lastCompletedEndX != null &&
+            lastCompletedEndY != null &&
+            nextPendingOpStartPt != null &&
+            nextPendingOpHand != CursorStyle.NONE &&
+            timeNs in lastCompletedEndNs..nextPendingOpStartNs
+        ) {
+            val gap = (nextPendingOpStartNs - lastCompletedEndNs).coerceAtLeast(1L)
+            if (gap <= 900_000_000L) {
+                val gt = ((timeNs - lastCompletedEndNs).toFloat() / gap.toFloat()).coerceIn(0f, 1f)
+                val easeGt = gt * gt * (3f - 2f * gt)
+                activeHands.add(
+                    ActiveHandCursor(
+                        style = nextPendingOpHand,
+                        x = lerp(lastCompletedEndX!!, nextPendingOpStartPt!!.first, easeGt),
+                        y = lerp(lastCompletedEndY!!, nextPendingOpStartPt!!.second, easeGt),
+                        inkColor = nextPendingOpColor,
+                        lift = gt,
+                        velX = ((nextPendingOpStartPt!!.first - lastCompletedEndX!!) / 400f).coerceIn(-1f, 1f)
+                    )
+                )
+            }
+        }
+
+        // Erase-all whiteboard wipe overlay + animated eraser
+        if (eraseAllProgress > 0f) {
+            scratch.fillPaint.color = scene.bgColorArgb
+            scratch.fillPaint.alpha = 255
+            val wipeEdgeX = logW * eraseAllProgress
+            canvas.drawRect(0f, 0f, wipeEdgeX, logH, scratch.fillPaint)
+            if (eraseAllProgress < 0.99f) {
+                val baseHandScale = (min(logW, logH) / 1080f).coerceIn(0.65f, 1.6f)
+                scratch.handDrawer.drawEraser(
+                    canvas = canvas,
+                    centerX = wipeEdgeX,
+                    centerY = logH * 0.5f,
+                    sweepProgress = eraseAllProgress,
+                    scaleFactor = baseHandScale * 1.35f
+                )
+            }
+        }
+
+        // Draw active selective erasers
+        if (activeErasers.isNotEmpty() && eraseAllProgress <= 0f) {
+            val baseHandScale = (min(logW, logH) / 1080f).coerceIn(0.65f, 1.6f)
+            for ((ex, ey, ep) in activeErasers) {
+                scratch.handDrawer.drawEraser(
+                    canvas = canvas,
+                    centerX = ex,
+                    centerY = ey,
+                    sweepProgress = ep,
+                    scaleFactor = baseHandScale
+                )
+            }
+        }
+
+        // Draw all 1..N active hand cursors last so they float cleanly above strokes
+        if (activeHands.isNotEmpty() && eraseAllProgress <= 0f) {
+            val baseHandScale = (min(logW, logH) / 1080f).coerceIn(0.65f, 1.6f)
+            val handScale = when {
+                activeHands.size >= 3 -> baseHandScale * 0.78f
+                activeHands.size == 2 -> baseHandScale * 0.88f
+                else -> baseHandScale
+            }
+            for (cursor in activeHands) {
+                scratch.handDrawer.draw(
+                    canvas = canvas,
+                    style = cursor.style,
+                    tipX = cursor.x,
+                    tipY = cursor.y,
+                    inkColor = cursor.inkColor,
+                    liftProgress = cursor.lift,
+                    horizontalVelocity = cursor.velX,
+                    scaleFactor = handScale
+                )
+            }
+        }
+
+        canvas.restore()
+    }
+
+    private data class ActiveHandCursor(
+        val style: CursorStyle,
+        val x: Float,
+        val y: Float,
+        val inkColor: Int,
+        val lift: Float,
+        val velX: Float
+    )
+
+    private fun opHandStyle(op: TimelineOp, scene: SceneIR): CursorStyle = when (val p = op.payload) {
+        is OpPayload.DrawSvg -> p.hand
+        is OpPayload.DrawImage -> p.hand
+        is OpPayload.Chart -> p.hand
+        is OpPayload.Text -> if (p.style == TextAnimStyle.WRITE || p.style == TextAnimStyle.HIGHLIGHT) p.hand else CursorStyle.NONE
+        is OpPayload.Callout -> p.hand
+        is OpPayload.Connect -> p.hand
+        else -> CursorStyle.NONE
+    }
+
+    private fun opInkColor(op: TimelineOp): Int = when (val p = op.payload) {
+        is OpPayload.DrawSvg -> p.colorArgb
+        is OpPayload.DrawImage -> 0xFF3B5BDB.toInt()
+        is OpPayload.Chart -> p.colorArgb
+        is OpPayload.Text -> p.colorArgb
+        is OpPayload.Callout -> p.colorArgb
+        is OpPayload.Connect -> p.colorArgb
+        else -> 0xFF181C24.toInt()
+    }
+
+    private fun estimateOpStartPoint(op: TimelineOp, timeline: BakedTimeline): Pair<Float, Float> {
+        val b = op.bounds
+        return when (val p = op.payload) {
+            is OpPayload.DrawSvg -> {
+                val key = "${p.asset}:${p.naturalOrder}"
+                val baked = timeline.svgs[key] ?: timeline.svgs.values.firstOrNull()
+                val first = baked?.contours?.firstOrNull()
+                if (first != null) {
+                    val s = min(b.width, b.height) / com.jua.wbeditor.svg.SvgAssetRepository.CANONICAL_SIZE
+                    (b.cx + first.startX * s) to (b.cy + first.startY * s)
+                } else b.cx to b.cy
+            }
+            is OpPayload.DrawImage -> (b.cx - b.width * 0.5f) to (b.cy - b.height * 0.5f)
+            is OpPayload.Chart -> {
+                val left = b.cx - b.width / 2f
+                val top = b.cy - b.height / 2f
+                val bottom = b.cy + b.height / 2f
+                when (p.kind) {
+                    ChartKind.BAR -> left to (bottom - b.height * 0.14f - b.height * 0.74f)
+                    ChartKind.HBAR -> (left + b.width * 0.24f) to (top + b.height * 0.06f)
+                    ChartKind.LINE, ChartKind.AREA -> left to (top + b.height * 0.1f)
+                    ChartKind.DONUT, ChartKind.PIE -> b.cx to (b.cy - min(b.width, b.height) * 0.36f)
+                    ChartKind.TABLE -> left to top
+                }
+            }
+            is OpPayload.Callout -> p.fromX to p.fromY
+            is OpPayload.Connect -> p.fromX to p.fromY
+            is OpPayload.Text -> {
+                val baked = getBakedText(p, timeline.compiled.fontName)
+                val left = b.cx - baked.layout.width / 2f
+                val top = b.cy - baked.layout.height / 2f
+                (left + baked.firstStartX) to (top + baked.firstStartY)
+            }
+            else -> b.cx to b.cy
+        }
+    }
+
+    private fun estimateOpEndPoint(op: TimelineOp, timeline: BakedTimeline): Pair<Float, Float> {
+        val b = op.bounds
+        return when (val p = op.payload) {
+            is OpPayload.DrawSvg -> {
+                val key = "${p.asset}:${p.naturalOrder}"
+                val baked = timeline.svgs[key] ?: timeline.svgs.values.firstOrNull()
+                val last = baked?.contours?.lastOrNull()
+                if (last != null) {
+                    val s = min(b.width, b.height) / com.jua.wbeditor.svg.SvgAssetRepository.CANONICAL_SIZE
+                    (b.cx + last.endX * s) to (b.cy + last.endY * s)
+                } else b.cx to b.cy
+            }
+            is OpPayload.DrawImage -> (b.cx + b.width * 0.5f) to (b.cy + b.height * 0.5f)
+            is OpPayload.Chart -> {
+                val right = b.cx + b.width / 2f
+                val bottom = b.cy + b.height / 2f
+                when (p.kind) {
+                    ChartKind.BAR -> right to (bottom - b.height * 0.14f)
+                    ChartKind.HBAR -> (b.cx + b.width * 0.12f) to (bottom - b.height * 0.08f)
+                    ChartKind.LINE, ChartKind.AREA -> right to (bottom - b.height * 0.14f)
+                    ChartKind.DONUT, ChartKind.PIE -> b.cx to (b.cy - min(b.width, b.height) * 0.36f)
+                    ChartKind.TABLE -> right to bottom
+                }
+            }
+            is OpPayload.Callout -> p.toX to p.toY
+            is OpPayload.Connect -> p.toX to p.toY
+            is OpPayload.Text -> {
+                val baked = getBakedText(p, timeline.compiled.fontName)
+                val left = b.cx - baked.layout.width / 2f
+                val top = b.cy - baked.layout.height / 2f
+                (left + baked.lastEndX) to (top + baked.lastEndY)
+            }
+            else -> b.cx to b.cy
+        }
+    }
+
+    private data class HandSample(val x: Float, val y: Float, val lift: Float, val velX: Float)
+
+    private fun drawSvgOp(
+        canvas: Canvas,
+        op: TimelineOp,
+        payload: OpPayload.DrawSvg,
+        baked: BakedSvg,
+        progress: Float,
+        eraseAlpha: Float,
+        effectiveScale: Float,
+        motionScale: Float
+    ): HandSample? {
+        val b = op.bounds
+        val drawSize = min(b.width, b.height)
+        val normToLogical = drawSize / com.jua.wbeditor.svg.SvgAssetRepository.CANONICAL_SIZE
+        var handSample: HandSample? = null
+
+        canvas.save()
+        canvas.translate(b.cx, b.cy)
+
+        if (baked.kind == SvgDrawKind.RASTER_WIPE && baked.rasterFallback != null) {
+            val revealW = drawSize * progress
+            canvas.save()
+            canvas.clipRect(-drawSize / 2f, -drawSize / 2f, -drawSize / 2f + revealW, drawSize / 2f)
+            scratch.rectF.set(-drawSize / 2f, -drawSize / 2f, drawSize / 2f, drawSize / 2f)
+            scratch.fillPaint.alpha = (255 * eraseAlpha).roundToInt()
+            canvas.drawBitmap(baked.rasterFallback, null, scratch.rectF, scratch.fillPaint)
+            canvas.restore()
+            if (progress < 1f) {
+                val wy = sin(progress * 24f) * (drawSize * 0.25f * motionScale)
+                handSample = HandSample(b.cx - drawSize / 2f + revealW, b.cy + wy, 0f, 0.3f)
+            }
+        } else {
+            val strokePhaseEnd = when (baked.kind) {
+                SvgDrawKind.PURE_STROKE -> 1.0f
+                SvgDrawKind.FILLED_SYNTHETIC_OUTLINE -> 0.86f
+                SvgDrawKind.HYBRID -> 0.88f
+                SvgDrawKind.RASTER_WIPE -> 1.0f
+            }
+            val strokeProg = (progress / strokePhaseEnd).coerceIn(0f, 1f)
+            val fillStart = if (baked.kind == SvgDrawKind.PURE_STROKE) 1.0f else 0.58f
+            val fillProg = if (progress > fillStart) {
+                ((progress - fillStart) / (1f - fillStart)).coerceIn(0f, 1f)
+            } else 0f
+
+            val targetLen = baked.totalLength * strokeProg
+            val minLogicalStroke = (1.6f / effectiveScale.coerceAtLeast(0.2f))
+            val scaleDampener = IconLayoutMetrics.scaleDampener(payload.scale)
+
+            canvas.save()
+            canvas.scale(normToLogical, normToLogical)
+
+            for (i in baked.contours.indices) {
+                val c = baked.contours[i]
+                if (targetLen <= c.travelStartCumulative) break
+
+                // Pen gliding along lifted parabolic arc between previous contour end and this contour start
+                if (targetLen < c.drawStartCumulative) {
+                    val travelSpan = (c.drawStartCumulative - c.travelStartCumulative).coerceAtLeast(1f)
+                    val t = ((targetLen - c.travelStartCumulative) / travelSpan).coerceIn(0f, 1f)
+                    val easeT = t * t * (3f - 2f * t)
+                    val gx = lerp(c.prevEndX, c.startX, easeT)
+                    val gy = lerp(c.prevEndY, c.startY, easeT)
+                    handSample = HandSample(
+                        x = b.cx + gx * normToLogical,
+                        y = b.cy + gy * normToLogical,
+                        lift = t,
+                        velX = ((c.startX - c.prevEndX) / 500f).coerceIn(-1f, 1f)
+                    )
+                    break
+                }
+
+                val localLen = (targetLen - c.drawStartCumulative).coerceIn(0f, c.length)
+                val complete = localLen >= c.length - 0.5f
+
+                // Draw fill smoothly as stroke phase completes
+                if (c.hasFill && fillProg > 0f) {
+                    scratch.fillPaint.color = c.fillColor
+                    scratch.fillPaint.alpha = (Color.alpha(c.fillColor) * fillProg * eraseAlpha).roundToInt()
+                    canvas.drawPath(c.path, scratch.fillPaint)
+                }
+
+                // Draw stroke (or synthetic outline for filled SVGs)
+                val shouldDrawStroke = c.hasStroke ||
+                    baked.kind == SvgDrawKind.FILLED_SYNTHETIC_OUTLINE ||
+                    payload.fillMode == SvgFillMode.OUTLINE_KEEP
+
+                if (shouldDrawStroke) {
+                    val outlineFade = if (!c.hasStroke && payload.fillMode != SvgFillMode.OUTLINE_KEEP) {
+                        1f - ((progress - strokePhaseEnd) / (1f - strokePhaseEnd).coerceAtLeast(0.01f)).coerceIn(0f, 1f)
+                    } else 1f
+                    if (outlineFade > 0.02f) {
+                        val baseColor = if (c.hasStroke && c.strokeColor != 0) c.strokeColor else payload.colorArgb
+                        scratch.strokePaint.color = baseColor
+                        scratch.strokePaint.alpha = (255 * outlineFade * eraseAlpha).roundToInt()
+                        val scaledContourNorm = c.strokeWidthNormalized * scaleDampener
+                        val sw = maxOf(
+                            payload.strokeWidth / normToLogical,
+                            scaledContourNorm,
+                            minLogicalStroke / normToLogical
+                        )
+                        scratch.strokePaint.strokeWidth = sw
+
+                        if (complete) {
+                            canvas.drawPath(c.path, scratch.strokePaint)
+                        } else {
+                            scratch.scratchPath.rewind()
+                            scratch.pathMeasure.setPath(c.path, false)
+                            scratch.pathMeasure.getSegment(0f, localLen, scratch.scratchPath, true)
+                            canvas.drawPath(scratch.scratchPath, scratch.strokePaint)
+
+                            scratch.pathMeasure.getPosTan(localLen, scratch.pos, scratch.tan)
+                            val tipX = b.cx + scratch.pos[0] * normToLogical
+                            val tipY = b.cy + scratch.pos[1] * normToLogical
+                            handSample = HandSample(tipX, tipY, lift = 0f, velX = scratch.tan[0])
+                        }
+                    }
+                }
+            }
+            canvas.restore()
+
+            // Smooth lift-off during final fill fade instead of abrupt disappearance
+            if (handSample == null && progress < 1f && baked.contours.isNotEmpty()) {
+                val last = baked.contours.last()
+                val tailT = ((progress - strokePhaseEnd) / (1f - strokePhaseEnd).coerceAtLeast(0.01f)).coerceIn(0f, 1f)
+                handSample = HandSample(
+                    x = b.cx + last.endX * normToLogical,
+                    y = b.cy + last.endY * normToLogical,
+                    lift = tailT,
+                    velX = 0f
+                )
+            }
+        }
+
+        // Optional icon caption label — placed cleanly below true visual bottom + rounded stroke cap overhang
+        if (!payload.label.isNullOrBlank() && progress > 0.45f) {
+            val labelAlpha = (((progress - 0.45f) / 0.35f).coerceIn(0f, 1f) * eraseAlpha * 255).roundToInt()
+            val minLogicalStroke = (1.6f / effectiveScale.coerceAtLeast(0.2f))
+            val scaleDampener = IconLayoutMetrics.scaleDampener(payload.scale)
+            val maxContourStroke = if (baked.kind == SvgDrawKind.RASTER_WIPE) {
+                0f
+            } else {
+                baked.contours.maxOfOrNull { it.strokeWidthNormalized * scaleDampener * normToLogical } ?: 0f
+            }
+            val effectiveStroke = if (baked.kind == SvgDrawKind.RASTER_WIPE) {
+                0f
+            } else {
+                maxOf(payload.strokeWidth, maxContourStroke, minLogicalStroke)
+            }
+            val actualMaxY = maxOf(drawSize * 0.5f, baked.contentMaxY * normToLogical)
+            val iconVisualBottom = actualMaxY + IconLayoutMetrics.svgStrokePad(effectiveStroke)
+            val textSize = IconLayoutMetrics.svgLabelTextSize(drawSize)
+            scratch.labelPaint.color = payload.colorArgb
+            scratch.labelPaint.alpha = labelAlpha
+            scratch.labelPaint.textSize = textSize
+            val fm = scratch.labelPaint.fontMetrics
+            val topAscent = -minOf(fm.ascent, fm.top)
+            val captionGap = IconLayoutMetrics.svgCaptionGap(drawSize, effectiveStroke)
+            val baselineY = iconVisualBottom + captionGap + topAscent
+            canvas.drawText(payload.label, 0f, baselineY, scratch.labelPaint)
+        }
+
+        canvas.restore()
+        return handSample
+    }
+
+    private fun drawImageOp(
+        canvas: Canvas,
+        op: TimelineOp,
+        payload: OpPayload.DrawImage,
+        bitmap: Bitmap?,
+        progress: Float,
+        eraseAlpha: Float,
+        motionScale: Float
+    ): HandSample? {
+        val b = op.bounds
+        val halfW = b.width * 0.5f
+        val halfH = b.height * 0.5f
+        val radius = payload.cornerRadius
+        val alphaInt = (255 * eraseAlpha).roundToInt()
+
+        val revealP = (progress / 0.85f).coerceIn(0f, 1f)
+        val borderP = ((progress - 0.1f) / 0.7f).coerceIn(0f, 1f)
+
+        canvas.save()
+        canvas.translate(b.cx, b.cy)
+
+        scratch.scratchPath.rewind()
+        scratch.rectF.set(-halfW, -halfH, halfW, halfH)
+        scratch.scratchPath.addRoundRect(scratch.rectF, radius, radius, Path.Direction.CW)
+
+        canvas.save()
+        canvas.clipPath(scratch.scratchPath)
+        val wipeW = b.width * revealP
+        canvas.clipRect(-halfW, -halfH, -halfW + wipeW, halfH)
+
+        if (bitmap != null && !bitmap.isRecycled) {
+            val bmpRatio = bitmap.width.toFloat() / bitmap.height.coerceAtLeast(1).toFloat()
+            val boxRatio = b.width / b.height.coerceAtLeast(1f)
+            val drawW: Float
+            val drawH: Float
+            if (bmpRatio > boxRatio) {
+                drawW = b.width
+                drawH = b.width / bmpRatio
+            } else {
+                drawH = b.height
+                drawW = b.height * bmpRatio
+            }
+            scratch.rectF.set(-drawW * 0.5f, -drawH * 0.5f, drawW * 0.5f, drawH * 0.5f)
+            scratch.fillPaint.alpha = alphaInt
+            canvas.drawBitmap(bitmap, null, scratch.rectF, scratch.fillPaint)
+        } else {
+            scratch.fillPaint.color = 0xFFE2E8F0.toInt()
+            scratch.fillPaint.alpha = alphaInt
+            canvas.drawRect(-halfW, -halfH, halfW, halfH, scratch.fillPaint)
+            scratch.labelPaint.color = 0xFF475569.toInt()
+            scratch.labelPaint.alpha = alphaInt
+            scratch.labelPaint.textSize = 26f
+            canvas.drawText(payload.path.substringAfterLast('/'), 0f, 10f, scratch.labelPaint)
+        }
+        canvas.restore()
+
+        // Frame border
+        scratch.strokePaint.color = 0xFFCBD5E1.toInt()
+        scratch.strokePaint.alpha = (alphaInt * borderP).roundToInt()
+        scratch.strokePaint.strokeWidth = 4f
+        canvas.drawRoundRect(-halfW, -halfH, halfW, halfH, radius, radius, scratch.strokePaint)
+
+        // Optional caption below photo — positioned cleanly below frame border using FontMetrics
+        if (!payload.label.isNullOrBlank() && progress > 0.45f) {
+            val labelAlpha = (((progress - 0.45f) / 0.35f).coerceIn(0f, 1f) * alphaInt).roundToInt()
+            val minDim = min(b.width, b.height)
+            val textSize = IconLayoutMetrics.imageLabelTextSize(minDim)
+            scratch.labelPaint.color = 0xFF1E293B.toInt()
+            scratch.labelPaint.alpha = labelAlpha
+            scratch.labelPaint.textSize = textSize
+            val fm = scratch.labelPaint.fontMetrics
+            val topAscent = -minOf(fm.ascent, fm.top)
+            val captionGap = IconLayoutMetrics.imageCaptionGap(minDim)
+            val baselineY = halfH + 3f + captionGap + topAscent
+            canvas.drawText(payload.label, 0f, baselineY, scratch.labelPaint)
+        }
+
+        canvas.restore()
+        return if (progress < 0.98f) {
+            val waveY = sin(revealP * 18f) * (halfH * 0.55f * motionScale)
+            HandSample(b.cx - halfW + wipeW, b.cy + waveY, lift = 0f, velX = 0.4f)
+        } else null
+    }
+
+    private fun traceMeasureSegment(
+        path: Path,
+        fraction: Float,
+        paint: Paint,
+        canvas: Canvas
+    ): HandSample? {
+        scratch.pathMeasure.setPath(path, false)
+        val total = scratch.pathMeasure.length
+        if (total <= 0.01f) return null
+        val len = total * fraction.coerceIn(0f, 1f)
+        scratch.scratchPath.rewind()
+        scratch.pathMeasure.getSegment(0f, len, scratch.scratchPath, true)
+        canvas.drawPath(scratch.scratchPath, paint)
+        return if (fraction in 0.001f..0.999f) {
+            scratch.pathMeasure.getPosTan(len, scratch.pos, scratch.tan)
+            HandSample(scratch.pos[0], scratch.pos[1], lift = 0f, velX = scratch.tan[0])
+        } else null
+    }
+
+    private fun drawChartOp(
+        canvas: Canvas,
+        op: TimelineOp,
+        payload: OpPayload.Chart,
+        progress: Float,
+        eraseAlpha: Float,
+        effectiveScale: Float
+    ): HandSample? {
+        val entries = payload.entries
+        if (entries.isEmpty()) return null
+
+        val b = op.bounds
+        val left = b.cx - b.width / 2f
+        val titleReserve = if (!payload.title.isNullOrBlank()) 46f else 0f
+        val top = b.cy - b.height / 2f + titleReserve
+        val effectiveH = (b.height - titleReserve).coerceAtLeast(120f)
+        val right = b.cx + b.width / 2f
+        val bottom = b.cy + b.height / 2f
+        val maxVal = (entries.maxOfOrNull { it.value } ?: 1f).coerceAtLeast(0.001f)
+        val alphaInt = (255 * eraseAlpha).roundToInt()
+        var handPt: HandSample? = null
+
+        if (!payload.title.isNullOrBlank()) {
+            scratch.textPaint.color = payload.textColorArgb
+            scratch.textPaint.alpha = (alphaInt * (progress * 2.2f).coerceIn(0f, 1f)).roundToInt()
+            scratch.textPaint.textSize = (b.height * 0.085f).coerceIn(24f, 36f)
+            scratch.textPaint.textAlign = Paint.Align.CENTER
+            canvas.drawText(payload.title, b.cx, (b.cy - b.height / 2f) + 28f, scratch.textPaint)
+            scratch.textPaint.textAlign = Paint.Align.LEFT
+        }
+
+        val axisStroke = maxOf(3.8f, 1.6f / effectiveScale.coerceAtLeast(0.2f))
+        scratch.strokePaint.color = payload.textColorArgb
+        scratch.strokePaint.alpha = (200 * eraseAlpha).roundToInt()
+        scratch.strokePaint.strokeWidth = axisStroke
+
+        when (payload.kind) {
+            ChartKind.BAR -> {
+                val baseY = bottom - effectiveH * 0.14f
+                val chartH = effectiveH * 0.74f
+                val step = b.width / entries.size
+                val barW = step * 0.56f
+                val firstBx = left + (step - barW) / 2f
+
+                // Phase 1 (0..0.16): trace Y-axis down to origin and X-axis across
+                val axisP = (progress / 0.16f).coerceIn(0f, 1f)
+                scratch.measurePath.rewind()
+                scratch.measurePath.moveTo(left, baseY - chartH)
+                scratch.measurePath.lineTo(left, baseY)
+                scratch.measurePath.lineTo(right, baseY)
+                val axisHand = traceMeasureSegment(scratch.measurePath, axisP, scratch.strokePaint, canvas)
+                if (progress < 0.16f) handPt = axisHand
+
+                // Phase 1b (0.16..0.20): smooth lifted return from axis right end to bar 0 start
+                if (progress in 0.16f..0.20f) {
+                    val gt = ((progress - 0.16f) / 0.04f).coerceIn(0f, 1f)
+                    val easeGt = gt * gt * (3f - 2f * gt)
+                    handPt = HandSample(lerp(right, firstBx, easeGt), baseY, lift = gt, velX = -1f)
+                }
+
+                // Phase 2 (0.20..1.00): sequential per-bar vector outline trace + fill + glide to next bar
+                val barSpan = 0.80f / entries.size
+                entries.forEachIndexed { idx, entry ->
+                    val bStart = 0.20f + idx * barSpan
+                    val localP = ((progress - bStart) / barSpan).coerceIn(0f, 1f)
+                    if (localP <= 0f) return@forEachIndexed
+
+                    val fullH = (entry.value / maxVal).coerceIn(0f, 1f) * chartH
+                    val bx = left + step * idx + (step - barW) / 2f
+                    val color = if (idx == entries.lastIndex) payload.accentArgb else payload.colorArgb
+                    scratch.rectF.set(bx, baseY - fullH, bx + barW, baseY)
+
+                    val outlineP = (localP / 0.72f).coerceIn(0f, 1f)
+                    val fillP = ((localP - 0.72f) / 0.28f).coerceIn(0f, 1f)
+
+                    if (fillP > 0f) {
+                        scratch.fillPaint.color = color
+                        scratch.fillPaint.alpha = (alphaInt * fillP).roundToInt()
+                        canvas.drawRoundRect(scratch.rectF, 10f, 10f, scratch.fillPaint)
+                    }
+
+                    scratch.measurePath.rewind()
+                    scratch.measurePath.moveTo(bx, baseY)
+                    scratch.measurePath.lineTo(bx, baseY - fullH + 10f)
+                    scratch.measurePath.quadTo(bx, baseY - fullH, bx + 10f, baseY - fullH)
+                    scratch.measurePath.lineTo(bx + barW - 10f, baseY - fullH)
+                    scratch.measurePath.quadTo(bx + barW, baseY - fullH, bx + barW, baseY - fullH + 10f)
+                    scratch.measurePath.lineTo(bx + barW, baseY)
+
+                    scratch.strokePaint.color = color
+                    scratch.strokePaint.alpha = alphaInt
+                    scratch.strokePaint.strokeWidth = axisStroke * 1.15f
+                    val barHand = traceMeasureSegment(scratch.measurePath, outlineP, scratch.strokePaint, canvas)
+
+                    if (localP < 1f) {
+                        if (outlineP < 1f && barHand != null) {
+                            handPt = barHand
+                        } else if (idx + 1 < entries.size) {
+                            val nextBx = left + step * (idx + 1) + (step - barW) / 2f
+                            val easeFill = fillP * fillP * (3f - 2f * fillP)
+                            handPt = HandSample(lerp(bx + barW, nextBx, easeFill), baseY, lift = fillP, velX = 1f)
+                        } else {
+                            handPt = HandSample(bx + barW, baseY, lift = fillP, velX = 0f)
+                        }
+                    }
+
+                    scratch.labelPaint.color = payload.textColorArgb
+                    scratch.labelPaint.alpha = (alphaInt * (localP * 2f).coerceIn(0f, 1f)).roundToInt()
+                    val labelSize = (effectiveH * 0.07f).coerceIn(18f, 32f)
+                    scratch.labelPaint.textSize = labelSize
+                    val fittedLabel = TextUtils.ellipsize(
+                        entry.label,
+                        scratch.labelPaint,
+                        (step * 0.88f).coerceAtLeast(40f),
+                        TextUtils.TruncateAt.END
+                    ).toString()
+                    canvas.drawText(fittedLabel, bx + barW / 2f, baseY + labelSize * 1.25f, scratch.labelPaint)
+                    if (fillP > 0.1f) {
+                        scratch.labelPaint.alpha = (alphaInt * fillP).roundToInt()
+                        canvas.drawText(formatCompactNumber(entry.value), bx + barW / 2f, baseY - fullH - 12f, scratch.labelPaint)
+                    }
+                }
+            }
+            ChartKind.HBAR -> {
+                val labelW = b.width * 0.24f
+                val maxBarW = b.width * 0.64f
+                val step = (effectiveH * 0.86f) / entries.size
+                val barH = step * 0.55f
+                val firstBy = top + effectiveH * 0.08f + (step - barH) / 2f
+
+                // Phase 1 (0..0.14): trace vertical baseline
+                val axisP = (progress / 0.14f).coerceIn(0f, 1f)
+                scratch.measurePath.rewind()
+                scratch.measurePath.moveTo(left + labelW, top + effectiveH * 0.06f)
+                scratch.measurePath.lineTo(left + labelW, bottom - effectiveH * 0.06f)
+                val axisHand = traceMeasureSegment(scratch.measurePath, axisP, scratch.strokePaint, canvas)
+                if (progress < 0.14f) handPt = axisHand
+
+                // Phase 1b (0.14..0.18): lifted glide back up to first bar
+                if (progress in 0.14f..0.18f) {
+                    val gt = ((progress - 0.14f) / 0.04f).coerceIn(0f, 1f)
+                    val easeGt = gt * gt * (3f - 2f * gt)
+                    handPt = HandSample(left + labelW, lerp(bottom - effectiveH * 0.06f, firstBy, easeGt), lift = gt, velX = 0f)
+                }
+
+                val barSpan = 0.82f / entries.size
+                entries.forEachIndexed { idx, entry ->
+                    val bStart = 0.18f + idx * barSpan
+                    val localP = ((progress - bStart) / barSpan).coerceIn(0f, 1f)
+                    if (localP <= 0f) return@forEachIndexed
+
+                    val bw = (entry.value / maxVal).coerceIn(0f, 1f) * maxBarW
+                    val by = top + effectiveH * 0.08f + step * idx + (step - barH) / 2f
+                    val color = chartPalette[idx % chartPalette.size]
+                    val outlineP = (localP / 0.72f).coerceIn(0f, 1f)
+                    val fillP = ((localP - 0.72f) / 0.28f).coerceIn(0f, 1f)
+
+                    if (fillP > 0f) {
+                        scratch.fillPaint.color = color
+                        scratch.fillPaint.alpha = (alphaInt * fillP).roundToInt()
+                        scratch.rectF.set(left + labelW, by, left + labelW + bw, by + barH)
+                        canvas.drawRoundRect(scratch.rectF, 10f, 10f, scratch.fillPaint)
+                    }
+
+                    scratch.measurePath.rewind()
+                    scratch.measurePath.moveTo(left + labelW, by)
+                    scratch.measurePath.lineTo(left + labelW + bw, by)
+                    scratch.measurePath.lineTo(left + labelW + bw, by + barH)
+                    scratch.measurePath.lineTo(left + labelW, by + barH)
+
+                    scratch.strokePaint.color = color
+                    scratch.strokePaint.alpha = alphaInt
+                    scratch.strokePaint.strokeWidth = axisStroke
+                    val barHand = traceMeasureSegment(scratch.measurePath, outlineP, scratch.strokePaint, canvas)
+                    if (localP < 1f) {
+                        if (outlineP < 1f && barHand != null) {
+                            handPt = barHand
+                        } else if (idx + 1 < entries.size) {
+                            val nextBy = top + effectiveH * 0.08f + step * (idx + 1) + (step - barH) / 2f
+                            val easeFill = fillP * fillP * (3f - 2f * fillP)
+                            handPt = HandSample(left + labelW, lerp(by + barH, nextBy, easeFill), lift = fillP, velX = 0f)
+                        } else {
+                            handPt = HandSample(left + labelW, by + barH, lift = fillP, velX = 0f)
+                        }
+                    }
+
+                    scratch.labelPaint.color = payload.textColorArgb
+                    scratch.labelPaint.alpha = alphaInt
+                    scratch.labelPaint.textSize = (barH * 0.52f).coerceIn(20f, 30f)
+                    canvas.drawText(entry.label, left + labelW * 0.45f, by + barH * 0.65f, scratch.labelPaint)
+                    if (fillP > 0.1f) {
+                        scratch.labelPaint.alpha = (alphaInt * fillP).roundToInt()
+                        canvas.drawText(formatCompactNumber(entry.value), left + labelW + bw + 38f, by + barH * 0.65f, scratch.labelPaint)
+                    }
+                }
+            }
+            ChartKind.DONUT, ChartKind.PIE -> {
+                val total = entries.sumOf { it.value.toDouble() }.toFloat().coerceAtLeast(0.001f)
+                val cols = entries.size.coerceIn(1, 3)
+                val legendRows = ceil(entries.size / cols.toFloat()).toInt().coerceAtLeast(1)
+                val legendSpace = legendRows * 34f + 22f
+                val pieCenterY = top + (effectiveH - legendSpace) * 0.5f
+                val radius = min(b.width, (effectiveH - legendSpace).coerceAtLeast(80f)) * 0.40f
+                scratch.rectF.set(b.cx - radius, pieCenterY - radius, b.cx + radius, pieCenterY + radius)
+                val sweepLimit = 360f * progress
+                var curAngle = -90f
+
+                entries.forEachIndexed { idx, entry ->
+                    val fullSweep = (entry.value / total) * 360f
+                    val drawn = (sweepLimit - (curAngle + 90f)).coerceIn(0f, fullSweep)
+                    if (drawn > 0.2f) {
+                        val color = if (idx == 0) payload.colorArgb else chartPalette[idx % chartPalette.size]
+                        if (payload.kind == ChartKind.DONUT) {
+                            scratch.strokePaint.color = color
+                            scratch.strokePaint.alpha = alphaInt
+                            scratch.strokePaint.strokeWidth = radius * 0.36f
+                            scratch.strokePaint.strokeCap = Paint.Cap.BUTT
+                            canvas.drawArc(scratch.rectF, curAngle, drawn - 1.5f.coerceAtMost(drawn * 0.2f), false, scratch.strokePaint)
+                            scratch.strokePaint.strokeCap = Paint.Cap.ROUND
+                        } else {
+                            scratch.fillPaint.color = color
+                            scratch.fillPaint.alpha = alphaInt
+                            canvas.drawArc(scratch.rectF, curAngle, drawn, true, scratch.fillPaint)
+                            scratch.strokePaint.color = Color.WHITE
+                            scratch.strokePaint.alpha = (180 * eraseAlpha).roundToInt()
+                            scratch.strokePaint.strokeWidth = 3.5f
+                            canvas.drawArc(scratch.rectF, curAngle, drawn, true, scratch.strokePaint)
+                        }
+                        if (drawn < fullSweep || idx == entries.lastIndex) {
+                            val rad = Math.toRadians((curAngle + drawn).toDouble())
+                            handPt = HandSample(
+                                x = b.cx + cos(rad).toFloat() * radius,
+                                y = pieCenterY + sin(rad).toFloat() * radius,
+                                lift = 0f,
+                                velX = -sin(rad).toFloat()
+                            )
+                        }
+                    }
+                    curAngle += fullSweep
+                }
+
+                val legendTopY = pieCenterY + radius + 34f
+                val colW = b.width / cols
+                val legendAlpha = (alphaInt * (progress * 1.5f).coerceIn(0f, 1f)).roundToInt()
+                scratch.labelPaint.textSize = if (entries.size > 4) 20f else 23f
+                entries.forEachIndexed { idx, entry ->
+                    val row = idx / cols
+                    val col = idx % cols
+                    val cellCenterX = left + colW * col + colW * 0.5f
+                    val ly = legendTopY + row * 34f
+                    val color = if (idx == 0) payload.colorArgb else chartPalette[idx % chartPalette.size]
+                    val labelStr = TextUtils.ellipsize(
+                        "${entry.label} (${formatCompactNumber(entry.value)})",
+                        scratch.labelPaint,
+                        (colW - 26f).coerceAtLeast(48f),
+                        TextUtils.TruncateAt.END
+                    ).toString()
+                    val textW = scratch.labelPaint.measureText(labelStr)
+                    val dotX = (cellCenterX - textW * 0.5f - 12f).coerceAtLeast(left + 8f)
+                    scratch.fillPaint.color = color
+                    scratch.fillPaint.alpha = legendAlpha
+                    canvas.drawCircle(dotX, ly - 7f, 6.5f, scratch.fillPaint)
+
+                    scratch.labelPaint.color = payload.textColorArgb
+                    scratch.labelPaint.alpha = legendAlpha
+                    canvas.drawText(labelStr, cellCenterX + 4f, ly, scratch.labelPaint)
+                }
+            }
+            ChartKind.LINE, ChartKind.AREA -> {
+                val baseY = bottom - effectiveH * 0.14f
+                val chartH = effectiveH * 0.72f
+                val firstPtY = baseY - (entries[0].value / maxVal).coerceIn(0f, 1f) * chartH
+
+                // Phase 1 (0..0.16): trace Y-axis + X-axis with PathMeasure
+                val axisP = (progress / 0.16f).coerceIn(0f, 1f)
+                scratch.measurePath.rewind()
+                scratch.measurePath.moveTo(left, top + effectiveH * 0.1f)
+                scratch.measurePath.lineTo(left, baseY)
+                scratch.measurePath.lineTo(right, baseY)
+                val axisHand = traceMeasureSegment(scratch.measurePath, axisP, scratch.strokePaint, canvas)
+                if (progress < 0.16f) handPt = axisHand
+
+                // Phase 1b (0.16..0.22): lifted glide from axis end (right, baseY) to first data point (left, firstPtY)
+                if (progress in 0.16f..0.22f) {
+                    val gt = ((progress - 0.16f) / 0.06f).coerceIn(0f, 1f)
+                    val easeGt = gt * gt * (3f - 2f * gt)
+                    handPt = HandSample(lerp(right, left, easeGt), lerp(baseY, firstPtY, easeGt), lift = gt, velX = -1f)
+                }
+
+                // Phase 2 (0.22..1.0): trace data line sequentially with PathMeasure
+                val lineP = ((progress - 0.22f) / 0.78f).coerceIn(0f, 1f)
+                val step = b.width / (entries.size - 1).coerceAtLeast(1)
+                if (lineP > 0f) {
+                    scratch.measurePath.rewind()
+                    entries.forEachIndexed { idx, entry ->
+                        val px = left + step * idx
+                        val py = baseY - (entry.value / maxVal).coerceIn(0f, 1f) * chartH
+                        if (idx == 0) scratch.measurePath.moveTo(px, py) else scratch.measurePath.lineTo(px, py)
+                    }
+
+                    scratch.pathMeasure.setPath(scratch.measurePath, false)
+                    val len = scratch.pathMeasure.length
+                    val targetLen = len * lineP
+                    scratch.scratchPath.rewind()
+                    scratch.pathMeasure.getSegment(0f, targetLen, scratch.scratchPath, true)
+
+                    if (payload.kind == ChartKind.AREA && targetLen > 1f) {
+                        scratch.pathMeasure.getPosTan(targetLen, scratch.pos, null)
+                        val areaPath = Path(scratch.scratchPath).apply {
+                            lineTo(scratch.pos[0], baseY)
+                            lineTo(left, baseY)
+                            close()
+                        }
+                        scratch.fillPaint.color = payload.colorArgb
+                        scratch.fillPaint.alpha = (60 * eraseAlpha).roundToInt()
+                        canvas.drawPath(areaPath, scratch.fillPaint)
+                    }
+
+                    scratch.strokePaint.color = payload.colorArgb
+                    scratch.strokePaint.alpha = alphaInt
+                    scratch.strokePaint.strokeWidth = maxOf(6f, axisStroke * 1.5f)
+                    canvas.drawPath(scratch.scratchPath, scratch.strokePaint)
+
+                    if (lineP < 1f) {
+                        scratch.pathMeasure.getPosTan(targetLen, scratch.pos, scratch.tan)
+                        handPt = HandSample(scratch.pos[0], scratch.pos[1], lift = 0f, velX = scratch.tan[0])
+                    }
+                }
+
+                entries.forEachIndexed { idx, entry ->
+                    val px = left + step * idx
+                    val py = baseY - (entry.value / maxVal).coerceIn(0f, 1f) * chartH
+                    val dotThreshold = idx.toFloat() / (entries.size - 1).coerceAtLeast(1)
+                    if (lineP >= dotThreshold && lineP > 0f) {
+                        scratch.fillPaint.color = payload.accentArgb
+                        scratch.fillPaint.alpha = alphaInt
+                        canvas.drawCircle(px, py, 9f, scratch.fillPaint)
+                    }
+                    scratch.labelPaint.color = payload.textColorArgb
+                    scratch.labelPaint.alpha = alphaInt
+                    scratch.labelPaint.textSize = (effectiveH * 0.068f).coerceIn(18f, 24f)
+                    val fitted = TextUtils.ellipsize(
+                        entry.label,
+                        scratch.labelPaint,
+                        (step * 0.90f).coerceAtLeast(36f),
+                        TextUtils.TruncateAt.END
+                    ).toString()
+                    canvas.drawText(fitted, px, baseY + 34f, scratch.labelPaint)
+                }
+            }
+            ChartKind.TABLE -> {
+                val totalRows = entries.size + 1
+                val rowH = effectiveH / totalRows
+                val rowSpan = 1f / totalRows
+                for (r in 0 until totalRows) {
+                    val rStart = r * rowSpan
+                    val localP = ((progress - rStart) / rowSpan).coerceIn(0f, 1f)
+                    if (localP <= 0f) break
+
+                    val ry = top + r * rowH
+                    val lineP = (localP / 0.80f).coerceIn(0f, 1f)
+                    val returnP = ((localP - 0.80f) / 0.20f).coerceIn(0f, 1f)
+
+                    scratch.strokePaint.color = payload.textColorArgb
+                    scratch.strokePaint.alpha = (130 * eraseAlpha).roundToInt()
+                    scratch.strokePaint.strokeWidth = 2.5f
+                    val lineEndX = lerp(left, right, lineP)
+                    canvas.drawLine(left, ry + rowH, lineEndX, ry + rowH, scratch.strokePaint)
+                    if (localP < 1f) {
+                        if (lineP < 1f) {
+                            handPt = HandSample(lineEndX, ry + rowH, lift = 0f, velX = 1f)
+                        } else if (r + 1 < totalRows) {
+                            val easeRet = returnP * returnP * (3f - 2f * returnP)
+                            handPt = HandSample(
+                                lerp(right, left, easeRet),
+                                lerp(ry + rowH, ry + rowH * 2f, easeRet),
+                                lift = returnP,
+                                velX = -1f
+                            )
+                        } else {
+                            handPt = HandSample(right, ry + rowH, lift = returnP, velX = 0f)
+                        }
+                    }
+
+                    scratch.labelPaint.color = if (r == 0) payload.colorArgb else payload.textColorArgb
+                    scratch.labelPaint.alpha = (alphaInt * (lineP * 1.4f).coerceIn(0f, 1f)).roundToInt()
+                    scratch.labelPaint.textSize = (rowH * 0.44f).coerceIn(22f, 34f)
+                    if (r == 0) {
+                        canvas.drawText("Metric", left + b.width * 0.25f, ry + rowH * 0.65f, scratch.labelPaint)
+                        canvas.drawText("Value", left + b.width * 0.75f, ry + rowH * 0.65f, scratch.labelPaint)
+                    } else {
+                        val e = entries[r - 1]
+                        canvas.drawText(e.label, left + b.width * 0.25f, ry + rowH * 0.65f, scratch.labelPaint)
+                        canvas.drawText(formatCompactNumber(e.value), left + b.width * 0.75f, ry + rowH * 0.65f, scratch.labelPaint)
+                    }
+                }
+            }
+        }
+        return handPt
+    }
+
+    private fun drawCounterOp(
+        canvas: Canvas,
+        op: TimelineOp,
+        payload: OpPayload.Counter,
+        progress: Float,
+        eraseAlpha: Float
+    ) {
+        val current = lerp(payload.fromValue, payload.toValue, progress)
+        val formatted = if (payload.decimals == 0) {
+            "${payload.prefix}${current.roundToInt()}${payload.suffix}"
+        } else {
+            val fmt = String.format(Locale.US, "%.${payload.decimals}f", current)
+            "${payload.prefix}$fmt${payload.suffix}"
+        }
+        val b = op.bounds
+        scratch.textPaint.color = payload.colorArgb
+        scratch.textPaint.alpha = (255 * eraseAlpha).roundToInt()
+        scratch.textPaint.textSize = payload.fontSize
+        scratch.textPaint.textAlign = Paint.Align.CENTER
+        canvas.drawText(formatted, b.cx, b.cy, scratch.textPaint)
+
+        if (!payload.label.isNullOrBlank()) {
+            scratch.labelPaint.color = payload.colorArgb
+            scratch.labelPaint.alpha = (200 * eraseAlpha).roundToInt()
+            scratch.labelPaint.textSize = (payload.fontSize * 0.34f).coerceIn(24f, 40f)
+            canvas.drawText(payload.label, b.cx, b.cy + payload.fontSize * 0.52f, scratch.labelPaint)
+        }
+    }
+
+    private fun getBakedText(payload: OpPayload.Text, fontName: String = "sans"): BakedTextLayout {
+        val maxW = payload.maxWidth.roundToInt().coerceAtLeast(100)
+        val key = TextCacheKey(payload.content, payload.fontSize, maxW, payload.alignCenter, fontName)
+        scratch.bakedTextCache.get(key)?.let { return it }
+        return TextPathBaker.bake(
+            content = payload.content,
+            textPaint = scratch.textPaint,
+            fontSize = payload.fontSize,
+            maxWidth = maxW,
+            alignCenter = payload.alignCenter
+        ).also { scratch.bakedTextCache.put(key, it) }
+    }
+
+    private fun drawTextOp(
+        canvas: Canvas,
+        op: TimelineOp,
+        payload: OpPayload.Text,
+        fontName: String,
+        progress: Float,
+        eraseAlpha: Float,
+        effectiveScale: Float,
+        motionScale: Float
+    ): HandSample? {
+        val b = op.bounds
+        val maxW = payload.maxWidth.roundToInt().coerceAtLeast(100)
+
+        if (payload.style == TextAnimStyle.WRITE) {
+            if (payload.content.isBlank()) return null
+            val baked = getBakedText(payload, fontName)
+            val layout = baked.layout
+            val left = b.cx - layout.width / 2f
+            val top = b.cy - layout.height / 2f
+            val baseAlpha = (255 * eraseAlpha).roundToInt()
+
+            if (baked.totalLength <= 0.1f || baked.glyphs.isEmpty() || progress >= 0.999f) {
+                scratch.textPaint.textSize = payload.fontSize
+                scratch.textPaint.color = payload.colorArgb
+                scratch.textPaint.alpha = baseAlpha
+                scratch.textPaint.textAlign = Paint.Align.LEFT
+                canvas.save()
+                canvas.translate(left, top)
+                layout.draw(canvas)
+                canvas.restore()
+                return null
+            }
+
+            val targetLen = baked.totalLength * progress.coerceIn(0f, 1f)
+            val outlineStrokeW = maxOf(
+                (payload.fontSize * 0.042f).coerceIn(1.8f, 4.2f),
+                1.4f / effectiveScale.coerceAtLeast(0.2f)
+            )
+            var penTip: HandSample? = null
+
+            canvas.save()
+            canvas.translate(left, top)
+
+            for (glyph in baked.glyphs) {
+                if (targetLen <= glyph.travelStartCumulative) break
+
+                // Lifted glide between letters / spaces / line breaks
+                if (targetLen < glyph.drawStartCumulative) {
+                    val travelSpan = (glyph.drawStartCumulative - glyph.travelStartCumulative).coerceAtLeast(1f)
+                    val t = ((targetLen - glyph.travelStartCumulative) / travelSpan).coerceIn(0f, 1f)
+                    val easeT = t * t * (3f - 2f * t)
+                    val gx = lerp(glyph.prevEndX, glyph.firstStartX, easeT)
+                    val gy = lerp(glyph.prevEndY, glyph.firstStartY, easeT)
+                    penTip = HandSample(
+                        x = left + gx,
+                        y = top + gy,
+                        lift = t,
+                        velX = ((glyph.firstStartX - glyph.prevEndX) / 240f).coerceIn(-1f, 1f)
+                    )
+                    break
+                }
+
+                // Fallback for bitmap/color emoji glyphs without vector outlines
+                if (glyph.fallbackText != null) {
+                    val glyphProg = ((targetLen - glyph.drawStartCumulative) / glyph.drawLength.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                    scratch.textPaint.textSize = payload.fontSize
+                    scratch.textPaint.color = payload.colorArgb
+                    scratch.textPaint.alpha = (baseAlpha * glyphProg).roundToInt()
+                    scratch.textPaint.textAlign = Paint.Align.LEFT
+                    canvas.drawText(glyph.fallbackText, glyph.fallbackX, glyph.fallbackBaselineY, scratch.textPaint)
+                    if (glyphProg < 1f) {
+                        val px = lerp(glyph.firstStartX, glyph.lastEndX, glyphProg)
+                        penTip = HandSample(left + px, top + glyph.firstStartY, lift = 0f, velX = 0.4f)
+                    }
+                    continue
+                }
+
+                // Finished letter -> solid crisp glyph fill
+                if (targetLen >= glyph.drawEndCumulative - 0.1f) {
+                    scratch.fillPaint.color = payload.colorArgb
+                    scratch.fillPaint.alpha = baseAlpha
+                    canvas.drawPath(glyph.fullPath, scratch.fillPaint)
+                    continue
+                }
+
+                // Actively tracing this letter's actual glyph contours with PathMeasure
+                val glyphProg = ((targetLen - glyph.drawStartCumulative) / glyph.drawLength.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                val fillStart = 0.72f
+                val fillProg = if (glyphProg > fillStart) {
+                    ((glyphProg - fillStart) / (1f - fillStart)).coerceIn(0f, 1f)
+                } else 0f
+
+                if (fillProg > 0f) {
+                    scratch.fillPaint.color = payload.colorArgb
+                    scratch.fillPaint.alpha = (baseAlpha * fillProg).roundToInt()
+                    canvas.drawPath(glyph.fullPath, scratch.fillPaint)
+                }
+
+                val strokeAlpha = (baseAlpha * (1f - fillProg * 0.85f)).roundToInt()
+                scratch.strokePaint.color = payload.colorArgb
+                scratch.strokePaint.alpha = strokeAlpha
+                scratch.strokePaint.strokeWidth = outlineStrokeW
+
+                for (c in glyph.contours) {
+                    if (targetLen <= c.travelStartCumulative) break
+
+                    if (targetLen < c.drawStartCumulative) {
+                        val cSpan = (c.drawStartCumulative - c.travelStartCumulative).coerceAtLeast(1f)
+                        val t = ((targetLen - c.travelStartCumulative) / cSpan).coerceIn(0f, 1f)
+                        val easeT = t * t * (3f - 2f * t)
+                        val gx = lerp(c.prevEndX, c.startX, easeT)
+                        val gy = lerp(c.prevEndY, c.startY, easeT)
+                        penTip = HandSample(
+                            x = left + gx,
+                            y = top + gy,
+                            lift = t,
+                            velX = ((c.startX - c.prevEndX) / 200f).coerceIn(-1f, 1f)
+                        )
+                        break
+                    }
+
+                    val localLen = (targetLen - c.drawStartCumulative).coerceIn(0f, c.length)
+                    if (localLen >= c.length - 0.5f) {
+                        if (strokeAlpha > 2) {
+                            canvas.drawPath(c.path, scratch.strokePaint)
+                        }
+                    } else {
+                        if (strokeAlpha > 2) {
+                            scratch.scratchPath.rewind()
+                            scratch.pathMeasure.setPath(c.path, false)
+                            scratch.pathMeasure.getSegment(0f, localLen, scratch.scratchPath, true)
+                            canvas.drawPath(scratch.scratchPath, scratch.strokePaint)
+                        } else {
+                            scratch.pathMeasure.setPath(c.path, false)
+                        }
+
+                        scratch.pathMeasure.getPosTan(localLen, scratch.pos, scratch.tan)
+                        penTip = HandSample(
+                            x = left + scratch.pos[0],
+                            y = top + scratch.pos[1],
+                            lift = 0f,
+                            velX = scratch.tan[0]
+                        )
+                        break
+                    }
+                }
+            }
+
+            canvas.restore()
+            return penTip
+        }
+
+        val displayStr = if (payload.style == TextAnimStyle.TYPE) {
+            val count = (payload.content.length * progress).roundToInt().coerceIn(0, payload.content.length)
+            payload.content.substring(0, count)
+        } else {
+            payload.content
+        }
+        if (displayStr.isEmpty()) return HandSample(b.cx, b.cy, 0f, 0f)
+
+        scratch.textPaint.textSize = payload.fontSize
+        scratch.textPaint.color = payload.colorArgb
+        scratch.textPaint.textAlign = Paint.Align.LEFT
+
+        val key = TextCacheKey(displayStr, payload.fontSize, maxW, payload.alignCenter, fontName)
+        val layout = scratch.textCache.get(key) ?: StaticLayout.Builder
+            .obtain(displayStr, 0, displayStr.length, scratch.textPaint, maxW)
+            .setAlignment(if (payload.alignCenter) Layout.Alignment.ALIGN_CENTER else Layout.Alignment.ALIGN_NORMAL)
+            .setIncludePad(false)
+            .build()
+            .also { scratch.textCache.put(key, it) }
+
+        val lw = layout.width.toFloat()
+        val lh = layout.height.toFloat()
+        val left = b.cx - lw / 2f
+        val top = b.cy - lh / 2f
+
+        val alpha = when (payload.style) {
+            TextAnimStyle.FADE, TextAnimStyle.POP -> (255 * progress * eraseAlpha).roundToInt()
+            else -> (255 * eraseAlpha).roundToInt()
+        }
+        scratch.textPaint.alpha = alpha
+
+        canvas.save()
+        if (payload.style == TextAnimStyle.POP) {
+            val bounceDelta = (0.3f * motionScale).coerceIn(0f, 0.75f)
+            val s = (1f - bounceDelta) + bounceDelta * op.easing.apply(progress)
+            canvas.translate(b.cx, b.cy)
+            canvas.scale(s, s)
+            canvas.translate(-b.cx, -b.cy)
+        }
+
+        var highlightTip: HandSample? = null
+        if (payload.style == TextAnimStyle.HIGHLIGHT && layout.lineCount > 0) {
+            val padX = payload.fontSize * 0.16f
+            val lineWidths = FloatArray(layout.lineCount) { i ->
+                (layout.getLineRight(i) - layout.getLineLeft(i)).coerceAtLeast(1f)
+            }
+            val totalSpanW = lineWidths.sum().coerceAtLeast(1f)
+            var targetSpan = totalSpanW * progress.coerceIn(0f, 1f)
+
+            scratch.fillPaint.color = payload.highlightArgb
+            scratch.fillPaint.alpha = (165 * eraseAlpha).roundToInt()
+
+            for (i in 0 until layout.lineCount) {
+                if (targetSpan <= 0f) break
+                val lineW = lineWidths[i]
+                val frac = (targetSpan / lineW).coerceIn(0f, 1f)
+                val lx = left + layout.getLineLeft(i) - padX
+                val rx = left + layout.getLineLeft(i) + (lineW + padX * 2f) * frac
+                val lTop = top + layout.getLineTop(i) + 4f
+                val lBot = top + layout.getLineBottom(i) - 4f
+                scratch.rectF.set(lx, lTop, rx, lBot)
+                canvas.drawRoundRect(scratch.rectF, 8f, 8f, scratch.fillPaint)
+                if (frac < 1f || i == layout.lineCount - 1) {
+                    if (progress < 1f) {
+                        highlightTip = HandSample(rx, (lTop + lBot) * 0.5f, lift = 0f, velX = 0.7f)
+                    }
+                }
+                targetSpan -= lineW
+            }
+        }
+
+        canvas.translate(left, top)
+        layout.draw(canvas)
+        canvas.restore()
+        return highlightTip
+    }
+
+    private fun drawCalloutOp(
+        canvas: Canvas,
+        payload: OpPayload.Callout,
+        progress: Float,
+        eraseAlpha: Float,
+        effectiveScale: Float,
+        motionScale: Float
+    ): HandSample? {
+        val alphaInt = (255 * eraseAlpha).roundToInt()
+
+        // Measure badge pill first so the arrow tail begins cleanly outside the pill border
+        scratch.labelPaint.textSize = 32f
+        val tw = scratch.labelPaint.measureText(payload.content) + 42f
+        val pillHalfW = tw * 0.5f
+        val pillHalfH = 28f
+        val pillPad = 6f
+
+        val rawDx = payload.toX - payload.fromX
+        val rawDy = payload.toY - payload.fromY
+        val rawDist = kotlin.math.hypot(rawDx, rawDy)
+        val (startX, startY) = if (rawDist > 1f) {
+            val ux = rawDx / rawDist
+            val uy = rawDy / rawDist
+            val tx = if (kotlin.math.abs(ux) > 1e-5f) (pillHalfW + pillPad) / kotlin.math.abs(ux) else Float.POSITIVE_INFINITY
+            val ty = if (kotlin.math.abs(uy) > 1e-5f) (pillHalfH + pillPad) / kotlin.math.abs(uy) else Float.POSITIVE_INFINITY
+            val exitDist = minOf(tx, ty).coerceAtMost((rawDist - 20f).coerceAtLeast(0f))
+            (payload.fromX + ux * exitDist) to (payload.fromY + uy * exitDist)
+        } else {
+            payload.fromX to payload.fromY
+        }
+
+        val dx = payload.toX - startX
+        val dy = payload.toY - startY
+        val chord = kotlin.math.hypot(dx, dy).coerceAtLeast(1f)
+        val bow = minOf(36f, chord * 0.20f) * motionScale
+        val (ctrlX, ctrlY) = if (kotlin.math.abs(dx) >= kotlin.math.abs(dy)) {
+            ((startX + payload.toX) * 0.5f) to ((startY + payload.toY) * 0.5f - bow)
+        } else {
+            val sideSign = if (dx >= 0f) 1f else -1f
+            ((startX + payload.toX) * 0.5f + sideSign * bow) to ((startY + payload.toY) * 0.5f)
+        }
+
+        scratch.measurePath.rewind()
+        scratch.measurePath.moveTo(startX, startY)
+        scratch.measurePath.quadTo(ctrlX, ctrlY, payload.toX, payload.toY)
+
+        val arrowProg = ((progress - 0.15f) / 0.85f).coerceIn(0f, 1f)
+        scratch.pathMeasure.setPath(scratch.measurePath, false)
+        val total = scratch.pathMeasure.length
+        val curLen = total * arrowProg
+        scratch.scratchPath.rewind()
+        scratch.pathMeasure.getSegment(0f, curLen, scratch.scratchPath, true)
+
+        scratch.strokePaint.color = payload.colorArgb
+        scratch.strokePaint.alpha = alphaInt
+        scratch.strokePaint.strokeWidth = maxOf(5.5f, 1.8f / effectiveScale.coerceAtLeast(0.2f))
+        canvas.drawPath(scratch.scratchPath, scratch.strokePaint)
+
+        scratch.pathMeasure.getPosTan(curLen, scratch.pos, scratch.tan)
+        if (arrowProg > 0.82f) {
+            drawArrowHead(canvas, scratch.pos[0], scratch.pos[1], scratch.tan[0], scratch.tan[1], payload.colorArgb, alphaInt, 20f)
+        }
+
+        // Badge pill at callout origin
+        val badgeProg = (progress / 0.35f).coerceIn(0f, 1f)
+        val badgeAlpha = (alphaInt * badgeProg).roundToInt()
+        scratch.fillPaint.color = payload.colorArgb
+        scratch.fillPaint.alpha = badgeAlpha
+        scratch.rectF.set(payload.fromX - pillHalfW, payload.fromY - pillHalfH, payload.fromX + pillHalfW, payload.fromY + pillHalfH)
+        canvas.drawRoundRect(scratch.rectF, 24f, 24f, scratch.fillPaint)
+
+        scratch.labelPaint.color = Color.WHITE
+        scratch.labelPaint.alpha = badgeAlpha
+        canvas.drawText(payload.content, payload.fromX, payload.fromY + 11f, scratch.labelPaint)
+
+        return HandSample(scratch.pos[0], scratch.pos[1], lift = 0f, velX = scratch.tan[0])
+    }
+
+    private fun drawConnectOp(
+        canvas: Canvas,
+        payload: OpPayload.Connect,
+        progress: Float,
+        eraseAlpha: Float,
+        effectiveScale: Float,
+        motionScale: Float
+    ): HandSample? {
+        val alphaInt = (255 * eraseAlpha).roundToInt()
+        scratch.measurePath.rewind()
+        scratch.measurePath.moveTo(payload.fromX, payload.fromY)
+        if (payload.curved) {
+            val dx = payload.toX - payload.fromX
+            val dy = payload.toY - payload.fromY
+            val chord = kotlin.math.hypot(dx, dy).coerceAtLeast(1f)
+            val bow = minOf(56f, chord * 0.18f) * motionScale
+            if (kotlin.math.abs(dx) >= kotlin.math.abs(dy) * 0.5f) {
+                val midX = (payload.fromX + payload.toX) * 0.5f
+                val midY = (payload.fromY + payload.toY) * 0.5f - bow
+                scratch.measurePath.quadTo(midX, midY, payload.toX, payload.toY)
+            } else {
+                val sideSign = if (dx >= 0f) 1f else -1f
+                val midX = (payload.fromX + payload.toX) * 0.5f + sideSign * bow
+                val midY = (payload.fromY + payload.toY) * 0.5f
+                scratch.measurePath.quadTo(midX, midY, payload.toX, payload.toY)
+            }
+        } else {
+            scratch.measurePath.lineTo(payload.toX, payload.toY)
+        }
+
+        scratch.pathMeasure.setPath(scratch.measurePath, false)
+        val curLen = scratch.pathMeasure.length * progress
+        scratch.scratchPath.rewind()
+        scratch.pathMeasure.getSegment(0f, curLen, scratch.scratchPath, true)
+
+        scratch.strokePaint.color = payload.colorArgb
+        scratch.strokePaint.alpha = alphaInt
+        scratch.strokePaint.strokeWidth = maxOf(5f, 1.6f / effectiveScale.coerceAtLeast(0.2f))
+        if (payload.dashed) {
+            scratch.strokePaint.pathEffect = DashPathEffect(floatArrayOf(18f, 12f), 0f)
+        }
+        canvas.drawPath(scratch.scratchPath, scratch.strokePaint)
+        if (payload.dashed) {
+            scratch.strokePaint.pathEffect = null
+        }
+
+        scratch.pathMeasure.getPosTan(curLen, scratch.pos, scratch.tan)
+        if (progress > 0.78f) {
+            drawArrowHead(canvas, scratch.pos[0], scratch.pos[1], scratch.tan[0], scratch.tan[1], payload.colorArgb, alphaInt, 18f)
+        }
+        return HandSample(scratch.pos[0], scratch.pos[1], lift = 0f, velX = scratch.tan[0])
+    }
+
+    private fun drawArrowHead(
+        canvas: Canvas,
+        x: Float,
+        y: Float,
+        dx: Float,
+        dy: Float,
+        color: Int,
+        alpha: Int,
+        size: Float
+    ) {
+        val angle = atan2(dy, dx)
+        val a1 = angle + Math.toRadians(150.0).toFloat()
+        val a2 = angle - Math.toRadians(150.0).toFloat()
+        scratch.scratchPath.rewind()
+        scratch.scratchPath.moveTo(x, y)
+        scratch.scratchPath.lineTo(x + cos(a1) * size, y + sin(a1) * size)
+        scratch.scratchPath.lineTo(x + cos(a2) * size, y + sin(a2) * size)
+        scratch.scratchPath.close()
+        scratch.fillPaint.color = color
+        scratch.fillPaint.alpha = alpha
+        canvas.drawPath(scratch.scratchPath, scratch.fillPaint)
+    }
+
+    private fun drawSubtleBoardTexture(canvas: Canvas, bgColor: Int, logW: Float, logH: Float) {
+        val isDark = Color.luminance(bgColor) < 0.35f
+        scratch.fillPaint.color = if (isDark) 0x14FFFFFF else 0x0E0F172A
+        val step = 80f
+        var y = step
+        while (y < logH) {
+            var x = step
+            while (x < logW) {
+                canvas.drawCircle(x, y, 1.6f, scratch.fillPaint)
+                x += step
+            }
+            y += step
+        }
+    }
+
+    private fun lerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t
+
+    private fun formatCompactNumber(v: Float): String {
+        return if (v % 1f == 0f) v.roundToInt().toString()
+        else String.format(Locale.US, "%.1f", v)
+    }
+}

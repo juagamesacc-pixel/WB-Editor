@@ -355,6 +355,10 @@ class ScreenshotRenderer(
         is OpPayload.Connect -> "connect"
         is OpPayload.Erase -> "erase"
         is OpPayload.Camera -> "camera"
+        is OpPayload.Card -> "card"
+        is OpPayload.Shape -> "shape_${payload.kind.dslName}"
+        is OpPayload.Formula -> "formula"
+        is OpPayload.Animate -> "animate"
     }
 
     private fun decodeSampledBitmap(file: File, maxDim: Int): Bitmap? {

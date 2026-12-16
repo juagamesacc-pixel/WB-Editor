@@ -25,23 +25,28 @@ Rules: 2-space indent under @scene; sequential by default; +0.3s overlaps previo
 Headers:
 @canvas 1920x1080   # or 1080x1920 (9:16), 1080x1080 (1:1)
 @fps 30
-@theme whiteboard_modern   # whiteboard_modern | warm_paper | dark_slate
+@theme notebook_paper      # whiteboard_modern | warm_paper | dark_slate | notebook_paper | notebook_dark
 @hand marker               # marker | stylus | none
 @font sans                 # sans | serif | mono | hand | condensed
 
 Scene & Commands:
-@scene intro | bg:#FAFAFA | music:"track.mp3"
-  #id:hero draw icon:rocket "Launch" at (380, 540) scale:1.3 in 1.2s color:#3B5BDB
+@scene intro | pattern:dots_dense | grain:0.4 | vignette:0.15 | voice:"..." | voice_file:"narration.wav" | music:"track.mp3"
+  #id:hero draw icon:rocket "Launch" at (380, 540) scale:1.3 in 1.2s color:#3B5BDB shadow:card material:paper
+  #id:orb shape orbital at (640, 540) size:(240, 240) fill:#60A5FA color:#2C5282 rings:3 in 0.8s
+  #id:card1 card at (1360, 520) size:(540, 320) fill:#FBF8F1 border:#2C5282 radius:20 shadow:card title:"Key Principle" divider:true
+    text "**Hund's Rule**: fill orbitals _{singly} first." size:30 color:#1E242B
+    formula "\\frac{1}{2}(10 - 6) = 2" size:46 sticker:true sticker_color:#FFFFFF
   +0.3s #id:bars chart bar [Q1:20, Q2:48, Q3:85] title:"Growth" at (1220, 540) size:(760, 460) in 1.4s
   callout "4.2x!" to bars.item[2] color:#E03131 in 0.6s
-  connect hero to bars color:#475569 dashed:true in 0.6s
+  connect hero to bars color:#475569 route:elbow arrows:both head:open dashed:true in 0.6s
+  animate #orb move:(120, -20) scale:1.15 rotate:15 in 0.8s ease:cubic_in_out
   counter 0 to 85 "Growth" at (420, 820) suffix:"%" in 1.1s
-  text "Headline" at (960, 140) size:64 style:write in 0.8s
+  text "Headline **Bold** \\sigma_{1s}" at (960, 140) size:64 style:highlight material:watercolor in 0.8s
   row gap:40 margin:140
     draw icon:server "API"
     draw icon:database "Data"
-  camera zoom:1.25 to bars.item[2] in 0.8s ease:cubic_out
-  sfx chime
+  camera zoom:1.25 tilt_x:12 tilt_y:-6 roll:2 to bars.item[2] in 0.8s ease:cubic_out
+  sfx paper_slide   # whoosh | pop | soft_pop | chime | tick | scribble | swipe | ink_swipe | paper_slide | erase | none
   wait 0.5s
   transition push_left in 0.5s   # wipe_left | wipe_right | push_left | push_right | fade | zoom_out
 
@@ -148,6 +153,32 @@ Output ONLY the raw script inside a code block.
   text "Your Title Here" at (960, 220) size:68 color:#141820 in 0.8s
   draw icon:sparkles "Idea" at (960, 580) scale:1.5 color:#3B5BDB in 1.2s
   wait 0.6s
+""".trimIndent()
+        ),
+        StarterTemplate(
+            id = "tpl_notebook_explainer",
+            title = "Notebook Science Explainer",
+            subtitle = "Dot-grid notebook, tactile cards, orbitals, formulas & 2.5D tilt",
+            aspectLabel = "16:9",
+            aspectRatio = "16:9",
+            script = """
+@canvas 1920x1080
+@fps 30
+@theme notebook_paper
+@hand none
+
+@scene orbitals | pattern:dots_dense | grain:0.4 | vignette:0.15 | voice:"Molecular Orbital Theory combines atomic orbitals into bonding states."
+  text "**Molecular Orbital Theory**: *From Particles to Waves*" at (960, 110) size:56 color:#2C5282 in 0.7s
+  #id:ha shape orbital at (480, 540) size:(260, 260) fill:#60A5FA color:#2C5282 rings:3 in 0.8s
+  +0.2s #id:hb shape orbital at (1040, 540) size:(260, 260) fill:#60A5FA color:#2C5282 rings:3 in 0.8s
+  +0.2s connect ha to hb color:#2C5282 arrows:both dashed:true in 0.6s
+  +0.2s #id:rule card at (1520, 520) size:(560, 380) fill:#FBF8F1 border:#2C5282 radius:22 shadow:card title:"Bond Order" divider:true
+    text "Stable bond when **bonding** > antibonding." size:28 color:#1E242B
+    formula "\\frac{1}{2}(10 - 6) = 2" size:54 sticker:true sticker_color:#FFFFFF sticker_outer:#2C5282 shadow:soft
+  animate #ha move:(60, 0) scale:1.08 in 0.9s ease:cubic_in_out
+  +0.1s camera tilt_x:8 tilt_y:-4 zoom:1.06 in 1.0s ease:cubic_out
+  sfx paper_slide
+  wait 0.8s
 """.trimIndent()
         )
     )

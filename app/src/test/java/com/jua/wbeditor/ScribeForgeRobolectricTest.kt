@@ -355,4 +355,29 @@ class ScribeForgeRobolectricTest {
         assertTrue("Expected dynamic gap to scale from 0.7x ($gapSmall) to 1.4x ($gapMedium)", gapMedium > gapSmall + 10)
         assertTrue("Expected dynamic gap to scale from 1.4x ($gapMedium) to 2.2x ($gapLarge)", gapLarge > gapMedium + 12)
     }
+
+    @Test
+    fun `notebook explainer scene with card formula animate and 2_5d tilt renders cleanly`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val script = com.jua.wbeditor.dsl.LlmPromptSpec.starterTemplates
+            .first { it.id == "tpl_notebook_explainer" }
+            .script
+        val compiled = DslCompiler.compile(script)
+        assertTrue(compiled.diagnostics.none { it.severity == com.jua.wbeditor.dsl.DiagnosticSeverity.ERROR })
+
+        val timeline = BakedTimeline(compiled, emptyMap())
+        val renderer = DeterministicFrameRenderer(context)
+        val bmp = Bitmap.createBitmap(960, 540, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        renderer.render(canvas, timeline, compiled.totalDurationNs / 2L, Viewport(960, 540))
+        renderer.render(canvas, timeline, compiled.totalDurationNs, Viewport(960, 540))
+        val centerPixel = bmp.getPixel(480, 270)
+        assertTrue("Rendered frame should not be transparent", android.graphics.Color.alpha(centerPixel) == 255)
+        bmp.recycle()
+
+        val paperSfx = com.jua.wbeditor.audio.SfxSynthesizer.getPcm(com.jua.wbeditor.dsl.SfxKind.PAPER_SLIDE)
+        val inkSfx = com.jua.wbeditor.audio.SfxSynthesizer.getPcm(com.jua.wbeditor.dsl.SfxKind.INK_SWIPE)
+        val softPopSfx = com.jua.wbeditor.audio.SfxSynthesizer.getPcm(com.jua.wbeditor.dsl.SfxKind.SOFT_POP)
+        assertTrue(paperSfx.isNotEmpty() && inkSfx.isNotEmpty() && softPopSfx.isNotEmpty())
+    }
 }

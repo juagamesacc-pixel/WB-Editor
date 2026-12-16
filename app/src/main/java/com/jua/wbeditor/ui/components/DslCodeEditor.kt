@@ -666,7 +666,7 @@ internal class DslSyntaxTransformation(
 ) : VisualTransformation {
 
     private val directiveRegex = Regex("@(?:canvas|fps|theme|hand|font|version|scene|override)\\b")
-    private val commandRegex = Regex("\\b(?:draw|chart|counter|text|callout|connect|wait|erase|camera|transition|sfx|row|col|grid|override)\\b")
+    private val commandRegex = Regex("\\b(?:draw|chart|counter|text|callout|connect|wait|erase|camera|transition|sfx|row|col|grid|card|panel|shape|formula|animate|override)\\b")
     private val stringRegex = Regex("\"([^\"\\\\]|\\\\.)*\"")
     private val idRegex = Regex("#id:[A-Za-z0-9_\\-]+")
     private val numDurRegex = Regex("(?:\\+|-|@)?\\b\\d+(?:\\.\\d+)?(?:ms|s|%|x\\d*|px)?(?:\\.\\.\\d+(?:\\.\\d+)?(?:ms|s|%|x\\d*|px)?)?\\b|\\.\\.")
@@ -814,6 +814,8 @@ private fun computeDslSuggestions(text: String, cursor: Int): List<Pair<String, 
             "condensed" to "condensed"
         )
         trimmed.startsWith("@theme") -> listOf(
+            "notebook_paper" to "notebook_paper",
+            "notebook_dark" to "notebook_dark",
             "whiteboard_modern" to "whiteboard_modern",
             "dark_slate" to "dark_slate",
             "warm_paper" to "warm_paper",

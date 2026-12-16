@@ -1300,6 +1300,10 @@ class McpToolRegistry(private val backend: McpBackend) {
             is OpPayload.Connect -> "connect"
             is OpPayload.Erase -> "erase"
             is OpPayload.Camera -> "camera"
+            is OpPayload.Card -> "card"
+            is OpPayload.Shape -> "shape_${pl.kind.dslName}"
+            is OpPayload.Formula -> "formula"
+            is OpPayload.Animate -> "animate"
             else -> "other"
         }
     )

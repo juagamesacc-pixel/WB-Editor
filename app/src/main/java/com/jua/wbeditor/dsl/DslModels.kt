@@ -105,7 +105,10 @@ enum class SfxKind(val dslName: String) {
     TICK("tick"),
     SCRIBBLE("scribble"),
     SWIPE("swipe"),
-    ERASE("erase");
+    ERASE("erase"),
+    PAPER_SLIDE("paper_slide"),
+    INK_SWIPE("ink_swipe"),
+    SOFT_POP("soft_pop");
 
     companion object {
         fun fromDsl(value: String?): SfxKind = when (value?.lowercase()) {
@@ -117,6 +120,9 @@ enum class SfxKind(val dslName: String) {
             "scribble", "draw", "write", "pen" -> SCRIBBLE
             "swipe", "highlight" -> SWIPE
             "erase", "wipe" -> ERASE
+            "paper_slide", "paper" -> PAPER_SLIDE
+            "ink_swipe", "brush", "wash" -> INK_SWIPE
+            "soft_pop", "card_pop", "tap" -> SOFT_POP
             else -> AUTO
         }
     }
@@ -295,7 +301,11 @@ sealed interface CommandAst {
         val pan: PointExpr?,
         val target: TargetRef?,
         val durationNs: Long,
-        val easing: EasingType
+        val easing: EasingType,
+        val tiltXDeg: Float? = null,
+        val tiltYDeg: Float? = null,
+        val rollDeg: Float? = null,
+        val drift: Float? = null
     ) : CommandAst
 
     data class Transition(
@@ -315,6 +325,53 @@ sealed interface CommandAst {
         val props: Map<String, String>,
         val items: List<StatementAst>
     ) : CommandAst
+
+    data class Card(
+        val position: PointExpr?,
+        val durationNs: Long,
+        val props: Map<String, String>,
+        val items: List<StatementAst>,
+        val atKeywordSpan: SourceSpan? = null
+    ) : CommandAst
+
+    data class Formula(
+        val expr: String,
+        val position: PointExpr?,
+        val durationNs: Long,
+        val props: Map<String, String>,
+        val atKeywordSpan: SourceSpan? = null
+    ) : CommandAst
+
+    data class Animate(
+        val target: TargetRef,
+        val durationNs: Long,
+        val props: Map<String, String>
+    ) : CommandAst
+}
+
+enum class ShapeKind(val dslName: String) {
+    RECT("rect"),
+    CIRCLE("circle"),
+    ELLIPSE("ellipse"),
+    PILL("pill"),
+    DIVIDER("divider"),
+    ORBITAL("orbital"),
+    BRACE("brace"),
+    DOT("dot");
+
+    companion object {
+        fun fromDslOrNull(value: String?): ShapeKind? = when (value?.lowercase()) {
+            "rect", "rectangle", "rounded_rect" -> RECT
+            "circle" -> CIRCLE
+            "ellipse", "oval" -> ELLIPSE
+            "pill", "badge", "capsule" -> PILL
+            "divider", "line", "rule" -> DIVIDER
+            "orbital", "shell", "rings" -> ORBITAL
+            "brace", "bracket" -> BRACE
+            "dot", "node" -> DOT
+            else -> null
+        }
+    }
 }
 
 enum class LayoutKind { GRID, ROW, COL }
@@ -325,7 +382,8 @@ data class VoiceKey(
     val sceneId: String,
     val text: String,
     val localeTag: String = "en-US",
-    val rate: Float = 1.0f
+    val rate: Float = 1.0f,
+    val voiceFile: String? = null
 )
 
 data class VoiceTimingResult(
@@ -360,6 +418,63 @@ data class AnchorBounds(
     val subAnchors: List<AnchorBounds> = emptyList()
 )
 
+enum class MaterialKind(val dslName: String) {
+    FLAT("flat"),
+    PAPER("paper"),
+    WATERCOLOR("watercolor");
+
+    companion object {
+        fun fromDsl(value: String?): MaterialKind = when (value?.lowercase()) {
+            "paper", "cardstock", "cutout" -> PAPER
+            "watercolor", "wash", "felt", "felt_tip" -> WATERCOLOR
+            else -> FLAT
+        }
+    }
+}
+
+enum class ShadowStyle(val dslName: String) {
+    NONE("none"),
+    SOFT("soft"),
+    CARD("card"),
+    STACKED("stacked");
+
+    companion object {
+        fun fromDsl(value: String?): ShadowStyle = when (value?.lowercase()) {
+            "soft", "drop" -> SOFT
+            "card", "elevated" -> CARD
+            "stacked", "stack", "layered" -> STACKED
+            else -> NONE
+        }
+    }
+}
+
+enum class BoardPattern(val dslName: String) {
+    DOTS_SUBTLE("dots_subtle"),
+    DOTS_DENSE("dots_dense"),
+    GRID("grid"),
+    NONE("none");
+
+    companion object {
+        fun fromDslOrNull(value: String?): BoardPattern? = when (value?.lowercase()) {
+            "dots_subtle", "subtle", "dots" -> DOTS_SUBTLE
+            "dots_dense", "dense", "notebook" -> DOTS_DENSE
+            "grid", "square" -> GRID
+            "none", "plain", "solid" -> NONE
+            else -> null
+        }
+    }
+}
+
+data class VisualStyle(
+    val material: MaterialKind = MaterialKind.FLAT,
+    val shadow: ShadowStyle = ShadowStyle.NONE,
+    val sticker: Boolean = false,
+    val stickerColorArgb: Int = 0xFFFFFFFF.toInt(),
+    val stickerOuterColorArgb: Int? = null,
+    val opacity: Float = 1.0f,
+    val rotationDeg: Float = 0f
+)
+
 data class SceneIR(
     val index: Int,
     val id: String,
@@ -372,7 +487,11 @@ data class SceneIR(
     val voiceDurationNs: Long,
     val musicPath: String?,
     val transitionKind: TransitionKind,
-    val transitionDurationNs: Long
+    val transitionDurationNs: Long,
+    val pattern: BoardPattern = BoardPattern.DOTS_SUBTLE,
+    val grain: Float = 0f,
+    val vignette: Float = 0f,
+    val voiceFile: String? = null
 )
 
 data class TimelineOp(
@@ -387,7 +506,8 @@ data class TimelineOp(
     val sourceSpan: SourceSpan,
     val positionSpan: SourceSpan?,
     val hasExplicitPosition: Boolean,
-    val payload: OpPayload
+    val payload: OpPayload,
+    val visualStyle: VisualStyle = VisualStyle()
 )
 
 sealed interface OpPayload {
@@ -452,6 +572,32 @@ sealed interface OpPayload {
         val colorArgb: Int,
         val curved: Boolean,
         val dashed: Boolean,
+        val hand: CursorStyle,
+        val arrowMode: String = "end",
+        val routeMode: String = if (curved) "curved" else "straight",
+        val headStyle: String = "triangle"
+    ) : OpPayload
+
+    data class Card(
+        val title: String?,
+        val fillArgb: Int,
+        val borderArgb: Int,
+        val titleColorArgb: Int,
+        val cornerRadius: Float,
+        val borderWidth: Float,
+        val headerDivider: Boolean,
+        val hand: CursorStyle
+    ) : OpPayload
+
+    data class Shape(
+        val kind: ShapeKind,
+        val fillArgb: Int?,
+        val strokeArgb: Int,
+        val strokeWidth: Float,
+        val cornerRadius: Float,
+        val dashed: Boolean,
+        val rings: Int,
+        val showNucleus: Boolean,
         val hand: CursorStyle
     ) : OpPayload
 
@@ -471,7 +617,33 @@ sealed interface OpPayload {
     data class Camera(
         val targetZoom: Float,
         val targetPanX: Float,
-        val targetPanY: Float
+        val targetPanY: Float,
+        val targetTiltXDeg: Float = 0f,
+        val targetTiltYDeg: Float = 0f,
+        val targetRollDeg: Float = 0f,
+        val targetDrift: Float = 0f
+    ) : OpPayload
+
+    data class Formula(
+        val expr: String,
+        val ast: FormulaNode,
+        val colorArgb: Int,
+        val accentArgb: Int,
+        val fontSize: Float,
+        val style: TextAnimStyle,
+        val hand: CursorStyle = CursorStyle.MARKER
+    ) : OpPayload
+
+    data class Animate(
+        val targetOpId: String,
+        val dx: Float,
+        val dy: Float,
+        val targetX: Float? = null,
+        val targetY: Float? = null,
+        val scale: Float = 1f,
+        val rotateDeg: Float = 0f,
+        val opacity: Float = 1f,
+        val pulse: Boolean = false
     ) : OpPayload
 }
 

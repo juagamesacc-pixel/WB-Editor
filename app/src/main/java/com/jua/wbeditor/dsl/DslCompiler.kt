@@ -92,7 +92,15 @@ object DslCompiler {
             val bgColor = overrideSpec.bgColorArgb ?: parseColorValidated(scene.props["bg"], theme.bgArgb, scene.line, diagnostics)
             val sceneHand = overrideSpec.hand ?: scene.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: scriptDefaultHand
             val voiceText = scene.props["voice"]?.takeIf { it.isNotBlank() }
+            val voiceFile = scene.props["voice_file"]?.takeIf { it.isNotBlank() }
             val musicPath = scene.props["music"]?.takeIf { it.isNotBlank() }
+            val isNotebookTheme = ast.themeName == "notebook_paper" || ast.themeName == "notebook_dark"
+            val scenePattern = BoardPattern.fromDslOrNull(scene.props["pattern"])
+                ?: if (isNotebookTheme) BoardPattern.DOTS_DENSE else BoardPattern.DOTS_SUBTLE
+            val sceneGrain = scene.props["grain"]?.toFloatOrNull()?.coerceIn(0f, 1f)
+                ?: if (ast.themeName == "notebook_paper") 0.38f else if (ast.themeName == "notebook_dark") 0.30f else 0f
+            val sceneVignette = scene.props["vignette"]?.toFloatOrNull()?.coerceIn(0f, 1f)
+                ?: if (ast.themeName == "notebook_paper") 0.14f else if (ast.themeName == "notebook_dark") 0.22f else 0f
 
             var sceneLocalCursorNs = 0L
             var prevLocalStartNs = 0L
@@ -194,6 +202,89 @@ object DslCompiler {
                             emitOp(item, item.command, bounds, itemStart)
                         }
                     }
+                    is CommandAst.Card -> {
+                        val opId = stmt.idTag ?: "card_${++opCounter}"
+                        val (cx, cy) = resolvePoint(
+                            cmd.position,
+                            logicalW,
+                            logicalH,
+                            slotBounds?.cx ?: (logicalW * 0.5f),
+                            slotBounds?.cy ?: (logicalH * 0.5f)
+                        )
+                        val sizePair = parseSizePair(cmd.props["size"])
+                        val w = (sizePair?.first ?: slotBounds?.width ?: 520f).coerceIn(140f, 3840f)
+                        val h = (sizePair?.second ?: slotBounds?.height ?: 320f).coerceIn(100f, 2160f)
+                        val bounds = AnchorBounds(cx, cy, w, h)
+                        anchors[opId] = bounds
+
+                        val dur = applyDurationConstraint(cmd.durationNs, minNs = 100_000_000L)
+                        val title = cmd.props["title"]?.takeIf { it.isNotBlank() }
+                        val defaultFill = if (isNotebookTheme && ast.themeName == "notebook_dark" || ast.themeName == "dark_slate") 0xFF1E293B.toInt() else 0xFFFBF8F1.toInt()
+                        val fillArgb = parseColorOrDefault(cmd.props["fill"] ?: cmd.props["bg"], defaultFill)
+                        val borderArgb = overrideSpec.colorArgb ?: parseColorOrDefault(cmd.props["border"] ?: cmd.props["color"], theme.accentArgb)
+                        val titleColorArgb = parseColorOrDefault(cmd.props["title_color"], borderArgb)
+                        val radius = cmd.props["radius"]?.toFloatOrNull()?.coerceIn(0f, 100f) ?: 22f
+                        val borderW = cmd.props["stroke"]?.toFloatOrNull()?.coerceIn(0f, 16f) ?: 2.5f
+                        val headerDivider = cmd.props["divider"]?.equals("true", ignoreCase = true) == true
+                        val hand = overrideSpec.hand ?: cmd.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: CursorStyle.NONE
+                        val easing = overrideSpec.easing ?: EasingType.fromDsl(cmd.props["ease"])
+                        val sfxProp = overrideSpec.sfx ?: SfxKind.fromDsl(cmd.props["sfx"])
+                        val rawVs = parseVisualStyle(cmd.props)
+                        val cardVs = if (cmd.props.containsKey("shadow")) rawVs else rawVs.copy(shadow = ShadowStyle.CARD)
+
+                        val cardOp = TimelineOp(
+                            opId = opId,
+                            sceneIndex = sceneIndex,
+                            startNs = absStart,
+                            endNs = absStart + dur,
+                            zIndex = zCounter++,
+                            easing = easing,
+                            bounds = bounds,
+                            line = stmt.line,
+                            sourceSpan = stmt.lineSpan,
+                            positionSpan = cmd.position?.span ?: cmd.atKeywordSpan,
+                            hasExplicitPosition = cmd.position != null,
+                            payload = OpPayload.Card(
+                                title = title,
+                                fillArgb = fillArgb,
+                                borderArgb = borderArgb,
+                                titleColorArgb = titleColorArgb,
+                                cornerRadius = radius,
+                                borderWidth = borderW,
+                                headerDivider = headerDivider,
+                                hand = hand
+                            ),
+                            visualStyle = cardVs
+                        )
+                        ops.add(cardOp)
+                        opsById[opId] = cardOp
+                        if (sfxProp != SfxKind.NONE && sfxProp != SfxKind.AUTO) {
+                            sfxEvents.add(SfxEvent(absStart, sfxProp, 280_000_000L, gain = 0.65f))
+                        }
+                        prevLocalStartNs = localStart
+                        sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
+
+                        if (cmd.items.isNotEmpty()) {
+                            val pad = cmd.props["padding"]?.toFloatOrNull()?.coerceIn(8f, 120f) ?: 28f
+                            val gap = cmd.props["gap"]?.toFloatOrNull()?.coerceIn(0f, 100f) ?: 14f
+                            val headerH = if (title != null) 56f else 0f
+                            val innerTop = (cy - h * 0.5f) + pad + headerH
+                            val innerH = (h - pad * 2f - headerH).coerceAtLeast(48f)
+                            val innerW = (w - pad * 2f).coerceAtLeast(80f)
+                            val n = cmd.items.size
+                            val slotH = ((innerH - gap * (n - 1)) / n).coerceAtLeast(28f)
+                            cmd.items.forEachIndexed { idx, child ->
+                                val childCy = innerTop + idx * (slotH + gap) + slotH * 0.5f
+                                val childBounds = AnchorBounds(cx, childCy, innerW, slotH)
+                                val childStart = when (child.timing) {
+                                    is TimingPrefix.ParallelOffset -> (prevLocalStartNs + (child.timing.offsetNs / effectiveSpeed).toLong()).coerceAtLeast(0L)
+                                    is TimingPrefix.Absolute -> (child.timing.timeNs / effectiveSpeed).toLong()
+                                    is TimingPrefix.Sequential -> sceneLocalCursorNs
+                                }
+                                emitOp(child, child.command, childBounds, childStart)
+                            }
+                        }
+                    }
                     is CommandAst.Draw -> {
                         val opId = stmt.idTag ?: "op_${++opCounter}"
                         val rawScale = cmd.props["scale"]?.toFloatOrNull()?.coerceIn(0.2f, 5f) ?: 1.0f
@@ -257,12 +348,31 @@ object DslCompiler {
                         val easing = overrideSpec.easing ?: EasingType.fromDsl(cmd.props["ease"])
                         val sfxProp = overrideSpec.sfx ?: SfxKind.fromDsl(cmd.props["sfx"])
 
+                        val shapeKind = (cmd.asset as? AssetRef.Shape)?.let { ShapeKind.fromDslOrNull(it.name) }
                         val payload: OpPayload = if (cmd.asset is AssetRef.Image) {
                             OpPayload.DrawImage(
                                 path = cmd.asset.path,
                                 label = cmd.label,
                                 scale = scale,
                                 cornerRadius = cmd.props["radius"]?.toFloatOrNull()?.coerceIn(0f, 80f) ?: 18f,
+                                hand = hand
+                            )
+                        } else if (shapeKind != null) {
+                            val fillColor = cmd.props["fill"]?.let { parseColorOrDefault(it, theme.accentArgb) }
+                            val strokeColor = overrideSpec.colorArgb ?: parseColorOrDefault(cmd.props["color"] ?: cmd.props["border"], theme.inkArgb)
+                            val radius = cmd.props["radius"]?.toFloatOrNull()?.coerceIn(0f, 200f) ?: 20f
+                            val dashed = cmd.props["dashed"]?.equals("true", ignoreCase = true) == true
+                            val rings = cmd.props["rings"]?.toIntOrNull()?.coerceIn(1, 8) ?: 3
+                            val showNucleus = cmd.props["nucleus"]?.equals("false", ignoreCase = true) != true
+                            OpPayload.Shape(
+                                kind = shapeKind,
+                                fillArgb = fillColor,
+                                strokeArgb = strokeColor,
+                                strokeWidth = strokeW,
+                                cornerRadius = radius,
+                                dashed = dashed,
+                                rings = rings,
+                                showNucleus = showNucleus,
                                 hand = hand
                             )
                         } else {
@@ -277,6 +387,22 @@ object DslCompiler {
                                 fillMode = fillMode
                             )
                         }
+                        val effectiveBounds = if (shapeKind != null && sizePair == null && slotBounds == null) {
+                            val (defW, defH) = when (shapeKind) {
+                                ShapeKind.DIVIDER -> 460f to 16f
+                                ShapeKind.DOT -> 36f to 36f
+                                ShapeKind.PILL -> 220f to 56f
+                                ShapeKind.BRACE -> 64f to 220f
+                                ShapeKind.ELLIPSE -> 280f to 160f
+                                ShapeKind.ORBITAL -> 240f to 240f
+                                ShapeKind.RECT, ShapeKind.CIRCLE -> 220f to 220f
+                            }
+                            val sb = AnchorBounds(bounds.cx, bounds.cy, defW * scale, defH * scale)
+                            anchors[opId] = sb
+                            sb
+                        } else {
+                            bounds
+                        }
 
                         val drawOp = TimelineOp(
                             opId = opId,
@@ -285,12 +411,13 @@ object DslCompiler {
                             endNs = absEnd,
                             zIndex = zCounter++,
                             easing = easing,
-                            bounds = bounds,
+                            bounds = effectiveBounds,
                             line = stmt.line,
                             sourceSpan = stmt.lineSpan,
                             positionSpan = cmd.position?.span ?: cmd.atKeywordSpan,
                             hasExplicitPosition = cmd.position != null,
-                            payload = payload
+                            payload = payload,
+                            visualStyle = parseVisualStyle(cmd.props)
                         )
                         ops.add(drawOp)
                         opsById[opId] = drawOp
@@ -358,7 +485,8 @@ object DslCompiler {
                                 textColorArgb = theme.inkArgb,
                                 title = cmd.props["title"],
                                 hand = hand
-                            )
+                            ),
+                            visualStyle = parseVisualStyle(cmd.props)
                         )
                         ops.add(chartOp)
                         opsById[opId] = chartOp
@@ -416,7 +544,8 @@ object DslCompiler {
                                 decimals = decimals,
                                 colorArgb = color,
                                 fontSize = fontSize
-                            )
+                            ),
+                            visualStyle = parseVisualStyle(cmd.props)
                         )
                         ops.add(counterOp)
                         opsById[opId] = counterOp
@@ -478,7 +607,8 @@ object DslCompiler {
                                 alignCenter = alignCenter,
                                 maxWidth = maxW,
                                 hand = hand
-                            )
+                            ),
+                            visualStyle = parseVisualStyle(cmd.props)
                         )
                         ops.add(textOp)
                         opsById[opId] = textOp
@@ -602,7 +732,8 @@ object DslCompiler {
                                 toY = toY,
                                 colorArgb = color,
                                 hand = hand
-                            )
+                            ),
+                            visualStyle = parseVisualStyle(cmd.props)
                         )
                         ops.add(calloutOp)
                         opsById[opId] = calloutOp
@@ -627,7 +758,22 @@ object DslCompiler {
                         )
                         val dur = applyDurationConstraint(cmd.durationNs, minNs = 120_000_000L)
                         val color = overrideSpec.colorArgb ?: parseColorOrDefault(cmd.props["color"], theme.inkArgb)
-                        val curved = cmd.props["style"]?.lowercase() != "straight"
+                        val routeMode = when ((cmd.props["route"] ?: cmd.props["style"])?.lowercase()) {
+                            "straight" -> "straight"
+                            "elbow", "ortho", "step" -> "elbow"
+                            else -> "curved"
+                        }
+                        val curved = routeMode == "curved"
+                        val arrowMode = when (cmd.props["arrows"]?.lowercase()) {
+                            "both", "double" -> "both"
+                            "none", "off" -> "none"
+                            else -> "end"
+                        }
+                        val headStyle = when (cmd.props["head"]?.lowercase()) {
+                            "open" -> "open"
+                            "dot", "circle" -> "dot"
+                            else -> "triangle"
+                        }
                         val dashed = cmd.props["dashed"]?.equals("true", ignoreCase = true) ?: false
                         val hand = overrideSpec.hand ?: cmd.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: sceneHand
                         val easing = overrideSpec.easing ?: EasingType.CUBIC_IN_OUT
@@ -653,8 +799,12 @@ object DslCompiler {
                                 colorArgb = color,
                                 curved = curved,
                                 dashed = dashed,
-                                hand = hand
-                            )
+                                hand = hand,
+                                arrowMode = arrowMode,
+                                routeMode = routeMode,
+                                headStyle = headStyle
+                            ),
+                            visualStyle = parseVisualStyle(cmd.props)
                         )
                         ops.add(connOp)
                         opsById[opId] = connOp
@@ -721,7 +871,11 @@ object DslCompiler {
                                 payload = OpPayload.Camera(
                                     targetZoom = zoom,
                                     targetPanX = panX,
-                                    targetPanY = panY
+                                    targetPanY = panY,
+                                    targetTiltXDeg = cmd.tiltXDeg ?: 0f,
+                                    targetTiltYDeg = cmd.tiltYDeg ?: 0f,
+                                    targetRollDeg = cmd.rollDeg ?: 0f,
+                                    targetDrift = cmd.drift ?: 0f
                                 )
                             )
                         )
@@ -729,6 +883,108 @@ object DslCompiler {
                         if (camSfx != SfxKind.NONE) {
                             sfxEvents.add(SfxEvent(absStart, if (camSfx == SfxKind.AUTO) SfxKind.WHOOSH else camSfx, dur.coerceAtMost(450_000_000L), gain = 0.48f))
                         }
+                        prevLocalStartNs = localStart
+                        sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
+                    }
+                    is CommandAst.Formula -> {
+                        val opId = stmt.idTag ?: "formula_${++opCounter}"
+                        val (cx, cy) = resolvePoint(
+                            cmd.position,
+                            logicalW,
+                            logicalH,
+                            slotBounds?.cx ?: (logicalW * 0.5f),
+                            slotBounds?.cy ?: (logicalH * 0.5f)
+                        )
+                        val rawFontSize = cmd.props["size"]?.toFloatOrNull()?.coerceIn(22f, 200f) ?: 64f
+                        val fontSize = (overrideSpec.fontSize?.apply(rawFontSize)
+                            ?: overrideSpec.universalSize?.apply(rawFontSize)
+                            ?: rawFontSize).coerceIn(18f, 220f)
+                        val astNode = FormulaParser.parse(cmd.expr)
+                        val estW = (cmd.expr.length * fontSize * 0.58f).coerceIn(140f, logicalW * 0.88f)
+                        val estH = if (cmd.expr.contains("\\frac")) fontSize * 2.4f else fontSize * 1.45f
+                        val bounds = AnchorBounds(cx, cy, estW, estH)
+                        anchors[opId] = bounds
+
+                        val dur = applyDurationConstraint(cmd.durationNs, minNs = 120_000_000L)
+                        val color = overrideSpec.colorArgb ?: parseColorOrDefault(cmd.props["color"], theme.inkArgb)
+                        val accent = overrideSpec.accentArgb ?: parseColorOrDefault(cmd.props["accent"], theme.accentArgb)
+                        val style = overrideSpec.textStyle ?: TextAnimStyle.fromDsl(cmd.props["style"])
+                        val hand = overrideSpec.hand ?: cmd.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: sceneHand
+                        val easing = overrideSpec.easing ?: EasingType.fromDsl(cmd.props["ease"])
+                        val sfxProp = overrideSpec.sfx ?: SfxKind.fromDsl(cmd.props["sfx"])
+
+                        val formulaOp = TimelineOp(
+                            opId = opId,
+                            sceneIndex = sceneIndex,
+                            startNs = absStart,
+                            endNs = absStart + dur,
+                            zIndex = zCounter++,
+                            easing = easing,
+                            bounds = bounds,
+                            line = stmt.line,
+                            sourceSpan = stmt.lineSpan,
+                            positionSpan = cmd.position?.span ?: cmd.atKeywordSpan,
+                            hasExplicitPosition = cmd.position != null,
+                            payload = OpPayload.Formula(
+                                expr = cmd.expr,
+                                ast = astNode,
+                                colorArgb = color,
+                                accentArgb = accent,
+                                fontSize = fontSize,
+                                style = style,
+                                hand = hand
+                            ),
+                            visualStyle = parseVisualStyle(cmd.props)
+                        )
+                        ops.add(formulaOp)
+                        opsById[opId] = formulaOp
+                        val fSfx = if (sfxProp == SfxKind.AUTO && style == TextAnimStyle.POP) SfxKind.POP else sfxProp
+                        if (fSfx != SfxKind.NONE && fSfx != SfxKind.AUTO) {
+                            sfxEvents.add(SfxEvent(absStart, fSfx, 260_000_000L, gain = 0.65f))
+                        }
+                        prevLocalStartNs = localStart
+                        sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
+                    }
+                    is CommandAst.Animate -> {
+                        val opId = stmt.idTag ?: "anim_${++opCounter}"
+                        val targetBounds = resolveTargetAnchor(cmd.target, anchors, diagnostics, stmt.line)
+                        val dur = applyDurationConstraint(cmd.durationNs, minNs = 100_000_000L)
+                        val easing = overrideSpec.easing ?: EasingType.fromDsl(cmd.props["ease"] ?: "cubic_in_out")
+                        val movePair = parseSizePair(cmd.props["move"])
+                        val toPair = parseSizePair(cmd.props["to"])
+                        val dx = movePair?.first ?: (toPair?.first?.let { it - (targetBounds?.cx ?: 0f) } ?: 0f)
+                        val dy = movePair?.second ?: (toPair?.second?.let { it - (targetBounds?.cy ?: 0f) } ?: 0f)
+                        val scale = cmd.props["scale"]?.toFloatOrNull()?.coerceIn(0.05f, 8f) ?: 1f
+                        val rotateDeg = cmd.props["rotate"]?.toFloatOrNull()?.coerceIn(-1080f, 1080f) ?: 0f
+                        val opacity = cmd.props["opacity"]?.toFloatOrNull()?.coerceIn(0f, 1f) ?: 1f
+                        val pulse = cmd.props["pulse"]?.equals("true", ignoreCase = true) == true
+
+                        ops.add(
+                            TimelineOp(
+                                opId = opId,
+                                sceneIndex = sceneIndex,
+                                startNs = absStart,
+                                endNs = absStart + dur,
+                                zIndex = zCounter++,
+                                easing = easing,
+                                bounds = targetBounds ?: AnchorBounds(logicalW * 0.5f, logicalH * 0.5f, 100f, 100f),
+                                line = stmt.line,
+                                sourceSpan = stmt.lineSpan,
+                                positionSpan = null,
+                                hasExplicitPosition = false,
+                                payload = OpPayload.Animate(
+                                    targetOpId = cmd.target.id,
+                                    dx = dx,
+                                    dy = dy,
+                                    targetX = toPair?.first,
+                                    targetY = toPair?.second,
+                                    scale = scale,
+                                    rotateDeg = rotateDeg,
+                                    opacity = opacity,
+                                    pulse = pulse
+                                )
+                            )
+                        )
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
                     }
@@ -740,8 +996,8 @@ object DslCompiler {
             // Voice timing check & auto_pad
             var voiceDurNs = 0L
             var voiceEstimated = false
-            if (voiceText != null) {
-                val res = voiceDurationProvider.durationFor(VoiceKey(scene.id, voiceText))
+            if (voiceText != null || voiceFile != null) {
+                val res = voiceDurationProvider.durationFor(VoiceKey(scene.id, voiceText ?: "", voiceFile = voiceFile))
                 voiceDurNs = res.durationNs
                 voiceEstimated = res.estimated
                 if (res.estimated) hasEstimatedVoice = true
@@ -779,7 +1035,11 @@ object DslCompiler {
                     voiceDurationNs = voiceDurNs,
                     musicPath = musicPath,
                     transitionKind = transitionKind,
-                    transitionDurationNs = transitionDurationNs
+                    transitionDurationNs = transitionDurationNs,
+                    pattern = scenePattern,
+                    grain = sceneGrain,
+                    vignette = sceneVignette,
+                    voiceFile = voiceFile
                 )
             )
             timelineCursorNs = sceneEndNs
@@ -1301,11 +1561,42 @@ object DslCompiler {
             accentArgb = 0xFF2B6CB0.toInt(),
             secondaryArgb = 0xFFD97706.toInt()
         )
+        "notebook_paper" -> ThemeDefaults(
+            bgArgb = 0xFFFAF6EC.toInt(),
+            inkArgb = 0xFF1E242B.toInt(),
+            accentArgb = 0xFF2C5282.toInt(),
+            secondaryArgb = 0xFFD97706.toInt()
+        )
+        "notebook_dark" -> ThemeDefaults(
+            bgArgb = 0xFF141821.toInt(),
+            inkArgb = 0xFFF1F5F9.toInt(),
+            accentArgb = 0xFF60A5FA.toInt(),
+            secondaryArgb = 0xFFF59E0B.toInt()
+        )
         else -> ThemeDefaults(
             bgArgb = 0xFFFAFAFA.toInt(),
             inkArgb = 0xFF181C24.toInt(),
             accentArgb = 0xFF3B5BDB.toInt(),
             secondaryArgb = 0xFFE03131.toInt()
+        )
+    }
+
+    private fun parseVisualStyle(props: Map<String, String>): VisualStyle {
+        val material = MaterialKind.fromDsl(props["material"])
+        val shadow = ShadowStyle.fromDsl(props["shadow"])
+        val sticker = props["sticker"]?.equals("true", ignoreCase = true) == true
+        val stickerColor = parseColorOrDefault(props["sticker_color"], 0xFFFFFFFF.toInt())
+        val stickerOuter = props["sticker_outer"]?.let { parseColorOrDefault(it, 0xFF2C5282.toInt()) }
+        val opacity = props["opacity"]?.toFloatOrNull()?.coerceIn(0f, 1f) ?: 1f
+        val rotationDeg = props["rotate"]?.toFloatOrNull()?.coerceIn(-360f, 360f) ?: 0f
+        return VisualStyle(
+            material = material,
+            shadow = shadow,
+            sticker = sticker,
+            stickerColorArgb = stickerColor,
+            stickerOuterColorArgb = stickerOuter,
+            opacity = opacity,
+            rotationDeg = rotationDeg
         )
     }
 
@@ -2009,7 +2300,13 @@ object DslCompiler {
                     p.fromY + badgeH * 0.5f
                 )
             }
-            is OpPayload.Connect, is OpPayload.Erase, is OpPayload.Camera -> null
+            is OpPayload.Shape, is OpPayload.Formula -> VisualRect(
+                b.cx - b.width * 0.5f,
+                b.cy - b.height * 0.5f,
+                b.cx + b.width * 0.5f,
+                b.cy + b.height * 0.5f
+            )
+            is OpPayload.Card, is OpPayload.Connect, is OpPayload.Erase, is OpPayload.Camera, is OpPayload.Animate -> null
         }
     }
 

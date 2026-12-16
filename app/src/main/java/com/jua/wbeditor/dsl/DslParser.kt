@@ -67,10 +67,10 @@ class DslParser(
                             val t = consumeValueToken()
                             if (t != null) {
                                 val norm = t.lowercase()
-                                if (norm in setOf("whiteboard_modern", "warm_paper", "dark_slate")) {
+                                if (norm in setOf("whiteboard_modern", "warm_paper", "dark_slate", "notebook_paper", "notebook_dark")) {
                                     themeName = norm
                                 } else {
-                                    addError(tTok, "Unknown theme '$t'", "Supported: whiteboard_modern, warm_paper, dark_slate", code = "UNKNOWN_THEME")
+                                    addError(tTok, "Unknown theme '$t'", "Supported: whiteboard_modern, warm_paper, dark_slate, notebook_paper, notebook_dark", code = "UNKNOWN_THEME")
                                 }
                             } else {
                                 addError(tok, "Expected theme name after @theme", "Example: @theme whiteboard_modern", code = "UNKNOWN_THEME")
@@ -368,6 +368,10 @@ class DslParser(
             "transition" -> parseTransition(cmdTok)
             "sfx" -> parseSfx(cmdTok)
             "grid", "row", "col" -> parseLayoutBlock(cmdName, cmdTok)
+            "card", "panel" -> parseCard(cmdTok)
+            "shape" -> parseShapeCommand(cmdTok)
+            "formula" -> parseFormula(cmdTok)
+            "animate" -> parseAnimate(cmdTok)
             else -> {
                 addError(
                     cmdTok,
@@ -707,6 +711,10 @@ class DslParser(
         var target: TargetRef? = null
         var durationNs = 800_000_000L
         var easing = EasingType.CUBIC_OUT
+        var tiltXDeg: Float? = null
+        var tiltYDeg: Float? = null
+        var rollDeg: Float? = null
+        var drift: Float? = null
 
         while (!isLineEnd()) {
             val t = peek()
@@ -726,6 +734,10 @@ class DslParser(
                             "zoom" -> zoom = match(TokenKind.NUMBER)?.lexeme?.toFloatOrNull()
                             "pan" -> pan = parsePointOrNull()
                             "ease" -> easing = EasingType.fromDsl(consumeValueToken())
+                            "tilt_x", "pitch" -> tiltXDeg = match(TokenKind.NUMBER)?.lexeme?.toFloatOrNull()?.coerceIn(-45f, 45f)
+                            "tilt_y", "yaw" -> tiltYDeg = match(TokenKind.NUMBER)?.lexeme?.toFloatOrNull()?.coerceIn(-45f, 45f)
+                            "roll" -> rollDeg = match(TokenKind.NUMBER)?.lexeme?.toFloatOrNull()?.coerceIn(-45f, 45f)
+                            "drift" -> drift = match(TokenKind.NUMBER)?.lexeme?.toFloatOrNull()?.coerceIn(0f, 1f)
                             else -> consumeValueToken()
                         }
                     }
@@ -733,17 +745,79 @@ class DslParser(
                 else -> advance()
             }
         }
-        if (zoom == null && pan == null && target == null) {
-            addWarning(cmdTok, "Camera command needs zoom:, pan:, or 'to <target>'", code = "INVALID_CAMERA")
+        val has3d = tiltXDeg != null || tiltYDeg != null || rollDeg != null || drift != null
+        if (zoom == null && pan == null && target == null && !has3d) {
+            addWarning(cmdTok, "Camera command needs zoom:, pan:, tilt_x:, or 'to <target>'", code = "INVALID_CAMERA")
         }
         if (zoom != null && (zoom <= 0f || zoom > 4.0f)) {
             addWarning(cmdTok, "Extreme camera zoom $zoom", "Recommended zoom range is 0.4..4.0", code = "EXTREME_ZOOM")
         }
-        if (durationNs <= 0L && (pan != null || zoom != null || target != null)) {
+        if (durationNs <= 0L && (pan != null || zoom != null || target != null || has3d)) {
             addWarning(cmdTok, "Zero-second camera move", "Use a non-zero duration (e.g. in 0.8s) for smooth camera motion", code = "ZERO_DURATION_MOVE")
         }
         skipToNewline()
-        return CommandAst.Camera(zoom, pan, target, durationNs, easing)
+        return CommandAst.Camera(zoom, pan, target, durationNs, easing, tiltXDeg, tiltYDeg, rollDeg, drift)
+    }
+
+    private fun parseFormula(cmdTok: Token): CommandAst.Formula {
+        val exprTok = match(TokenKind.STRING)
+        val expr = exprTok?.lexeme ?: ""
+        if (exprTok == null) {
+            addError(cmdTok, "Expected quoted formula string after 'formula'", "Example: formula \"\\\\frac{1}{2}(10 - 6) = 2\"")
+        }
+        var pos: PointExpr? = null
+        var atKeywordSpan: SourceSpan? = null
+        var durationNs = 700_000_000L
+        val props = mutableMapOf<String, String>()
+
+        while (!isLineEnd()) {
+            val t = peek()
+            if (t.kind == TokenKind.IDENT) {
+                when (t.lexeme.lowercase()) {
+                    "at" -> {
+                        val atTok = advance()
+                        atKeywordSpan = SourceSpan(atTok.line, atTok.colStart, atTok.colEnd)
+                        pos = parsePointOrSlot()
+                    }
+                    "in" -> {
+                        advance()
+                        durationNs = parseDurationOrDefault(durationNs)
+                    }
+                    else -> parsePropertyInto(props)
+                }
+            } else {
+                advance()
+            }
+        }
+        skipToNewline()
+        return CommandAst.Formula(expr, pos, durationNs, props, atKeywordSpan)
+    }
+
+    private fun parseAnimate(cmdTok: Token): CommandAst.Animate? {
+        val target = parseTargetRef() ?: run {
+            addError(cmdTok, "Expected target #id after 'animate'", "Example: animate #atom move:(120, 0) in 0.8s")
+            skipToNewline()
+            return null
+        }
+        var durationNs = 700_000_000L
+        val props = mutableMapOf<String, String>()
+
+        while (!isLineEnd()) {
+            val t = peek()
+            if (t.kind == TokenKind.IDENT) {
+                when (t.lexeme.lowercase()) {
+                    "in" -> {
+                        advance()
+                        durationNs = parseDurationOrDefault(durationNs)
+                    }
+                    else -> parsePropertyInto(props)
+                }
+            } else {
+                advance()
+            }
+        }
+        skipToNewline()
+        return CommandAst.Animate(target, durationNs, props)
     }
 
     private fun parseTransition(cmdTok: Token): CommandAst.Transition {
@@ -833,6 +907,85 @@ class DslParser(
             match(TokenKind.DEDENT)
         }
         return CommandAst.LayoutBlock(kind, rows, cols, props, items)
+    }
+
+    private fun parseCard(cmdTok: Token): CommandAst.Card {
+        var pos: PointExpr? = null
+        var atKeywordSpan: SourceSpan? = null
+        var durationNs = 450_000_000L
+        val props = mutableMapOf<String, String>()
+
+        while (!isLineEnd()) {
+            val t = peek()
+            if (t.kind == TokenKind.IDENT) {
+                when (t.lexeme.lowercase()) {
+                    "at" -> {
+                        val atTok = advance()
+                        atKeywordSpan = SourceSpan(atTok.line, atTok.colStart, atTok.colEnd)
+                        pos = parsePointOrSlot()
+                    }
+                    "in" -> {
+                        advance()
+                        durationNs = parseDurationOrDefault(durationNs)
+                    }
+                    else -> parsePropertyInto(props)
+                }
+            } else {
+                advance()
+            }
+        }
+        skipToNewline()
+
+        val items = mutableListOf<StatementAst>()
+        if (match(TokenKind.INDENT) != null) {
+            while (!isAtEnd() && peek().kind != TokenKind.DEDENT) {
+                if (peek().kind == TokenKind.NEWLINE) {
+                    advance()
+                    continue
+                }
+                if (peek().kind == TokenKind.AT_DIRECTIVE) break
+                parseStatement()?.let { items.add(it) }
+            }
+            match(TokenKind.DEDENT)
+        }
+        return CommandAst.Card(pos, durationNs, props, items, atKeywordSpan)
+    }
+
+    private fun parseShapeCommand(cmdTok: Token): CommandAst.Draw {
+        val kindName = consumeValueToken()?.lowercase() ?: "rect"
+        var pos: PointExpr? = null
+        var atKeywordSpan: SourceSpan? = null
+        var durationNs = 550_000_000L
+        val props = mutableMapOf<String, String>()
+
+        while (!isLineEnd()) {
+            val t = peek()
+            if (t.kind == TokenKind.IDENT) {
+                when (t.lexeme.lowercase()) {
+                    "at" -> {
+                        val atTok = advance()
+                        atKeywordSpan = SourceSpan(atTok.line, atTok.colStart, atTok.colEnd)
+                        pos = parsePointOrSlot()
+                    }
+                    "in" -> {
+                        advance()
+                        durationNs = parseDurationOrDefault(durationNs)
+                    }
+                    else -> parsePropertyInto(props)
+                }
+            } else {
+                advance()
+            }
+        }
+        skipToNewline()
+        return CommandAst.Draw(
+            asset = AssetRef.Shape(kindName),
+            label = null,
+            position = pos,
+            durationNs = durationNs,
+            props = props,
+            atKeywordSpan = atKeywordSpan
+        )
     }
 
     private fun parseTargetRef(): TargetRef? {

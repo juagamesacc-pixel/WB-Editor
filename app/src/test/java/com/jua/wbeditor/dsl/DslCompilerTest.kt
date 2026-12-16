@@ -552,6 +552,49 @@ class DslCompilerTest {
         assertTrue("Expected positive clearance at 0.7x ($smallClearance)", smallClearance > 35f)
         assertTrue("Expected larger clearance at 1.8x ($largeClearance) than 0.7x ($smallClearance)", largeClearance > smallClearance + 25f)
     }
+
+    @Test
+    fun `notebook theme card shape formula animate and 2_5d camera compile cleanly`() {
+        val script = """
+            @canvas 1920x1080
+            @theme notebook_paper
+            @scene s1 | pattern:dots_dense | grain:0.4 | vignette:0.15
+              #id:orb shape orbital at (420, 520) size:(240, 240) fill:#60A5FA color:#2C5282 rings:3 shadow:stacked in 0.6s
+              #id:c1 card at (1300, 520) size:(560, 340) fill:#FBF8F1 border:#2C5282 radius:20 title:"Bond Order" divider:true
+                text "**Rule**: fill _{singly} first with \\sigma_{1s}" size:28 color:#1E242B
+                formula "\\frac{1}{2}(10 - 6) = 2" size:48 sticker:true sticker_color:#FFFFFF
+              connect orb to c1 route:elbow arrows:both head:open dashed:true in 0.5s
+              animate #orb move:(100, -20) scale:1.15 rotate:12 in 0.6s
+              camera tilt_x:10 tilt_y:-5 roll:2 zoom:1.1 in 0.8s
+              sfx paper_slide
+        """.trimIndent()
+
+        val tl = DslCompiler.compile(script)
+        assertTrue("Expected zero errors, got ${tl.diagnostics}", tl.diagnostics.none { it.severity == DiagnosticSeverity.ERROR })
+        assertEquals(BoardPattern.DOTS_DENSE, tl.scenes.first().pattern)
+        assertTrue(tl.ops.any { it.payload is OpPayload.Shape && (it.payload as OpPayload.Shape).kind == ShapeKind.ORBITAL })
+        assertTrue(tl.ops.any { it.payload is OpPayload.Card && (it.payload as OpPayload.Card).title == "Bond Order" })
+        assertTrue(tl.ops.any { it.payload is OpPayload.Formula && (it.payload as OpPayload.Formula).ast is FormulaNode.Row })
+        assertTrue(tl.ops.any { it.payload is OpPayload.Animate && (it.payload as OpPayload.Animate).targetOpId == "orb" })
+        val camOp = tl.ops.first { it.payload is OpPayload.Camera }.payload as OpPayload.Camera
+        assertEquals(10f, camOp.targetTiltXDeg, 0.01f)
+        assertEquals(-5f, camOp.targetTiltYDeg, 0.01f)
+    }
+
+    @Test
+    fun `rich text and formula parsers handle nested scripts and symbols`() {
+        val rich = RichTextParser.parse("**Bold** *ital* \\sigma_{1s} x^{2} [#2C5282|blue]")
+        assertTrue(rich.hasMarkup)
+        assertEquals("Bold ital σ1s x2 blue", rich.plainText)
+        assertTrue(rich.runs.any { it.bold && it.text == "Bold" })
+        assertTrue(rich.runs.any { it.subscript && it.text == "1s" })
+        assertTrue(rich.runs.any { it.superscript && it.text == "2" })
+
+        val formula = FormulaParser.parse("\\frac{1}{2}(10 - 6) = 2")
+        assertTrue(formula is FormulaNode.Row)
+        val children = (formula as FormulaNode.Row).children
+        assertTrue(children.first() is FormulaNode.Fraction)
+    }
 }
 
 

@@ -442,7 +442,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             .filter {
                 it.startNs <= curPlayhead &&
                     it.payload !is OpPayload.Camera &&
-                    it.payload !is OpPayload.Erase
+                    it.payload !is OpPayload.Erase &&
+                    it.payload !is OpPayload.Animate
             }
             .reversed()
 
@@ -513,6 +514,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 val nextSize = (p.fontSize + delta * 45f).roundToInt().coerceIn(32, 180)
                 DslCompiler.patchPropertyInScript(state.scriptField.text, op, "size", nextSize.toString())
             }
+            is OpPayload.Formula -> {
+                val nextSize = (p.fontSize + delta * 40f).roundToInt().coerceIn(24, 180)
+                DslCompiler.patchPropertyInScript(state.scriptField.text, op, "size", nextSize.toString())
+            }
             else -> return
         }
         replaceScriptText(patched, state.scriptField.selection.start)
@@ -547,6 +552,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             is OpPayload.Text -> p.hand
             is OpPayload.Callout -> p.hand
             is OpPayload.Connect -> p.hand
+            is OpPayload.Card -> p.hand
+            is OpPayload.Shape -> p.hand
+            is OpPayload.Formula -> p.hand
             else -> CursorStyle.MARKER
         }
         val nextHand = when (curHand) {

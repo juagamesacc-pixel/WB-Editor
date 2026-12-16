@@ -68,6 +68,9 @@ fun StageInspectorBar(
         is OpPayload.Text -> p.hand.dslName
         is OpPayload.Callout -> p.hand.dslName
         is OpPayload.Connect -> p.hand.dslName
+        is OpPayload.Card -> p.hand.dslName
+        is OpPayload.Shape -> p.hand.dslName
+        is OpPayload.Formula -> p.hand.dslName
         else -> CursorStyle.MARKER.dslName
     }
 

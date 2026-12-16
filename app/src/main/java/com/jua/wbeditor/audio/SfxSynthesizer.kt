@@ -66,7 +66,62 @@ object SfxSynthesizer {
         SfxKind.SCRIBBLE -> synthScribble(durationSec = 0.42f)
         SfxKind.SWIPE -> synthSwipe(durationSec = 0.30f)
         SfxKind.ERASE -> synthErase(durationSec = 0.38f)
+        SfxKind.PAPER_SLIDE -> synthPaperSlide(durationSec = 0.28f)
+        SfxKind.INK_SWIPE -> synthInkSwipe(durationSec = 0.32f)
+        SfxKind.SOFT_POP -> synthSoftPop(durationSec = 0.11f)
         SfxKind.AUTO, SfxKind.NONE -> ShortArray(0)
+    }
+
+    private fun synthPaperSlide(durationSec: Float): ShortArray {
+        val frames = (SAMPLE_RATE * durationSec).toInt()
+        val out = ShortArray(frames * 2)
+        val rng = Random(404)
+        var lp = 0f
+        for (i in 0 until frames) {
+            val t = i.toFloat() / frames
+            val env = sin(PI.toFloat() * t) * exp(-t * 2.2f)
+            val noise = rng.nextFloat() * 2f - 1f
+            lp = lp * 0.86f + noise * 0.14f
+            val s = (lp * env * 0.42f).coerceIn(-0.95f, 0.95f)
+            val pcm = (s * 32767f).roundToInt().toShort()
+            out[i * 2] = pcm
+            out[i * 2 + 1] = pcm
+        }
+        return out
+    }
+
+    private fun synthInkSwipe(durationSec: Float): ShortArray {
+        val frames = (SAMPLE_RATE * durationSec).toInt()
+        val out = ShortArray(frames * 2)
+        val rng = Random(505)
+        var lp = 0f
+        for (i in 0 until frames) {
+            val t = i.toFloat() / frames
+            val env = sin(PI.toFloat() * t) * (1f - t * 0.35f)
+            val noise = rng.nextFloat() * 2f - 1f
+            lp = lp * 0.78f + noise * 0.22f
+            val tone = sin(2f * PI.toFloat() * (240f + 180f * t) * (i.toFloat() / SAMPLE_RATE)) * 0.08f
+            val s = ((lp * 0.32f + tone) * env).coerceIn(-0.95f, 0.95f)
+            val pcm = (s * 32767f).roundToInt().toShort()
+            out[i * 2] = pcm
+            out[i * 2 + 1] = pcm
+        }
+        return out
+    }
+
+    private fun synthSoftPop(durationSec: Float): ShortArray {
+        val frames = (SAMPLE_RATE * durationSec).toInt()
+        val out = ShortArray(frames * 2)
+        for (i in 0 until frames) {
+            val t = i.toFloat() / frames
+            val env = exp(-t * 16f) * sin((t * PI).toFloat().coerceAtMost(PI.toFloat()))
+            val freq = 320f - 140f * t
+            val s = (sin(2f * PI.toFloat() * freq * (i.toFloat() / SAMPLE_RATE)) * env * 0.48f).coerceIn(-0.95f, 0.95f)
+            val pcm = (s * 32767f).roundToInt().toShort()
+            out[i * 2] = pcm
+            out[i * 2 + 1] = pcm
+        }
+        return out
     }
 
     private fun synthWhoosh(durationSec: Float): ShortArray {

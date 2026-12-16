@@ -31,13 +31,20 @@ class TtsVoiceCache(private val cacheRoot: File) : VoiceDurationProvider {
     private val memoryDurationsNs = ConcurrentHashMap<String, Long>()
 
     fun cacheKey(key: VoiceKey): String {
-        val raw = "${key.sceneId}|${key.localeTag}|${key.rate}|${key.text.trim()}"
+        val raw = "${key.sceneId}|${key.localeTag}|${key.rate}|${key.voiceFile ?: ""}|${key.text.trim()}"
         val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray())
         return digest.joinToString("") { "%02x".format(it) }.take(24)
     }
 
     fun wavFileFor(key: VoiceKey): File {
         cacheRoot.mkdirs()
+        key.voiceFile?.takeIf { it.isNotBlank() }?.let { vf ->
+            val cleanName = vf.substringAfterLast('/').substringAfterLast('\\')
+            val assetCand = cacheRoot.parentFile?.let { File(it, "assets/$cleanName") }
+            if (assetCand != null && assetCand.exists() && assetCand.isFile) return assetCand
+            val localCand = File(cacheRoot, cleanName)
+            if (localCand.exists() && localCand.isFile) return localCand
+        }
         return File(cacheRoot, "${cacheKey(key)}.wav")
     }
 
@@ -246,8 +253,10 @@ class AudioPrePassEngine(private val context: Context) {
         outAacFile: File
     ): Boolean = encodeMixedAacTrack(
         clips = timeline.scenes.mapNotNull { scene ->
-            val text = scene.voiceText?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            val wav = voiceCache.wavFileFor(VoiceKey(scene.id, text))
+            val text = scene.voiceText?.takeIf { it.isNotBlank() }
+            val vf = scene.voiceFile?.takeIf { it.isNotBlank() }
+            if (text == null && vf == null) return@mapNotNull null
+            val wav = voiceCache.wavFileFor(VoiceKey(scene.id, text ?: "", voiceFile = vf))
             if (!wav.exists() || wav.length() <= 44L) return@mapNotNull null
             val pcm = WavReader.readAs48kStereoPcm(wav)
             if (pcm.isEmpty()) return@mapNotNull null

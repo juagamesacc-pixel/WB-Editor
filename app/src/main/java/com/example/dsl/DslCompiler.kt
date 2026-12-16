@@ -53,9 +53,12 @@ object DslCompiler {
 
         val scenesIr = mutableListOf<SceneIR>()
         val ops = mutableListOf<TimelineOp>()
+        val authoredOps = mutableListOf<TimelineOp>()
         val sfxEvents = mutableListOf<SfxEvent>()
         val anchors = mutableMapOf<String, AnchorBounds>()
         val opsById = mutableMapOf<String, TimelineOp>()
+        val calloutTargets = mutableMapOf<String, Pair<TargetRef, Boolean>>()
+        val connectTargets = mutableMapOf<String, Pair<TargetRef, TargetRef>>()
 
         var timelineCursorNs = 0L
         var opCounter = 0
@@ -69,6 +72,7 @@ object DslCompiler {
 
         sceneList.forEachIndexed { sceneIndex, scene ->
             val sceneStartNs = timelineCursorNs
+            val sceneOpsStartIdx = ops.size
             val bgColor = overrideSpec.bgColorArgb ?: parseColorOrDefault(scene.props["bg"], theme.bgArgb)
             val sceneHand = overrideSpec.hand ?: scene.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: scriptDefaultHand
             val voiceText = scene.props["voice"]?.takeIf { it.isNotBlank() }
@@ -451,6 +455,8 @@ object DslCompiler {
                     }
                     is CommandAst.Callout -> {
                         val opId = stmt.idTag ?: "callout_${++opCounter}"
+                        val targetResolved = anchors.containsKey(cmd.target.id)
+                        calloutTargets[opId] = cmd.target to targetResolved
                         val targetBox = resolveTargetBox(
                             ref = cmd.target,
                             anchors = anchors,
@@ -460,7 +466,7 @@ object DslCompiler {
                             includeBarValueClearance = true
                         )
                         val targetRect = targetBox.rect
-                        val badgeW = (cmd.content.length * 18f + 46f).coerceAtLeast(90f)
+                        val badgeW = (cmd.content.length * 18.5f + 48f).coerceAtLeast(100f)
                         val badgeHalfW = badgeW * 0.5f
                         val badgeHalfH = 28f
                         val minX = (badgeHalfW + 24f).coerceAtMost(logicalW * 0.5f)
@@ -563,6 +569,7 @@ object DslCompiler {
                     }
                     is CommandAst.Connect -> {
                         val opId = stmt.idTag ?: "conn_${++opCounter}"
+                        connectTargets[opId] = cmd.fromTarget to cmd.toTarget
                         val boxA = resolveTargetBox(cmd.fromTarget, anchors, opsById, diagnostics, stmt.line)
                         val boxB = resolveTargetBox(cmd.toTarget, anchors, opsById, diagnostics, stmt.line)
                         val endpoints = clipConnectEndpoints(boxA, boxB, pad = 14f)
@@ -580,31 +587,31 @@ object DslCompiler {
                         val easing = overrideSpec.easing ?: EasingType.CUBIC_IN_OUT
                         val sfxProp = overrideSpec.sfx ?: SfxKind.fromDsl(cmd.props["sfx"])
 
-                        ops.add(
-                            TimelineOp(
-                                opId = opId,
-                                sceneIndex = sceneIndex,
-                                startNs = absStart,
-                                endNs = absStart + dur,
-                                zIndex = zCounter++,
-                                easing = easing,
-                                bounds = bounds,
-                                line = stmt.line,
-                                sourceSpan = stmt.lineSpan,
-                                positionSpan = null,
-                                hasExplicitPosition = false,
-                                payload = OpPayload.Connect(
-                                    fromX = endpoints.fromX,
-                                    fromY = endpoints.fromY,
-                                    toX = endpoints.toX,
-                                    toY = endpoints.toY,
-                                    colorArgb = color,
-                                    curved = curved,
-                                    dashed = dashed,
-                                    hand = hand
-                                )
+                        val connOp = TimelineOp(
+                            opId = opId,
+                            sceneIndex = sceneIndex,
+                            startNs = absStart,
+                            endNs = absStart + dur,
+                            zIndex = zCounter++,
+                            easing = easing,
+                            bounds = bounds,
+                            line = stmt.line,
+                            sourceSpan = stmt.lineSpan,
+                            positionSpan = null,
+                            hasExplicitPosition = false,
+                            payload = OpPayload.Connect(
+                                fromX = endpoints.fromX,
+                                fromY = endpoints.fromY,
+                                toX = endpoints.toX,
+                                toY = endpoints.toY,
+                                colorArgb = color,
+                                curved = curved,
+                                dashed = dashed,
+                                hand = hand
                             )
                         )
+                        ops.add(connOp)
+                        opsById[opId] = connOp
                         val connSfx = if (sfxProp == SfxKind.AUTO) SfxKind.WHOOSH else sfxProp
                         if (connSfx != SfxKind.NONE) {
                             sfxEvents.add(SfxEvent(absStart, connSfx, dur.coerceAtMost(420_000_000L), gain = 0.68f))
@@ -696,6 +703,23 @@ object DslCompiler {
             val minSceneDurationNs = maxOf(sceneLocalCursorNs, voiceDurNs, 1_000_000_000L)
             val sceneEndNs = sceneStartNs + minSceneDurationNs
 
+            // Snapshot authored ops before automatic text/callout vs icon collision resolution so
+            // script overlap diagnostics still pinpoint colliding authored coordinates.
+            for (i in sceneOpsStartIdx until ops.size) {
+                authoredOps.add(ops[i])
+            }
+            resolveSceneTextIconCollisions(
+                ops = ops,
+                sceneOpsStartIdx = sceneOpsStartIdx,
+                sceneEndNs = sceneEndNs,
+                logicalW = logicalW,
+                logicalH = logicalH,
+                anchors = anchors,
+                opsById = opsById,
+                calloutTargets = calloutTargets,
+                connectTargets = connectTargets
+            )
+
             scenesIr.add(
                 SceneIR(
                     index = sceneIndex,
@@ -716,8 +740,9 @@ object DslCompiler {
         }
 
         val sortedOps = ops.sortedWith(compareBy<TimelineOp> { it.startNs }.thenBy { it.zIndex })
+        val sortedAuthoredOps = authoredOps.sortedWith(compareBy<TimelineOp> { it.startNs }.thenBy { it.zIndex })
         val sortedSfx = sfxEvents.sortedBy { it.timeNs }
-        val overlaps = detectOverlaps(source, scenesIr, sortedOps)
+        val overlaps = detectOverlaps(source, scenesIr, sortedAuthoredOps)
         return CompiledTimeline(
             logicalWidth = logicalW,
             logicalHeight = logicalH,
@@ -1327,6 +1352,385 @@ object DslCompiler {
         return candidates.sortedBy { it.startCol }
     }
 
+    private data class IconObstacle(
+        val op: TimelineOp,
+        val visibleStartNs: Long,
+        val visibleEndNs: Long,
+        val bodyRect: VisualRect,
+        val protectedRect: VisualRect
+    )
+
+    private fun resolveSceneTextIconCollisions(
+        ops: MutableList<TimelineOp>,
+        sceneOpsStartIdx: Int,
+        sceneEndNs: Long,
+        logicalW: Int,
+        logicalH: Int,
+        anchors: MutableMap<String, AnchorBounds>,
+        opsById: MutableMap<String, TimelineOp>,
+        calloutTargets: Map<String, Pair<TargetRef, Boolean>>,
+        connectTargets: Map<String, Pair<TargetRef, TargetRef>>
+    ) {
+        if (sceneOpsStartIdx >= ops.size) return
+        val erases = (sceneOpsStartIdx until ops.size)
+            .map { ops[it] }
+            .filter { it.payload is OpPayload.Erase }
+
+        fun visibilityWindow(op: TimelineOp): Pair<Long, Long>? {
+            val eraseEndNs = erases
+                .filter { er ->
+                    val p = er.payload as OpPayload.Erase
+                    er.startNs >= op.startNs && (p.eraseAll || p.targetOpId == op.opId)
+                }
+                .minOfOrNull { it.endNs }
+                ?: sceneEndNs
+            val visEnd = eraseEndNs.coerceAtMost(sceneEndNs)
+            return if (visEnd <= op.startNs) null else (op.startNs to visEnd)
+        }
+
+        val iconObstacles = mutableListOf<IconObstacle>()
+        for (idx in sceneOpsStartIdx until ops.size) {
+            val op = ops[idx]
+            val isIcon = when (val pl = op.payload) {
+                is OpPayload.DrawSvg -> pl.asset !is AssetRef.Shape
+                is OpPayload.DrawImage -> true
+                else -> false
+            }
+            if (!isIcon) continue
+            val (visStart, visEnd) = visibilityWindow(op) ?: continue
+            val bodyRect = computeVisualRect(op, includeCaption = false) ?: continue
+            val fullRect = computeVisualRect(op, includeCaption = true) ?: continue
+            val drawSize = minOf(op.bounds.width, op.bounds.height)
+            val dynPad = when (val pl = op.payload) {
+                is OpPayload.DrawSvg -> {
+                    val normToLogical = drawSize / 1000f
+                    val scaleDampener = IconLayoutMetrics.scaleDampener(pl.scale)
+                    val effectiveStroke = maxOf(pl.strokeWidth, 46f * scaleDampener * normToLogical, 1.6f)
+                    IconLayoutMetrics.externalTextPadding(drawSize, effectiveStroke)
+                }
+                is OpPayload.DrawImage -> IconLayoutMetrics.imageCaptionGap(drawSize).coerceAtLeast(16f)
+                else -> 20f
+            }
+            val hasCaption = when (val pl = op.payload) {
+                is OpPayload.DrawSvg -> !pl.label.isNullOrBlank()
+                is OpPayload.DrawImage -> !pl.label.isNullOrBlank()
+                else -> false
+            }
+            val bottomPad = if (hasCaption) maxOf(dynPad * 0.55f, 20f) else dynPad
+            val protectedRect = VisualRect(
+                left = fullRect.left - dynPad,
+                top = fullRect.top - dynPad,
+                right = fullRect.right + dynPad,
+                bottom = fullRect.bottom + bottomPad
+            )
+            iconObstacles.add(IconObstacle(op, visStart, visEnd, bodyRect, protectedRect))
+        }
+        if (iconObstacles.isEmpty()) return
+
+        // Track mutable non-icon obstacle windows by list index in `ops` so relocated items
+        // also avoid colliding with charts, counters, and sibling texts/callouts.
+        val otherWindowByIdx = linkedMapOf<Int, VisibleOpWindow>()
+        for (idx in sceneOpsStartIdx until ops.size) {
+            val op = ops[idx]
+            when (op.payload) {
+                is OpPayload.Chart, is OpPayload.Counter, is OpPayload.Text, is OpPayload.Callout -> {
+                    val (visStart, visEnd) = visibilityWindow(op) ?: continue
+                    val rect = computeVisualRect(op, includeCaption = true) ?: continue
+                    otherWindowByIdx[idx] = VisibleOpWindow(op, visStart, visEnd, rect)
+                }
+                else -> Unit
+            }
+        }
+
+        val movedOpIds = mutableSetOf<String>()
+        val dummyDiagnostics = mutableListOf<Diagnostic>()
+
+        for (idx in sceneOpsStartIdx until ops.size) {
+            val op = ops[idx]
+            if (op.payload !is OpPayload.Text && op.payload !is OpPayload.Callout) continue
+            val (visStart, visEnd) = visibilityWindow(op) ?: continue
+            val origRect = computeVisualRect(op, includeCaption = true) ?: continue
+
+            val activeIcons = iconObstacles.filter { icon ->
+                minOf(visEnd, icon.visibleEndNs) - maxOf(visStart, icon.visibleStartNs) > 50_000_000L
+            }
+            if (activeIcons.isEmpty()) continue
+
+            val collidingIcons = activeIcons.filter { rectIntersectionArea(origRect, it.protectedRect) > 1f }
+            if (collidingIcons.isEmpty()) continue
+
+            val activeOthers = otherWindowByIdx.entries
+                .filter { (otherIdx, otherWin) ->
+                    otherIdx != idx &&
+                        minOf(visEnd, otherWin.visibleEndNs) - maxOf(visStart, otherWin.visibleStartNs) > 50_000_000L
+                }
+                .map { it.value.rect }
+
+            val (bestCx, bestCy) = findNonOverlappingCenter(
+                origRect = origRect,
+                collidingIcons = collidingIcons,
+                activeIcons = activeIcons,
+                activeOthers = activeOthers,
+                logicalW = logicalW,
+                logicalH = logicalH
+            )
+
+            val deltaX = bestCx - origRect.centerX
+            val deltaY = bestCy - origRect.centerY
+
+            when (val pl = op.payload) {
+                is OpPayload.Text -> {
+                    val updatedBounds = op.bounds.copy(
+                        cx = op.bounds.cx + deltaX,
+                        cy = op.bounds.cy + deltaY
+                    )
+                    val updatedOp = op.copy(bounds = updatedBounds)
+                    ops[idx] = updatedOp
+                    anchors[op.opId] = updatedBounds
+                    opsById[op.opId] = updatedOp
+                    computeVisualRect(updatedOp, includeCaption = true)?.let { newRect ->
+                        otherWindowByIdx[idx] = VisibleOpWindow(updatedOp, visStart, visEnd, newRect)
+                    }
+                    movedOpIds.add(op.opId)
+                }
+                is OpPayload.Callout -> {
+                    val newFromX = bestCx
+                    val newFromY = bestCy
+                    val targetEntry = calloutTargets[op.opId]
+                    val (toX, toY) = if (targetEntry != null) {
+                        val (targetRef, targetResolved) = targetEntry
+                        val targetBox = resolveTargetBox(
+                            ref = targetRef,
+                            anchors = anchors,
+                            opsById = opsById,
+                            diagnostics = dummyDiagnostics,
+                            line = op.line,
+                            includeBarValueClearance = true
+                        )
+                        val clipRect = if (targetResolved) {
+                            targetBox.rect
+                        } else {
+                            // If fallback target landed inside an icon, stop arrowhead cleanly outside that icon
+                            activeIcons.firstOrNull { icon ->
+                                targetBox.aimX in icon.bodyRect.left..icon.bodyRect.right &&
+                                    targetBox.aimY in icon.bodyRect.top..icon.bodyRect.bottom
+                            }?.bodyRect ?: targetBox.rect
+                        }
+                        val dxToTarget = targetBox.aimX - newFromX
+                        val dyToTarget = targetBox.aimY - newFromY
+                        val distToTarget = kotlin.math.hypot(dxToTarget, dyToTarget)
+                        val badgeHalfH = 28f
+                        if (distToTarget > 1f) {
+                            val ux = -dxToTarget / distToTarget
+                            val uy = -dyToTarget / distToTarget
+                            val exitTarget = rayRectExitDistance(
+                                targetBox.aimX,
+                                targetBox.aimY,
+                                ux,
+                                uy,
+                                clipRect,
+                                pad = 10f
+                            ).coerceAtMost((distToTarget - (badgeHalfH + 26f)).coerceAtLeast(0f))
+                            (targetBox.aimX + ux * exitTarget) to (targetBox.aimY + uy * exitTarget)
+                        } else {
+                            targetBox.aimX to targetBox.aimY
+                        }
+                    } else {
+                        pl.toX to pl.toY
+                    }
+                    val updatedBounds = AnchorBounds(newFromX, newFromY, origRect.width, 58f)
+                    val updatedPayload = pl.copy(
+                        fromX = newFromX,
+                        fromY = newFromY,
+                        toX = toX,
+                        toY = toY
+                    )
+                    val updatedOp = op.copy(bounds = updatedBounds, payload = updatedPayload)
+                    ops[idx] = updatedOp
+                    anchors[op.opId] = updatedBounds
+                    opsById[op.opId] = updatedOp
+                    computeVisualRect(updatedOp, includeCaption = true)?.let { newRect ->
+                        otherWindowByIdx[idx] = VisibleOpWindow(updatedOp, visStart, visEnd, newRect)
+                    }
+                    movedOpIds.add(op.opId)
+                }
+            }
+        }
+
+        if (movedOpIds.isNotEmpty()) {
+            for (idx in sceneOpsStartIdx until ops.size) {
+                val op = ops[idx]
+                val pl = op.payload as? OpPayload.Connect ?: continue
+                val (fromRef, toRef) = connectTargets[op.opId] ?: continue
+                if (fromRef.id !in movedOpIds && toRef.id !in movedOpIds) continue
+                val boxA = resolveTargetBox(fromRef, anchors, opsById, dummyDiagnostics, op.line)
+                val boxB = resolveTargetBox(toRef, anchors, opsById, dummyDiagnostics, op.line)
+                val endpoints = clipConnectEndpoints(boxA, boxB, pad = 14f)
+                val updatedBounds = AnchorBounds(
+                    cx = (endpoints.fromX + endpoints.toX) * 0.5f,
+                    cy = (endpoints.fromY + endpoints.toY) * 0.5f,
+                    width = kotlin.math.abs(endpoints.toX - endpoints.fromX).coerceAtLeast(40f),
+                    height = kotlin.math.abs(endpoints.toY - endpoints.fromY).coerceAtLeast(40f)
+                )
+                val updatedOp = op.copy(
+                    bounds = updatedBounds,
+                    payload = pl.copy(
+                        fromX = endpoints.fromX,
+                        fromY = endpoints.fromY,
+                        toX = endpoints.toX,
+                        toY = endpoints.toY
+                    )
+                )
+                ops[idx] = updatedOp
+                opsById[op.opId] = updatedOp
+            }
+        }
+    }
+
+    private fun rectIntersectionArea(a: VisualRect, b: VisualRect): Float {
+        val iw = minOf(a.right, b.right) - maxOf(a.left, b.left)
+        val ih = minOf(a.bottom, b.bottom) - maxOf(a.top, b.top)
+        return if (iw > 0f && ih > 0f) iw * ih else 0f
+    }
+
+    private fun findNonOverlappingCenter(
+        origRect: VisualRect,
+        collidingIcons: List<IconObstacle>,
+        activeIcons: List<IconObstacle>,
+        activeOthers: List<VisualRect>,
+        logicalW: Int,
+        logicalH: Int
+    ): Pair<Float, Float> {
+        val tw = origRect.width.coerceAtLeast(24f)
+        val th = origRect.height.coerceAtLeast(20f)
+        val safeMarginX = 24f
+        val safeMarginY = 20f
+        val minCx = (tw * 0.5f + safeMarginX).coerceAtMost(logicalW * 0.5f)
+        val maxCx = (logicalW - tw * 0.5f - safeMarginX).coerceAtLeast(minCx)
+        val minCy = (th * 0.5f + safeMarginY).coerceAtMost(logicalH * 0.5f)
+        val maxCy = (logicalH - th * 0.5f - safeMarginY).coerceAtLeast(minCy)
+
+        val clusterCenterY = collidingIcons.map { it.bodyRect.centerY }.average().toFloat()
+        val candidates = LinkedHashSet<Pair<Float, Float>>()
+
+        fun clampCenter(cx: Float, cy: Float): Pair<Float, Float> =
+            cx.coerceIn(minCx, maxCx) to cy.coerceIn(minCy, maxCy)
+
+        fun pushSweep(startX: Float, startY: Float, dx: Int, dy: Int) {
+            var (cx, cy) = clampCenter(startX, startY)
+            repeat(8) {
+                val curRect = VisualRect(cx - tw * 0.5f, cy - th * 0.5f, cx + tw * 0.5f, cy + th * 0.5f)
+                val hitIcon = activeIcons.firstOrNull { rectIntersectionArea(curRect, it.protectedRect) > 1f }
+                if (hitIcon != null) {
+                    val b = hitIcon.protectedRect
+                    val (nx, ny) = when {
+                        dy > 0 -> cx to (b.bottom + th * 0.5f + 2f)
+                        dy < 0 -> cx to (b.top - th * 0.5f - 2f)
+                        dx > 0 -> (b.right + tw * 0.5f + 2f) to cy
+                        else -> (b.left - tw * 0.5f - 2f) to cy
+                    }
+                    val clamped = clampCenter(nx, ny)
+                    candidates.add(clamped)
+                    if (kotlin.math.abs(clamped.first - cx) < 0.5f && kotlin.math.abs(clamped.second - cy) < 0.5f) {
+                        return
+                    }
+                    cx = clamped.first
+                    cy = clamped.second
+                } else {
+                    val hitOther = activeOthers.firstOrNull { rectIntersectionArea(curRect, it) > 2f }
+                    if (hitOther == null) {
+                        candidates.add(cx to cy)
+                        return
+                    }
+                    val (nx, ny) = when {
+                        dy > 0 -> cx to (hitOther.bottom + th * 0.5f + 12f)
+                        dy < 0 -> cx to (hitOther.top - th * 0.5f - 12f)
+                        dx > 0 -> (hitOther.right + tw * 0.5f + 12f) to cy
+                        else -> (hitOther.left - tw * 0.5f - 12f) to cy
+                    }
+                    val clamped = clampCenter(nx, ny)
+                    candidates.add(clamped)
+                    if (kotlin.math.abs(clamped.first - cx) < 0.5f && kotlin.math.abs(clamped.second - cy) < 0.5f) {
+                        return
+                    }
+                    cx = clamped.first
+                    cy = clamped.second
+                }
+            }
+        }
+
+        val dirs = listOf(0 to 1, 0 to -1, 1 to 0, -1 to 0)
+        for ((dx, dy) in dirs) {
+            pushSweep(origRect.centerX, origRect.centerY, dx, dy)
+        }
+        for (obs in collidingIcons) {
+            val pr = obs.protectedRect
+            candidates.add(clampCenter(pr.centerX, pr.bottom + th * 0.5f + 2f))
+            candidates.add(clampCenter(pr.centerX, pr.top - th * 0.5f - 2f))
+            candidates.add(clampCenter(pr.right + tw * 0.5f + 2f, pr.centerY))
+            candidates.add(clampCenter(pr.left - tw * 0.5f - 2f, pr.centerY))
+            for ((dx, dy) in dirs) {
+                pushSweep(pr.centerX, pr.centerY, dx, dy)
+            }
+        }
+
+        var bestCandidate = clampCenter(origRect.centerX, origRect.centerY)
+        var bestBodyHit = true
+        var bestPadHit = true
+        var bestPadArea = Float.POSITIVE_INFINITY
+        var bestOtherHit = true
+        var bestOtherArea = Float.POSITIVE_INFINITY
+        var bestDist = Float.POSITIVE_INFINITY
+
+        for (cand in candidates) {
+            val candRect = VisualRect(
+                left = cand.first - tw * 0.5f,
+                top = cand.second - th * 0.5f,
+                right = cand.first + tw * 0.5f,
+                bottom = cand.second + th * 0.5f
+            )
+            var bodyArea = 0f
+            var padArea = 0f
+            for (icon in activeIcons) {
+                bodyArea += rectIntersectionArea(candRect, icon.bodyRect)
+                padArea += rectIntersectionArea(candRect, icon.protectedRect)
+            }
+            var otherArea = 0f
+            for (other in activeOthers) {
+                otherArea += rectIntersectionArea(candRect, other)
+            }
+
+            val bodyHit = bodyArea > 0.5f
+            val padHit = padArea > 0.5f
+            val totalIconArea = bodyArea + padArea
+            val otherHit = otherArea > 2f
+            val sidePenalty = if (
+                (origRect.centerY < clusterCenterY - 12f && cand.second > clusterCenterY) ||
+                (origRect.centerY > clusterCenterY + 12f && cand.second < clusterCenterY)
+            ) 180f else 0f
+            val dist = kotlin.math.hypot(cand.first - origRect.centerX, cand.second - origRect.centerY) + sidePenalty
+
+            val isBetter = when {
+                bodyHit != bestBodyHit -> !bodyHit
+                padHit != bestPadHit -> !padHit
+                kotlin.math.abs(totalIconArea - bestPadArea) > 1f -> totalIconArea < bestPadArea
+                otherHit != bestOtherHit -> !otherHit
+                kotlin.math.abs(otherArea - bestOtherArea) > 2f -> otherArea < bestOtherArea
+                else -> dist < bestDist
+            }
+            if (isBetter) {
+                bestCandidate = cand
+                bestBodyHit = bodyHit
+                bestPadHit = padHit
+                bestPadArea = totalIconArea
+                bestOtherHit = otherHit
+                bestOtherArea = otherArea
+                bestDist = dist
+            }
+        }
+        return bestCandidate
+    }
+
     private fun computeVisualRect(op: TimelineOp, includeCaption: Boolean = true): VisualRect? {
         val b = op.bounds
         return when (val p = op.payload) {
@@ -1334,21 +1738,19 @@ object DslCompiler {
                 val drawSize = minOf(b.width, b.height)
                 val half = drawSize * 0.5f
                 val normToLogical = drawSize / 1000f
-                val scaleDampener = if (p.scale > 1.25f) {
-                    (1.25f / p.scale) * kotlin.math.sqrt((p.scale / 1.25f).toDouble()).toFloat()
-                } else 1f
-                val effectiveStroke = maxOf(p.strokeWidth, 46f * scaleDampener * normToLogical)
-                val strokePad = effectiveStroke * 0.62f
+                val scaleDampener = IconLayoutMetrics.scaleDampener(p.scale)
+                val effectiveStroke = maxOf(p.strokeWidth, 46f * scaleDampener * normToLogical, 1.6f)
+                val strokePad = IconLayoutMetrics.svgStrokePad(effectiveStroke)
                 var left = b.cx - half - strokePad
                 var right = b.cx + half + strokePad
                 val top = b.cy - half - strokePad
                 var bottom = b.cy + half + strokePad
                 if (includeCaption && !p.label.isNullOrBlank()) {
-                    val textSize = (drawSize * 0.135f).coerceIn(24f, 72f)
+                    val textSize = IconLayoutMetrics.svgLabelTextSize(drawSize)
                     val iconVisualBottom = half + strokePad
-                    val captionGap = maxOf(drawSize * 0.12f, textSize * 0.72f, effectiveStroke * 0.85f, 22f)
-                    bottom = b.cy + iconVisualBottom + captionGap + textSize * 1.18f
-                    val halfCapW = (p.label.length * textSize * 0.54f) * 0.5f
+                    val captionGap = IconLayoutMetrics.svgCaptionGap(drawSize, effectiveStroke)
+                    bottom = b.cy + iconVisualBottom + captionGap + textSize * 1.25f
+                    val halfCapW = (p.label.length * textSize * 0.56f) * 0.5f
                     left = minOf(left, b.cx - halfCapW)
                     right = maxOf(right, b.cx + halfCapW)
                 }
@@ -1363,10 +1765,10 @@ object DslCompiler {
                 var bottom = b.cy + halfH
                 if (includeCaption && !p.label.isNullOrBlank()) {
                     val minDim = minOf(b.width, b.height)
-                    val textSize = (minDim * 0.10f).coerceIn(22f, 56f)
-                    val captionGap = maxOf(minDim * 0.06f, textSize * 0.5f, 14f)
-                    bottom = b.cy + halfH + 2f + captionGap + textSize * 1.15f
-                    val halfCapW = (p.label.length * textSize * 0.54f) * 0.5f
+                    val textSize = IconLayoutMetrics.imageLabelTextSize(minDim)
+                    val captionGap = IconLayoutMetrics.imageCaptionGap(minDim)
+                    bottom = b.cy + halfH + 3f + captionGap + textSize * 1.22f
+                    val halfCapW = (p.label.length * textSize * 0.56f) * 0.5f
                     left = minOf(left, b.cx - halfCapW)
                     right = maxOf(right, b.cx + halfCapW)
                 }
@@ -1398,7 +1800,7 @@ object DslCompiler {
                 VisualRect(b.cx - halfW, b.cy - halfH - topPad, b.cx + halfW, b.cy + halfH + 24f)
             }
             is OpPayload.Callout -> {
-                val badgeW = (p.content.length * 18f + 46f).coerceAtLeast(110f)
+                val badgeW = (p.content.length * 18.5f + 48f).coerceAtLeast(100f)
                 val badgeH = 58f
                 VisualRect(
                     p.fromX - badgeW * 0.5f,

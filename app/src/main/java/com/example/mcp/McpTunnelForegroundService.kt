@@ -1,5 +1,6 @@
 package com.example.mcp
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,11 +8,14 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.ScribeForgeApp
@@ -20,7 +24,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 class McpTunnelForegroundService : Service() {
@@ -29,45 +37,59 @@ class McpTunnelForegroundService : Service() {
     private var httpServer: McpHttpServer? = null
     private var tunnelManager: CloudflareTunnelManager? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private var notifJob: Job? = null
+    private var keepAliveJob: Job? = null
+
+    private data class NotifContent(
+        val summary: String,
+        val expanded: String,
+        val serverRunning: Boolean
+    )
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                McpServerController.setServerDesired(this, false)
                 stopAll()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_UPDATE_AUTH -> {
-                val cfg = McpServerController.loadConfig(this)
-                httpServer?.updateSecurityConfig(cfg)
-                McpStateBus.update {
-                    it.copy(authMode = cfg.authMode, authToken = cfg.authToken)
+                if (httpServer != null) {
+                    val cfg = McpServerController.loadConfig(this)
+                    httpServer?.updateSecurityConfig(cfg)
+                    McpStateBus.update {
+                        it.copy(authMode = cfg.authMode, authToken = cfg.authToken)
+                    }
+                    return START_STICKY
                 }
-                return START_STICKY
             }
         }
+
+        ensureNotificationChannel()
+        promoteToForeground(
+            statusLine = getString(R.string.mcp_notif_starting),
+            expandedText = null
+        )
+
+        if (intent == null && !McpServerController.isServerDesired(this)) {
+            stopAll()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        McpServerController.setServerDesired(this, true)
 
         val app = application as ScribeForgeApp
         val cfg = McpServerController.loadConfig(this)
 
-        ensureNotificationChannel()
-        val initNotif = buildNotification(getString(R.string.mcp_notif_starting))
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, initNotif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIF_ID, initNotif)
-        }
-
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        if (wakeLock == null) {
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ScribeForge::McpTunnelLock").apply {
-                acquire(60 * 60 * 1000L)
-            }
-        }
+        acquireLocks()
+        startKeepAliveLoop()
 
         if (httpServer == null) {
             httpServer = McpHttpServer(app.mcpToolRegistry)
@@ -109,28 +131,59 @@ class McpTunnelForegroundService : Service() {
 
         notifJob?.cancel()
         notifJob = scope.launch {
-            McpStateBus.state.collectLatest { st ->
-                val summary = when {
-                    st.tunnelPhase == TunnelPhase.ONLINE && st.tunnelPublicUrl != null ->
-                        "Tunnel live: ${st.tunnelPublicUrl}/mcp"
-                    st.tunnelPhase == TunnelPhase.STARTING ->
-                        "Connecting TryCloudflare (HTTP/2)..."
-                    st.allowLanAccess && st.lanEndpointUrl != null ->
-                        "LAN MCP active: ${st.lanEndpointUrl}/mcp"
-                    else ->
-                        "Local MCP active on :${st.port}"
+            McpStateBus.state
+                .map { st ->
+                    val summary = when {
+                        st.tunnelPhase == TunnelPhase.ONLINE && st.tunnelPublicUrl != null ->
+                            "Tunnel live: ${st.tunnelPublicUrl}/mcp"
+                        st.tunnelPhase == TunnelPhase.STARTING ->
+                            "Connecting TryCloudflare (HTTP/2)…"
+                        st.tunnelPhase == TunnelPhase.ERROR && st.allowLanAccess && st.lanEndpointUrl != null ->
+                            "Tunnel offline · LAN: ${st.lanEndpointUrl}/mcp"
+                        st.tunnelPhase == TunnelPhase.ERROR ->
+                            "Tunnel offline · Local: 127.0.0.1:${st.port}/mcp"
+                        st.allowLanAccess && st.lanEndpointUrl != null ->
+                            "LAN MCP active: ${st.lanEndpointUrl}/mcp"
+                        else ->
+                            "Local MCP active on 127.0.0.1:${st.port}"
+                    }
+                    val expanded = buildString {
+                        append(summary)
+                        if (st.allowLanAccess && st.lanEndpointUrl != null && st.tunnelPhase == TunnelPhase.ONLINE) {
+                            append("\nLAN: ").append(st.lanEndpointUrl).append("/mcp")
+                        }
+                        append("\nAuth: ").append(if (st.authMode == TunnelAuthMode.TOKEN_AUTH) "Bearer Token" else "Open")
+                        if (st.requestCount > 0L) {
+                            append(" · Requests: ").append(st.requestCount)
+                        }
+                        st.lastToolCall?.let { tool ->
+                            append("\nLast tool: ").append(tool)
+                        }
+                    }
+                    NotifContent(summary, expanded, st.serverRunning)
                 }
-                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                nm.notify(NOTIF_ID, buildNotification(summary))
-            }
+                .distinctUntilChanged()
+                .collectLatest { content ->
+                    if (content.serverRunning) {
+                        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                        nm.notify(NOTIF_ID, buildNotification(content.summary, content.expanded))
+                    }
+                }
         }
 
         return START_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Keep the foreground service alive when the user swipes the task away from Recents.
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onTimeout(startId: Int, fgsType: Int) {
         McpStateBus.appendLog("Android foreground service quota reached; shutting down MCP & tunnel cleanly")
+        McpServerController.setServerDesired(this, false)
         stopAll()
+        stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
@@ -140,7 +193,61 @@ class McpTunnelForegroundService : Service() {
         super.onDestroy()
     }
 
+    private fun promoteToForeground(statusLine: String, expandedText: String?) {
+        val notif = buildNotification(statusLine, expandedText)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
+    }
+
+    private fun acquireLocks() {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        if (wakeLock == null) {
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ScribeForge::McpTunnelLock").apply {
+                setReferenceCounted(false)
+            }
+        }
+        runCatching {
+            wakeLock?.acquire(WAKELOCK_SLICE_MS)
+        }
+
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        if (wm != null && wifiLock == null) {
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm.createWifiLock(mode, "ScribeForge::McpWifiLock").apply {
+                setReferenceCounted(false)
+            }
+        }
+        runCatching {
+            if (wifiLock?.isHeld != true) wifiLock?.acquire()
+        }
+    }
+
+    private fun startKeepAliveLoop() {
+        keepAliveJob?.cancel()
+        keepAliveJob = scope.launch {
+            while (isActive) {
+                delay(WAKELOCK_RENEW_INTERVAL_MS)
+                runCatching {
+                    wakeLock?.acquire(WAKELOCK_SLICE_MS)
+                }
+                runCatching {
+                    if (wifiLock?.isHeld != true) wifiLock?.acquire()
+                }
+            }
+        }
+    }
+
     private fun stopAll() {
+        keepAliveJob?.cancel()
+        keepAliveJob = null
         notifJob?.cancel()
         notifJob = null
         tunnelManager?.shutdown()
@@ -151,6 +258,10 @@ class McpTunnelForegroundService : Service() {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         } catch (_: Exception) {}
         wakeLock = null
+        try {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        } catch (_: Exception) {}
+        wifiLock = null
         McpStateBus.update {
             it.copy(
                 serverRunning = false,
@@ -167,12 +278,16 @@ class McpTunnelForegroundService : Service() {
                 CHANNEL_ID,
                 getString(R.string.mcp_channel_name),
                 NotificationManager.IMPORTANCE_LOW
-            )
+            ).apply {
+                description = getString(R.string.mcp_channel_desc)
+                setShowBadge(false)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            }
             nm.createNotificationChannel(ch)
         }
     }
 
-    private fun buildNotification(statusLine: String): Notification {
+    private fun buildNotification(statusLine: String, expandedText: String?): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -187,19 +302,33 @@ class McpTunnelForegroundService : Service() {
             this, 2, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_scribeforge)
             .setContentTitle(getString(R.string.mcp_notif_title))
             .setContentText(statusLine)
             .setOngoing(true)
+            .setAutoCancel(false)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setShowWhen(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(openPending)
             .addAction(0, getString(R.string.mcp_action_stop), stopPending)
-            .build()
+
+        if (!expandedText.isNullOrBlank()) {
+            builder.setStyle(NotificationCompat.BigTextStyle().bigText(expandedText))
+        }
+        return builder.build()
     }
 
     companion object {
         private const val CHANNEL_ID = "scribeforge_mcp_channel"
         private const val NOTIF_ID = 4025
+        private const val WAKELOCK_SLICE_MS = 30 * 60 * 1000L
+        private const val WAKELOCK_RENEW_INTERVAL_MS = 15 * 60 * 1000L
         const val ACTION_STOP = "com.example.mcp.STOP_SERVER"
         const val ACTION_UPDATE_AUTH = "com.example.mcp.UPDATE_AUTH"
     }
@@ -214,6 +343,31 @@ object McpServerController {
     private const val KEY_CF_ENABLED = "cf_enabled"
     private const val KEY_EDGE_IP = "edge_ip"
     private const val KEY_HA_CONNS = "ha_conns"
+    private const val KEY_SERVER_SHOULD_RUN = "server_should_run"
+
+    fun isServerDesired(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_SERVER_SHOULD_RUN, false)
+
+    fun setServerDesired(context: Context, desired: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_SERVER_SHOULD_RUN, desired)
+            .apply()
+    }
+
+    fun isNotificationPermissionGranted(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun isIgnoringBatteryOptimizations(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+        return pm.isIgnoringBatteryOptimizations(context.packageName)
+    }
 
     fun loadConfig(context: Context): McpTunnelConfig {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -288,19 +442,16 @@ object McpServerController {
             val intent = Intent(context, McpTunnelForegroundService::class.java).apply {
                 action = McpTunnelForegroundService.ACTION_UPDATE_AUTH
             }
-            context.startService(intent)
+            runCatching { context.startService(intent) }
         }
         return cfg.authToken
     }
 
     fun startServer(context: Context, config: McpTunnelConfig) {
         saveConfig(context, config)
+        setServerDesired(context, true)
         val intent = Intent(context, McpTunnelForegroundService::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.startForegroundService(intent)
-        } else {
-            context.startService(intent)
-        }
+        ContextCompat.startForegroundService(context, intent)
     }
 
     fun updateLiveAuthMode(context: Context, authMode: TunnelAuthMode) {
@@ -310,15 +461,29 @@ object McpServerController {
             val intent = Intent(context, McpTunnelForegroundService::class.java).apply {
                 action = McpTunnelForegroundService.ACTION_UPDATE_AUTH
             }
-            context.startService(intent)
+            runCatching { context.startService(intent) }
         }
     }
 
     fun stopServer(context: Context) {
-        if (!McpStateBus.state.value.serverRunning) return
+        setServerDesired(context, false)
         val intent = Intent(context, McpTunnelForegroundService::class.java).apply {
             action = McpTunnelForegroundService.ACTION_STOP
         }
-        context.startService(intent)
+        val sent = runCatching { context.startService(intent) }.isSuccess
+        if (!sent) {
+            val stopped = runCatching {
+                context.stopService(Intent(context, McpTunnelForegroundService::class.java))
+            }.getOrDefault(false)
+            if (!stopped) {
+                McpStateBus.update {
+                    it.copy(
+                        serverRunning = false,
+                        tunnelPhase = com.example.mcp.TunnelPhase.STOPPED,
+                        tunnelPublicUrl = null
+                    )
+                }
+            }
+        }
     }
 }

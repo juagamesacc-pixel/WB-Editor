@@ -246,4 +246,113 @@ class ScribeForgeRobolectricTest {
         assertEquals(0, portraitPreset.targetWidth % 2)
         assertEquals(0, portraitPreset.targetHeight % 2)
     }
+
+    @Test
+    fun `mcp foreground service promotes immediately with persistent specialUse notification and stops cleanly`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        com.example.mcp.McpServerController.saveConfig(
+            context,
+            com.example.mcp.McpTunnelConfig(
+                port = 0,
+                allowLanAccess = false,
+                authMode = com.example.mcp.TunnelAuthMode.TOKEN_AUTH,
+                authToken = "sf_robolectric_test_token",
+                enableCloudflareTunnel = false
+            )
+        )
+        val startIntent = android.content.Intent(context, com.example.mcp.McpTunnelForegroundService::class.java)
+        val controller = org.robolectric.Robolectric.buildService(com.example.mcp.McpTunnelForegroundService::class.java, startIntent)
+        val service = controller.create().startCommand(0, 0).get()
+
+        val shadowService = org.robolectric.Shadows.shadowOf(service)
+        assertFalse(shadowService.isStoppedBySelf)
+        assertTrue(com.example.mcp.McpStateBus.state.value.serverRunning)
+        assertTrue(com.example.mcp.McpServerController.isServerDesired(context))
+        assertEquals(
+            android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+            service.foregroundServiceType
+        )
+        assertTrue(shadowService.lastForegroundNotificationId != 0)
+
+        val notif = shadowService.lastForegroundNotification
+        assertTrue("Expected non-null persistent notification", notif != null)
+        assertTrue(
+            "Expected ongoing notification flag",
+            (notif!!.flags and android.app.Notification.FLAG_ONGOING_EVENT) != 0
+        )
+        assertTrue(
+            "Expected Stop action on notification",
+            notif.actions?.any { it.title?.toString() == context.getString(R.string.mcp_action_stop) } == true
+        )
+
+        val stopIntent = android.content.Intent(context, com.example.mcp.McpTunnelForegroundService::class.java).apply {
+            action = com.example.mcp.McpTunnelForegroundService.ACTION_STOP
+        }
+        service.onStartCommand(stopIntent, 0, 1)
+        assertFalse(com.example.mcp.McpStateBus.state.value.serverRunning)
+        assertFalse(com.example.mcp.McpServerController.isServerDesired(context))
+        assertTrue(shadowService.isForegroundStopped)
+        assertTrue(shadowService.isStoppedBySelf)
+        controller.destroy()
+    }
+
+    @Test
+    fun `rendered icon caption has zero pixel overlap and dynamic blank padding scales with icon size`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val repo = SvgAssetRepository { File(context.filesDir, "pixel_gap_test_projects") }
+        val bakedGlobe = repo.getOrBake(AssetRef.Icon("globe"), naturalOrder = true)
+        val renderer = DeterministicFrameRenderer(context)
+
+        fun measureBlankPixelGap(scale: Float): Int {
+            val script = """
+                @canvas 1080x1920
+                @scene s1 | bg:#FFFFFF
+                  draw icon:globe "Éxample Ârt" at (540, 700) scale:$scale color:#15803D in 1.0s
+            """.trimIndent()
+            val compiled = DslCompiler.compile(script)
+            val timeline = BakedTimeline(compiled, mapOf("${AssetRef.Icon("globe")}:true" to bakedGlobe))
+            val bmp = Bitmap.createBitmap(1080, 1920, Bitmap.Config.ARGB_8888)
+            renderer.render(Canvas(bmp), timeline, compiled.totalDurationNs, Viewport(1080, 1920))
+
+            // Scan horizontal rows across the center strip for green icon/caption ink (#15803D),
+            // ignoring subtle background paper dot texture.
+            val rowHasInk = BooleanArray(1920)
+            for (y in 200 until 1700) {
+                for (x in 140 until 940) {
+                    val px = bmp.getPixel(x, y)
+                    val g = android.graphics.Color.green(px)
+                    val r = android.graphics.Color.red(px)
+                    val b = android.graphics.Color.blue(px)
+                    if (g - r > 20 && g - b > 10) {
+                        rowHasInk[y] = true
+                        break
+                    }
+                }
+            }
+            bmp.recycle()
+
+            // Find the icon ink block (ends below y=700) followed by a contiguous blank whitespace
+            // band (zero ink rows), followed by the caption ink block.
+            var y = 200
+            while (y < 1700 && !rowHasInk[y]) y++
+            while (y < 1700 && rowHasInk[y]) y++
+            val iconInkEndRow = y
+            var gapRows = 0
+            while (y < 1700 && !rowHasInk[y]) {
+                gapRows++
+                y++
+            }
+            assertTrue("Expected caption ink below gap at scale:$scale (y=$y)", y < 1700 && rowHasInk[y])
+            assertTrue("Expected icon ink to end below center at scale:$scale (end=$iconInkEndRow)", iconInkEndRow > 700)
+            return gapRows
+        }
+
+        val gapSmall = measureBlankPixelGap(0.7f)
+        val gapMedium = measureBlankPixelGap(1.4f)
+        val gapLarge = measureBlankPixelGap(2.2f)
+
+        assertTrue("Expected strictly positive blank gap at 0.7x, was $gapSmall", gapSmall >= 18)
+        assertTrue("Expected dynamic gap to scale from 0.7x ($gapSmall) to 1.4x ($gapMedium)", gapMedium > gapSmall + 10)
+        assertTrue("Expected dynamic gap to scale from 1.4x ($gapMedium) to 2.2x ($gapLarge)", gapLarge > gapMedium + 12)
+    }
 }

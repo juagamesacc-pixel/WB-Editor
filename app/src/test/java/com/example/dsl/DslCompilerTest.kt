@@ -452,6 +452,106 @@ class DslCompilerTest {
         assertEquals(0.4f, parsedMinMax.spec.durationSec?.min ?: 0f, 0.001f)
         assertEquals(2.2f, parsedMinMax.spec.durationSec?.max ?: 0f, 0.001f)
     }
+
+    @Test
+    fun `dynamic icon-caption padding and external text clearance scale strictly with icon size`() {
+        val smallGap = IconLayoutMetrics.svgCaptionGap(140f, 6f)
+        val medGap = IconLayoutMetrics.svgCaptionGap(260f, 10f)
+        val largeGap = IconLayoutMetrics.svgCaptionGap(420f, 14f)
+        val hugeGap = IconLayoutMetrics.svgCaptionGap(600f, 18f)
+        assertTrue("Expected monotonic SVG caption gap: $smallGap < $medGap < $largeGap < $hugeGap",
+            smallGap < medGap && medGap < largeGap && largeGap < hugeGap)
+
+        val smallExt = IconLayoutMetrics.externalTextPadding(140f, 6f)
+        val largeExt = IconLayoutMetrics.externalTextPadding(420f, 14f)
+        assertTrue("Expected larger external text padding for larger icon: $smallExt < $largeExt", largeExt > smallExt * 2f)
+
+        val imgSmall = IconLayoutMetrics.imageCaptionGap(150f)
+        val imgLarge = IconLayoutMetrics.imageCaptionGap(450f)
+        assertTrue("Expected monotonic image caption gap: $imgSmall < $imgLarge", imgLarge > imgSmall * 2f)
+    }
+
+    @Test
+    fun `colliding standalone texts and callouts are automatically separated from icons and captions while keeping shape cards intact`() {
+        val script = """
+            @canvas 1920x1080
+            @fps 30
+            @scene network | bg:#0F172A
+              draw shape:card at (960, 540) size:(1720, 760) color:#FFFFFF in 0.4s
+              text "Step 1: Connect to a Network" at (960, 230) size:44 color:#1E293B in 0.6s
+              #id:phone draw icon:smartphone "Your Device" at (360, 480) scale:1.0 color:#3B5BDB in 0.8s
+              #id:globe draw icon:globe "Internet" at (960, 480) scale:1.5 color:#15803D in 0.8s
+              #id:srv draw icon:server "Web Server" at (1560, 480) scale:1.0 color:#7C3AED in 0.8s
+              text "Wi-Fi or Mobile Data" at (360, 680) size:28 color:#1E293B in 0.6s
+              text "Global Network" at (960, 680) size:28 color:#1E293B in 0.6s
+              text "Stores Website Data" at (1560, 680) size:28 color:#1E293B in 0.6s
+              callout "Your gateway to the internet" to hero color:#3B5BDB in 0.6s
+        """.trimIndent()
+
+        val timeline = DslCompiler.compile(script)
+        val card = timeline.ops.first { (it.payload as? OpPayload.DrawSvg)?.asset is AssetRef.Shape }
+        val title = timeline.ops.first { (it.payload as? OpPayload.Text)?.content == "Step 1: Connect to a Network" }
+        val globe = timeline.ops.first { it.opId == "globe" }
+        val phone = timeline.ops.first { it.opId == "phone" }
+        val srv = timeline.ops.first { it.opId == "srv" }
+        val subPhone = timeline.ops.first { (it.payload as? OpPayload.Text)?.content == "Wi-Fi or Mobile Data" }
+        val subGlobe = timeline.ops.first { (it.payload as? OpPayload.Text)?.content == "Global Network" }
+        val subSrv = timeline.ops.first { (it.payload as? OpPayload.Text)?.content == "Stores Website Data" }
+        val calloutOp = timeline.ops.first { it.payload is OpPayload.Callout }
+        val callout = calloutOp.payload as OpPayload.Callout
+
+        // Title inside the backdrop shape:card must stay inside card horizontally and vertically
+        assertTrue(title.bounds.cx in (card.bounds.cx - 400f)..(card.bounds.cx + 400f))
+        assertTrue(title.bounds.cy < phone.bounds.cy - phone.bounds.height * 0.5f)
+
+        // Each subtitle must sit strictly below its icon + caption (not overlapping icon or wedged above caption!)
+        assertTrue(
+            "Phone subtitle cy (${subPhone.bounds.cy}) should be pushed below phone+caption bottom",
+            subPhone.bounds.cy > phone.bounds.cy + phone.bounds.height * 0.5f + 70f
+        )
+        assertTrue(
+            "Globe subtitle cy (${subGlobe.bounds.cy}) should be pushed strictly below larger globe+caption",
+            subGlobe.bounds.cy > subPhone.bounds.cy + 40f
+        )
+        assertTrue(
+            "Server subtitle cy (${subSrv.bounds.cy}) should be pushed below server+caption bottom",
+            subSrv.bounds.cy > srv.bounds.cy + srv.bounds.height * 0.5f + 70f
+        )
+
+        // Callout pill must NOT overlap the green globe body
+        val globeTop = globe.bounds.cy - globe.bounds.height * 0.5f
+        val globeBottom = globe.bounds.cy + globe.bounds.height * 0.5f
+        val globeLeft = globe.bounds.cx - globe.bounds.width * 0.5f
+        val globeRight = globe.bounds.cx + globe.bounds.width * 0.5f
+        val pillOverlapsGlobe =
+            (callout.fromX + 200f) > globeLeft &&
+                (callout.fromX - 200f) < globeRight &&
+                (callout.fromY + 29f) > globeTop &&
+                (callout.fromY - 29f) < globeBottom
+        assertTrue("Callout pill (${callout.fromX}, ${callout.fromY}) must not overlap globe", !pillOverlapsGlobe)
+    }
+
+    @Test
+    fun `text clearance distance from icon scales measurably with icon scale`() {
+        fun resolvedGapForScale(scale: Float): Float {
+            val script = """
+                @canvas 1920x1080
+                @scene s1
+                  draw icon:globe at (960, 480) scale:$scale in 0.8s
+                  text "Note" at (960, 480) size:32 in 0.6s
+            """.trimIndent()
+            val tl = DslCompiler.compile(script)
+            val icon = tl.ops.first { it.payload is OpPayload.DrawSvg }
+            val text = tl.ops.first { it.payload is OpPayload.Text }
+            val iconHalf = minOf(icon.bounds.width, icon.bounds.height) * 0.5f
+            return kotlin.math.abs(text.bounds.cy - icon.bounds.cy) - iconHalf
+        }
+
+        val smallClearance = resolvedGapForScale(0.7f)
+        val largeClearance = resolvedGapForScale(1.8f)
+        assertTrue("Expected positive clearance at 0.7x ($smallClearance)", smallClearance > 35f)
+        assertTrue("Expected larger clearance at 1.8x ($largeClearance) than 0.7x ($smallClearance)", largeClearance > smallClearance + 25f)
+    }
 }
 
 

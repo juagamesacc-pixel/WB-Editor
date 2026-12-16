@@ -23,6 +23,7 @@ import com.example.dsl.ChartKind
 import com.example.dsl.CompiledTimeline
 import com.example.dsl.CursorStyle
 import com.example.dsl.EasingType
+import com.example.dsl.IconLayoutMetrics
 import com.example.dsl.OpPayload
 import com.example.dsl.SceneIR
 import com.example.dsl.SvgFillMode
@@ -771,10 +772,7 @@ class DeterministicFrameRenderer(
 
             val targetLen = baked.totalLength * strokeProg
             val minLogicalStroke = (1.6f / effectiveScale.coerceAtLeast(0.2f))
-            val scaleDampener = if (payload.scale > 1.25f) {
-                (1.25f / payload.scale) * kotlin.math.sqrt((payload.scale / 1.25f).toDouble()).toFloat()
-            } else 1f
-            var maxAppliedLogicalStroke = payload.strokeWidth
+            val scaleDampener = IconLayoutMetrics.scaleDampener(payload.scale)
 
             canvas.save()
             canvas.scale(normToLogical, normToLogical)
@@ -828,7 +826,6 @@ class DeterministicFrameRenderer(
                             scaledContourNorm,
                             minLogicalStroke / normToLogical
                         )
-                        maxAppliedLogicalStroke = maxOf(maxAppliedLogicalStroke, sw * normToLogical)
                         scratch.strokePaint.strokeWidth = sw
 
                         if (complete) {
@@ -865,20 +862,28 @@ class DeterministicFrameRenderer(
         // Optional icon caption label — placed cleanly below true visual bottom + rounded stroke cap overhang
         if (!payload.label.isNullOrBlank() && progress > 0.45f) {
             val labelAlpha = (((progress - 0.45f) / 0.35f).coerceIn(0f, 1f) * eraseAlpha * 255).roundToInt()
-            val scaleDampener = if (payload.scale > 1.25f) {
-                (1.25f / payload.scale) * kotlin.math.sqrt((payload.scale / 1.25f).toDouble()).toFloat()
-            } else 1f
-            val maxContourStroke = baked.contours.maxOfOrNull { it.strokeWidthNormalized * scaleDampener * normToLogical } ?: 0f
-            val effectiveStroke = maxOf(payload.strokeWidth, maxContourStroke)
+            val minLogicalStroke = (1.6f / effectiveScale.coerceAtLeast(0.2f))
+            val scaleDampener = IconLayoutMetrics.scaleDampener(payload.scale)
+            val maxContourStroke = if (baked.kind == SvgDrawKind.RASTER_WIPE) {
+                0f
+            } else {
+                baked.contours.maxOfOrNull { it.strokeWidthNormalized * scaleDampener * normToLogical } ?: 0f
+            }
+            val effectiveStroke = if (baked.kind == SvgDrawKind.RASTER_WIPE) {
+                0f
+            } else {
+                maxOf(payload.strokeWidth, maxContourStroke, minLogicalStroke)
+            }
             val actualMaxY = maxOf(drawSize * 0.5f, baked.contentMaxY * normToLogical)
-            val iconVisualBottom = actualMaxY + effectiveStroke * 0.62f
-            val textSize = (drawSize * 0.135f).coerceIn(24f, 72f)
+            val iconVisualBottom = actualMaxY + IconLayoutMetrics.svgStrokePad(effectiveStroke)
+            val textSize = IconLayoutMetrics.svgLabelTextSize(drawSize)
             scratch.labelPaint.color = payload.colorArgb
             scratch.labelPaint.alpha = labelAlpha
             scratch.labelPaint.textSize = textSize
             val fm = scratch.labelPaint.fontMetrics
-            val captionGap = maxOf(drawSize * 0.12f, textSize * 0.72f, effectiveStroke * 0.85f, 22f)
-            val baselineY = iconVisualBottom + captionGap - fm.ascent
+            val topAscent = -minOf(fm.ascent, fm.top)
+            val captionGap = IconLayoutMetrics.svgCaptionGap(drawSize, effectiveStroke)
+            val baselineY = iconVisualBottom + captionGap + topAscent
             canvas.drawText(payload.label, 0f, baselineY, scratch.labelPaint)
         }
 
@@ -952,13 +957,14 @@ class DeterministicFrameRenderer(
         if (!payload.label.isNullOrBlank() && progress > 0.45f) {
             val labelAlpha = (((progress - 0.45f) / 0.35f).coerceIn(0f, 1f) * alphaInt).roundToInt()
             val minDim = min(b.width, b.height)
-            val textSize = (minDim * 0.10f).coerceIn(22f, 56f)
+            val textSize = IconLayoutMetrics.imageLabelTextSize(minDim)
             scratch.labelPaint.color = 0xFF1E293B.toInt()
             scratch.labelPaint.alpha = labelAlpha
             scratch.labelPaint.textSize = textSize
             val fm = scratch.labelPaint.fontMetrics
-            val captionGap = maxOf(minDim * 0.06f, textSize * 0.5f, 14f)
-            val baselineY = halfH + 2f + captionGap - fm.ascent
+            val topAscent = -minOf(fm.ascent, fm.top)
+            val captionGap = IconLayoutMetrics.imageCaptionGap(minDim)
+            val baselineY = halfH + 3f + captionGap + topAscent
             canvas.drawText(payload.label, 0f, baselineY, scratch.labelPaint)
         }
 

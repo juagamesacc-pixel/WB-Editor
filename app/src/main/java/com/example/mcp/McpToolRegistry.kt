@@ -238,8 +238,33 @@ class McpToolRegistry(private val backend: McpBackend) {
         )
 
     suspend fun handleJsonRpc(rawBody: String): String? {
-        val req = McpJson.parseObject(rawBody)
-            ?: return jsonRpcError(null, -32700, "Parse error: expected JSON object")
+        val parsed = runCatching { McpJson.parse(rawBody) }.getOrNull()
+            ?: return jsonRpcError(null, -32700, "Parse error: invalid JSON")
+        return when (parsed) {
+            is Map<*, *> -> {
+                @Suppress("UNCHECKED_CAST")
+                handleSingleJsonRpc(parsed as Map<String, Any?>)
+            }
+            is List<*> -> {
+                if (parsed.isEmpty()) {
+                    return jsonRpcError(null, -32600, "Invalid Request: empty batch")
+                }
+                val responses = ArrayList<String>(parsed.size)
+                for (item in parsed) {
+                    if (item is Map<*, *>) {
+                        @Suppress("UNCHECKED_CAST")
+                        handleSingleJsonRpc(item as Map<String, Any?>)?.let { responses.add(it) }
+                    } else {
+                        responses.add(jsonRpcError(null, -32600, "Invalid Request: expected JSON object"))
+                    }
+                }
+                if (responses.isEmpty()) null else "[${responses.joinToString(",")}]"
+            }
+            else -> jsonRpcError(null, -32700, "Parse error: expected JSON object or array")
+        }
+    }
+
+    private suspend fun handleSingleJsonRpc(req: Map<String, Any?>): String? {
         val id = req["id"]
         val method = req.str("method")
             ?: return jsonRpcError(id, -32600, "Invalid Request: missing 'method'")
@@ -251,19 +276,29 @@ class McpToolRegistry(private val backend: McpBackend) {
 
         return try {
             val result: Any = when (method) {
-                "initialize" -> McpJson.obj(
-                    "protocolVersion" to "2024-11-05",
-                    "capabilities" to McpJson.obj(
-                        "tools" to McpJson.obj("listChanged" to false),
-                        "resources" to McpJson.obj("listChanged" to false)
-                    ),
-                    "serverInfo" to McpJson.obj(
-                        "name" to "ScribeForge MCP",
-                        "version" to "1.0.0"
-                    ),
-                    "instructions" to "ScribeForge creates animated whiteboard & infographic videos from .sf scripts. Follow this workflow: 1) Call get_dsl_spec and list_icons (or list_templates) to inspect valid .sf syntax and icon names. 2) Write/edit the script with create_project, set_script, add_scene, add_element, or patch_script_lines. 3) Check overlaps/overlapCount (via get_overlaps, validate_script, or project responses) and inspect each entry's culpritSegments (exact snippet, columns, and reason); resolve overlaps by adjusting at (x, y), scale:, size:, or using erase. 4) Visually inspect key timestamps with render_screenshot or render_storyboard (showOpBounds:true) to verify spacing and caption clearance. 5) Call export_project_video + get_export_status when finished."
-                )
+                "initialize" -> {
+                    val requestedVersion = params.str("protocolVersion")?.trim()
+                    val negotiatedVersion = when {
+                        requestedVersion in SUPPORTED_PROTOCOL_VERSIONS -> requestedVersion!!
+                        requestedVersion != null && (requestedVersion.startsWith("2025-") || requestedVersion.startsWith("2026-")) -> requestedVersion
+                        else -> "2024-11-05"
+                    }
+                    McpJson.obj(
+                        "protocolVersion" to negotiatedVersion,
+                        "capabilities" to McpJson.obj(
+                            "tools" to McpJson.obj("listChanged" to false),
+                            "resources" to McpJson.obj("listChanged" to false),
+                            "prompts" to McpJson.obj("listChanged" to false)
+                        ),
+                        "serverInfo" to McpJson.obj(
+                            "name" to "ScribeForge MCP",
+                            "version" to "1.0.0"
+                        ),
+                        "instructions" to "ScribeForge creates animated whiteboard & infographic videos from .sf scripts. Follow this workflow: 1) Call get_dsl_spec and list_icons (or list_templates) to inspect valid .sf syntax and icon names. 2) Write/edit the script with create_project, set_script, add_scene, add_element, or patch_script_lines. 3) Check overlaps/overlapCount (via get_overlaps, validate_script, or project responses) and inspect each entry's culpritSegments (exact snippet, columns, and reason); resolve overlaps by adjusting at (x, y), scale:, size:, or using erase. 4) Visually inspect key timestamps with render_screenshot or render_storyboard (showOpBounds:true) to verify spacing and caption clearance. 5) Call export_project_video + get_export_status when finished."
+                    )
+                }
                 "ping" -> emptyMap<String, Any?>()
+                "logging/setLevel" -> emptyMap<String, Any?>()
                 "tools/list" -> McpJson.obj("tools" to toolDefinitions())
                 "tools/call" -> {
                     val name = params.str("name")
@@ -274,6 +309,8 @@ class McpToolRegistry(private val backend: McpBackend) {
                     }
                     dispatchTool(name, args)
                 }
+                "prompts/list" -> McpJson.obj("prompts" to emptyList<Any>())
+                "resources/templates/list" -> McpJson.obj("resourceTemplates" to emptyList<Any>())
                 "resources/list" -> McpJson.obj(
                     "resources" to listOf(
                         resourceDesc("scribeforge://dsl-spec", "ScribeForge DSL Spec", "Compact .sf syntax, headers, SFX, transitions, and chart types", "text/markdown"),
@@ -1158,7 +1195,7 @@ class McpToolRegistry(private val backend: McpBackend) {
         toolDef("render_storyboard", "Render a multi-frame storyboard sequence across the timeline (or at explicit timestampsSec) to inspect the entire explainer video in one call.", mapOf(
             "projectId" to prop("string", "Project ID"),
             "frameCount" to prop("integer", "Number of keyframes to sample across the video (1..8)"),
-            "timestampsSec" to prop("array", "Optional explicit list of timestamps in seconds (max 8)"),
+            "timestampsSec" to prop("array", "Optional explicit list of timestamps in seconds (max 8)", itemType = "number"),
             "width" to prop("integer", "Frame width px (default 640)"),
             "showOpBounds" to prop("boolean", "Overlay #opId bounding boxes"),
             "format" to prop("string", "jpeg (default) or png")
@@ -1188,11 +1225,20 @@ class McpToolRegistry(private val backend: McpBackend) {
         )
     )
 
-    private fun prop(type: String, description: String): Map<String, Any?> {
+    private fun prop(type: String, description: String, itemType: String = "string"): Map<String, Any?> {
         val m = LinkedHashMap<String, Any?>()
         m["type"] = type
         m["description"] = description
-        if (type == "array") m["items"] = McpJson.obj("type" to "string")
+        if (type == "array") m["items"] = McpJson.obj("type" to itemType)
         return m
+    }
+
+    companion object {
+        private val SUPPORTED_PROTOCOL_VERSIONS = setOf(
+            "2025-11-25",
+            "2025-06-18",
+            "2025-03-26",
+            "2024-11-05"
+        )
     }
 }

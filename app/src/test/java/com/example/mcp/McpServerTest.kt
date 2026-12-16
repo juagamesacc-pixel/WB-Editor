@@ -842,6 +842,102 @@ class McpServerTest {
         }
     }
 
+    @Test
+    fun `McpHttpServer and McpToolRegistry support ChatGPT Streamable HTTP 2025 handshake and GET 405`() = runBlocking {
+        val server = McpHttpServer(createTestRegistry())
+        val port = server.start(
+            McpTunnelConfig(
+                port = 0,
+                allowLanAccess = false,
+                authMode = TunnelAuthMode.NO_AUTH,
+                enableCloudflareTunnel = false
+            )
+        )
+        try {
+            // 1. POST /mcp/ (with trailing slash) negotiates 2025-06-18 and returns Mcp-Session-Id + Mcp-Protocol-Version
+            val initBody = """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ChatGPT","version":"1.0"}}}"""
+            val initReq = buildString {
+                append("POST /mcp/ HTTP/1.1\r\n")
+                append("Host: example-tunnel.trycloudflare.com\r\n")
+                append("Accept: application/json, text/event-stream\r\n")
+                append("Content-Type: application/json\r\n")
+                append("Content-Length: ${initBody.toByteArray(StandardCharsets.UTF_8).size}\r\n\r\n")
+                append(initBody)
+            }
+            val initResp = sendRawHttp(port, initReq)
+            assertTrue("Expected 200 OK, got:\n$initResp", initResp.startsWith("HTTP/1.1 200 OK"))
+            assertTrue("Expected Mcp-Session-Id header", initResp.contains("Mcp-Session-Id:", ignoreCase = true))
+            assertTrue("Expected Mcp-Protocol-Version: 2025-06-18", initResp.contains("Mcp-Protocol-Version: 2025-06-18", ignoreCase = true))
+            assertTrue("Expected negotiated protocolVersion in JSON body", initResp.contains("\"protocolVersion\":\"2025-06-18\""))
+
+            // 2. Notification returns 202 Accepted with Content-Length: 0
+            val notifBody = """{"jsonrpc":"2.0","method":"notifications/initialized"}"""
+            val notifReq = buildString {
+                append("POST /mcp HTTP/1.1\r\n")
+                append("Host: example-tunnel.trycloudflare.com\r\n")
+                append("Mcp-Session-Id: sess-123\r\n")
+                append("Mcp-Protocol-Version: 2025-06-18\r\n")
+                append("Content-Type: application/json\r\n")
+                append("Content-Length: ${notifBody.toByteArray(StandardCharsets.UTF_8).size}\r\n\r\n")
+                append(notifBody)
+            }
+            val notifResp = sendRawHttp(port, notifReq)
+            assertTrue("Expected 202 Accepted, got:\n$notifResp", notifResp.startsWith("HTTP/1.1 202 Accepted"))
+            assertTrue(notifResp.contains("Content-Length: 0"))
+
+            // 3. GET /mcp with Accept: text/event-stream MUST return 405 Method Not Allowed (never legacy event: endpoint)
+            val getMcpResp = sendRawHttp(
+                port,
+                "GET /mcp HTTP/1.1\r\nHost: example-tunnel.trycloudflare.com\r\nAccept: text/event-stream\r\nMcp-Session-Id: sess-123\r\n\r\n"
+            )
+            assertTrue("Expected 405 Method Not Allowed on GET /mcp, got:\n$getMcpResp", getMcpResp.startsWith("HTTP/1.1 405"))
+            assertTrue(getMcpResp.contains("Allow: POST, DELETE, HEAD, OPTIONS"))
+            assertFalse(getMcpResp.contains("event: endpoint"))
+
+            // 4. HEAD /mcp and HEAD /health return 200 OK
+            val headMcp = sendRawHttp(port, "HEAD /mcp HTTP/1.1\r\nHost: example-tunnel.trycloudflare.com\r\n\r\n")
+            assertTrue("Expected 200 OK on HEAD /mcp, got:\n$headMcp", headMcp.startsWith("HTTP/1.1 200 OK"))
+
+            // 5. Expect: 100-continue returns 100 Continue followed by 200 OK
+            val toolsReqBody = """{"jsonrpc":"2.0","id":2,"method":"prompts/list"}"""
+            val expectResp = sendRawHttp(
+                port,
+                "POST /mcp HTTP/1.1\r\nHost: example-tunnel.trycloudflare.com\r\nExpect: 100-continue\r\nContent-Type: application/json\r\nContent-Length: ${toolsReqBody.toByteArray(StandardCharsets.UTF_8).size}\r\n\r\n$toolsReqBody"
+            )
+            assertTrue("Expected 100 Continue, got:\n$expectResp", expectResp.contains("HTTP/1.1 100 Continue"))
+            assertTrue("Expected 200 OK after 100 Continue, got:\n$expectResp", expectResp.contains("HTTP/1.1 200 OK"))
+            assertTrue("Expected prompts array, got:\n$expectResp", expectResp.contains("\"prompts\":[]"))
+
+            // 6. Batch JSON-RPC request returns JSON array of responses
+            val registry = createTestRegistry()
+            val batchRaw = """[{"jsonrpc":"2.0","id":10,"method":"prompts/list"},{"jsonrpc":"2.0","id":11,"method":"resources/templates/list"}]"""
+            val batchRes = registry.handleJsonRpc(batchRaw)
+            assertNotNull(batchRes)
+            assertTrue(batchRes!!.startsWith("[") && batchRes.endsWith("]"))
+            assertTrue(batchRes.contains("\"prompts\":[]"))
+            assertTrue(batchRes.contains("\"resourceTemplates\":[]"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `TunnelRegistrationTracker requires both quick tunnel URL and Registered tunnel connection`() {
+        val trackerA = CloudflareTunnelManager.TunnelRegistrationTracker()
+        assertFalse(trackerA.isReady)
+        trackerA.onUrlFound("https://example-test-tunnel.trycloudflare.com")
+        assertFalse("URL alone must not mark tunnel ready before Registered tunnel connection", trackerA.isReady)
+        trackerA.onRegisteredConnection()
+        assertTrue(trackerA.isReady)
+        assertEquals("https://example-test-tunnel.trycloudflare.com", trackerA.publicUrl)
+
+        val trackerB = CloudflareTunnelManager.TunnelRegistrationTracker()
+        trackerB.onRegisteredConnection()
+        assertFalse(trackerB.isReady)
+        trackerB.onUrlFound("https://reverse-order.trycloudflare.com")
+        assertTrue(trackerB.isReady)
+    }
+
     private fun sendRawHttp(port: Int, rawRequest: String): String {
         Socket("127.0.0.1", port).use { socket ->
             socket.soTimeout = 5_000

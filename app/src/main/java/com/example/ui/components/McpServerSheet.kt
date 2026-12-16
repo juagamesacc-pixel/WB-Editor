@@ -315,7 +315,7 @@ fun McpServerSheet(
                         ) {
                             CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                             Text(
-                                text = "Establishing HTTP/2 TryCloudflare tunnel...",
+                                text = state.tunnelStatusNote ?: "Establishing TryCloudflare tunnel (waiting for edge registration)...",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.primary
                             )
@@ -697,7 +697,7 @@ fun McpServerSheet(
                         Text("Android Mobile Network Tuning", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
                     }
                     Text(
-                        text = "• Protocol: Multi-profile HTTP/2 & Auto fallback ladder (avoids carrier UDP blocks & flag mismatches)\n" +
+                        text = "• Protocol: Multi-profile Auto (QUIC/HTTP/2) + IPv4 fallback ladder with edge registration verification\n" +
                             "• Trust: System & APEX CA trust store exported to sandbox\n" +
                             "• DNS: Active Android resolvers via resolv.conf + CF_ANDROID_DNS (1.1.1.1 / 8.8.8.8 fallback)",
                         style = MaterialTheme.typography.bodySmall,

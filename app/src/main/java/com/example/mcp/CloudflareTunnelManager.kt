@@ -142,6 +142,24 @@ class CloudflareTunnelManager(private val context: Context) {
         val forceGoNetDns: Boolean?
     )
 
+    internal class TunnelRegistrationTracker {
+        var publicUrl: String? = null
+            private set
+        var registered: Boolean = false
+            private set
+
+        val isReady: Boolean
+            get() = publicUrl != null && registered
+
+        fun onUrlFound(url: String) {
+            publicUrl = url
+        }
+
+        fun onRegisteredConnection() {
+            registered = true
+        }
+    }
+
     fun startQuickTunnel(
         localPort: Int,
         edgeIpVersion: EdgeIpVersion,
@@ -169,6 +187,7 @@ class CloudflareTunnelManager(private val context: Context) {
                             cloudflaredBinaryAvailable = false,
                             cloudflaredBinaryPath = binary.absolutePath,
                             tunnelPublicUrl = null,
+                            tunnelStatusNote = null,
                             tunnelPhase = TunnelPhase.ERROR,
                             errorMessage = msg
                         )
@@ -183,6 +202,7 @@ class CloudflareTunnelManager(private val context: Context) {
                 cloudflaredBinaryAvailable = binary.exists() && binary.isFile && binary.length() > 0L,
                 cloudflaredBinaryPath = binary.absolutePath,
                 tunnelPublicUrl = null,
+                tunnelStatusNote = null,
                 errorMessage = null
             )
         }
@@ -194,12 +214,18 @@ class CloudflareTunnelManager(private val context: Context) {
             val msg = "cloudflared arm64 binary not bundled in this build (expected libcloudflared.so in lib/arm64-v8a/). Use LAN URL or CI release APK."
             McpStateBus.appendLog(msg)
             McpStateBus.update {
-                it.copy(tunnelPhase = TunnelPhase.ERROR, errorMessage = msg)
+                it.copy(tunnelPhase = TunnelPhase.ERROR, tunnelStatusNote = null, errorMessage = msg)
             }
             return
         }
 
-        McpStateBus.update { it.copy(tunnelPhase = TunnelPhase.STARTING, errorMessage = null) }
+        McpStateBus.update {
+            it.copy(
+                tunnelPhase = TunnelPhase.STARTING,
+                tunnelStatusNote = "Starting TryCloudflare client...",
+                errorMessage = null
+            )
+        }
 
         monitorJob = scope.launch {
             try {
@@ -230,6 +256,13 @@ class CloudflareTunnelManager(private val context: Context) {
                     McpStateBus.appendLog(
                         "Attempt $attemptIndex/${profiles.size} [${profile.name}] (dns=$activeDns)"
                     )
+                    McpStateBus.update {
+                        it.copy(
+                            tunnelPhase = TunnelPhase.STARTING,
+                            tunnelPublicUrl = null,
+                            tunnelStatusNote = "Connecting (${profile.name})..."
+                        )
+                    }
 
                     val pb = ProcessBuilder(profile.args)
                     pb.directory(cfHome)
@@ -256,36 +289,71 @@ class CloudflareTunnelManager(private val context: Context) {
                     val proc = pb.start()
                     activeProcess = proc
 
-                    var reachedOnline = false
+                    val tracker = TunnelRegistrationTracker()
+                    val reachedOnline = java.util.concurrent.atomic.AtomicBoolean(false)
+                    val timedOut = java.util.concurrent.atomic.AtomicBoolean(false)
                     val recentLines = ArrayDeque<String>(24)
 
-                    BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
-                        while (isActive) {
-                            val line = reader.readLine() ?: break
-                            val trimmed = line.trim()
-                            if (trimmed.isNotEmpty()) {
-                                if (recentLines.size >= 24) recentLines.removeFirst()
-                                recentLines.addLast(trimmed)
-                            }
-                            McpStateBus.appendLog(line)
-                            val match = tryCloudflareRegex.find(line)
-                            if (match != null) {
-                                reachedOnline = true
-                                val url = match.value
-                                McpStateBus.update {
-                                    it.copy(
-                                        tunnelPhase = TunnelPhase.ONLINE,
-                                        tunnelPublicUrl = url,
-                                        errorMessage = null
-                                    )
+                    val watchdogJob = launch {
+                        delay(REGISTRATION_TIMEOUT_MS)
+                        if (!reachedOnline.get() && activeProcess === proc) {
+                            timedOut.set(true)
+                            McpStateBus.appendLog(
+                                "Attempt [${profile.name}] did not register an edge connection within ${REGISTRATION_TIMEOUT_MS / 1000}s; switching profile..."
+                            )
+                            runCatching { proc.destroyForcibly() }
+                        }
+                    }
+
+                    try {
+                        BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
+                            while (isActive) {
+                                val line = reader.readLine() ?: break
+                                val trimmed = line.trim()
+                                if (trimmed.isNotEmpty()) {
+                                    if (recentLines.size >= 24) recentLines.removeFirst()
+                                    recentLines.addLast(trimmed)
                                 }
-                            } else if (line.contains("Registered tunnel connection", ignoreCase = true)) {
-                                reachedOnline = true
-                                McpStateBus.update { st ->
-                                    if (st.tunnelPublicUrl != null) st.copy(tunnelPhase = TunnelPhase.ONLINE, errorMessage = null) else st
+                                McpStateBus.appendLog(line)
+
+                                val match = tryCloudflareRegex.find(line)
+                                if (match != null) {
+                                    tracker.onUrlFound(match.value)
+                                    if (!tracker.isReady) {
+                                        McpStateBus.appendLog(
+                                            "Quick tunnel URL assigned (${match.value}); awaiting Cloudflare edge registration..."
+                                        )
+                                        McpStateBus.update { st ->
+                                            if (st.tunnelPhase == TunnelPhase.STARTING) {
+                                                st.copy(tunnelStatusNote = "URL allocated; registering Cloudflare edge connection...")
+                                            } else st
+                                        }
+                                    }
+                                }
+                                if (line.contains("Registered tunnel connection", ignoreCase = true)) {
+                                    tracker.onRegisteredConnection()
+                                }
+
+                                if (tracker.isReady) {
+                                    val liveUrl = tracker.publicUrl
+                                    if (reachedOnline.compareAndSet(false, true)) {
+                                        watchdogJob.cancel()
+                                    }
+                                    if (liveUrl != null) {
+                                        McpStateBus.update {
+                                            it.copy(
+                                                tunnelPhase = TunnelPhase.ONLINE,
+                                                tunnelPublicUrl = liveUrl,
+                                                tunnelStatusNote = null,
+                                                errorMessage = null
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
+                    } finally {
+                        watchdogJob.cancel()
                     }
 
                     val exitCode = proc.waitFor()
@@ -296,17 +364,26 @@ class CloudflareTunnelManager(private val context: Context) {
                         return@launch
                     }
 
-                    lastFailureSummary = summarizeFailure(exitCode, recentLines.toList())
+                    lastFailureSummary = if (timedOut.get() && !reachedOnline.get()) {
+                        "Timed out waiting for Cloudflare edge registration on [${profile.name}]"
+                    } else {
+                        summarizeFailure(exitCode, recentLines.toList())
+                    }
 
-                    // If DNS explicitly refused [::1]:53, retrying with netdns=cgo won't fix a static Go binary unless it supports CGO;
-                    // still try remaining profiles once if it didn't even get online, unless it's clearly a stopped signal.
+                    val wasOnline = reachedOnline.get()
                     val hasMoreAttempts = attemptIndex < profiles.size
-                    if (hasMoreAttempts && !reachedOnline) {
+                    if (hasMoreAttempts && !wasOnline) {
                         delay(450L)
                         continue
-                    } else if (hasMoreAttempts && reachedOnline) {
+                    } else if (wasOnline) {
                         // Drop after being online: reconnect using primary profile after a short backoff
-                        McpStateBus.update { it.copy(tunnelPhase = TunnelPhase.STARTING, tunnelPublicUrl = null) }
+                        McpStateBus.update {
+                            it.copy(
+                                tunnelPhase = TunnelPhase.STARTING,
+                                tunnelPublicUrl = null,
+                                tunnelStatusNote = "Tunnel disconnected; reconnecting..."
+                            )
+                        }
                         delay(1_200L)
                         attemptIndex = 0
                         continue
@@ -319,6 +396,7 @@ class CloudflareTunnelManager(private val context: Context) {
                         st.copy(
                             tunnelPhase = TunnelPhase.ERROR,
                             tunnelPublicUrl = null,
+                            tunnelStatusNote = null,
                             errorMessage = lastFailureSummary ?: "Tunnel stopped unexpectedly"
                         )
                     } else st
@@ -331,6 +409,7 @@ class CloudflareTunnelManager(private val context: Context) {
                         it.copy(
                             tunnelPhase = TunnelPhase.ERROR,
                             tunnelPublicUrl = null,
+                            tunnelStatusNote = null,
                             errorMessage = err
                         )
                     }
@@ -347,7 +426,22 @@ class CloudflareTunnelManager(private val context: Context) {
         edgeIpVersion: EdgeIpVersion
     ): List<TunnelLaunchProfile> {
         val list = mutableListOf(
-            // Profile 1: HTTP/2 + user edge preference, NO --ha-connections (invalid for quick tunnels), default Go/CGO DNS
+            // Profile 1: Default auto protocol (QUIC when UDP works + internal HTTP/2 fallback)
+            TunnelLaunchProfile(
+                name = "auto-${edgeIpVersion.flagValue}",
+                args = listOf(
+                    binPath,
+                    "tunnel",
+                    "--no-autoupdate",
+                    "--protocol", "auto",
+                    "--edge-ip-version", edgeIpVersion.flagValue,
+                    "--retries", "3",
+                    "--loglevel", "info",
+                    "--url", targetUrl
+                ),
+                forceGoNetDns = null
+            ),
+            // Profile 2: Forced HTTP/2 over TCP with user edge preference (bypasses UDP/QUIC throttles)
             TunnelLaunchProfile(
                 name = "http2-${edgeIpVersion.flagValue}",
                 args = listOf(
@@ -356,48 +450,62 @@ class CloudflareTunnelManager(private val context: Context) {
                     "--no-autoupdate",
                     "--protocol", "http2",
                     "--edge-ip-version", edgeIpVersion.flagValue,
-                    "--retries", "5",
+                    "--retries", "3",
                     "--loglevel", "info",
-                    "--url", targetUrl
-                ),
-                forceGoNetDns = null
-            ),
-            // Profile 2: HTTP/2 + auto dual-stack IPv4/IPv6 + netdns=go (handles IPv6-only carriers and minimal flag sets)
-            TunnelLaunchProfile(
-                name = "http2-auto-netdns-go",
-                args = listOf(
-                    binPath,
-                    "tunnel",
-                    "--no-autoupdate",
-                    "--protocol", "http2",
-                    "--edge-ip-version", "auto",
-                    "--url", targetUrl
-                ),
-                forceGoNetDns = true
-            ),
-            // Profile 3: Auto protocol (QUIC/HTTP2 fallback) + no optional flags (compatible with custom/older Android forks)
-            TunnelLaunchProfile(
-                name = "minimal-auto",
-                args = listOf(
-                    binPath,
-                    "tunnel",
-                    "--no-autoupdate",
-                    "--url", targetUrl
-                ),
-                forceGoNetDns = null
-            ),
-            // Profile 4: Bare minimum quick tunnel command
-            TunnelLaunchProfile(
-                name = "bare-quick-tunnel",
-                args = listOf(
-                    binPath,
-                    "tunnel",
                     "--url", targetUrl
                 ),
                 forceGoNetDns = null
             )
         )
-        // If user already chose AUTO, avoid duplicate edge-ip flag wait in profile 2 by keeping distinct protocol/netdns coverage
+
+        // Profiles 3 & 4: IPv4-pinned fallbacks when Auto (IPv4+IPv6) or IPv6 stalls on roaming/CG-NAT carriers
+        if (edgeIpVersion != EdgeIpVersion.IPV4) {
+            list += TunnelLaunchProfile(
+                name = "auto-ipv4-netdns-go",
+                args = listOf(
+                    binPath,
+                    "tunnel",
+                    "--no-autoupdate",
+                    "--protocol", "auto",
+                    "--edge-ip-version", "4",
+                    "--url", targetUrl
+                ),
+                forceGoNetDns = true
+            )
+        }
+        list += TunnelLaunchProfile(
+            name = "http2-ipv4-netdns-go",
+            args = listOf(
+                binPath,
+                "tunnel",
+                "--no-autoupdate",
+                "--protocol", "http2",
+                "--edge-ip-version", "4",
+                "--url", targetUrl
+            ),
+            forceGoNetDns = true
+        )
+
+        // Profile 5 & 6: Minimal flags for compatibility with older/custom cloudflared forks
+        list += TunnelLaunchProfile(
+            name = "minimal-auto",
+            args = listOf(
+                binPath,
+                "tunnel",
+                "--no-autoupdate",
+                "--url", targetUrl
+            ),
+            forceGoNetDns = null
+        )
+        list += TunnelLaunchProfile(
+            name = "bare-quick-tunnel",
+            args = listOf(
+                binPath,
+                "tunnel",
+                "--url", targetUrl
+            ),
+            forceGoNetDns = null
+        )
         return list
     }
 
@@ -424,7 +532,7 @@ class CloudflareTunnelManager(private val context: Context) {
 
     fun stopTunnel() {
         McpStateBus.update {
-            it.copy(tunnelPhase = TunnelPhase.STOPPED, tunnelPublicUrl = null)
+            it.copy(tunnelPhase = TunnelPhase.STOPPED, tunnelPublicUrl = null, tunnelStatusNote = null)
         }
         monitorJob?.cancel()
         monitorJob = null
@@ -443,6 +551,10 @@ class CloudflareTunnelManager(private val context: Context) {
     fun shutdown() {
         stopTunnel()
         scope.cancel()
+    }
+
+    companion object {
+        private const val REGISTRATION_TIMEOUT_MS = 18_000L
     }
 
     private fun discoverActiveDnsServers(): String {

@@ -137,7 +137,7 @@ class McpTunnelForegroundService : Service() {
                         st.tunnelPhase == TunnelPhase.ONLINE && st.tunnelPublicUrl != null ->
                             "Tunnel live: ${st.tunnelPublicUrl}/mcp"
                         st.tunnelPhase == TunnelPhase.STARTING ->
-                            "Connecting TryCloudflare (HTTP/2)…"
+                            st.tunnelStatusNote ?: "Connecting TryCloudflare…"
                         st.tunnelPhase == TunnelPhase.ERROR && st.allowLanAccess && st.lanEndpointUrl != null ->
                             "Tunnel offline · LAN: ${st.lanEndpointUrl}/mcp"
                         st.tunnelPhase == TunnelPhase.ERROR ->
@@ -266,7 +266,8 @@ class McpTunnelForegroundService : Service() {
             it.copy(
                 serverRunning = false,
                 tunnelPhase = TunnelPhase.STOPPED,
-                tunnelPublicUrl = null
+                tunnelPublicUrl = null,
+                tunnelStatusNote = null
             )
         }
     }

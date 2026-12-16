@@ -56,6 +56,7 @@ data class McpRuntimeState(
     val haConnections: Int = 1,
     val requestCount: Long = 0L,
     val lastToolCall: String? = null,
+    val tunnelStatusNote: String? = null,
     val errorMessage: String? = null,
     val logs: List<String> = emptyList()
 ) {

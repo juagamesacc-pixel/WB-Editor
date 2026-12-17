@@ -122,6 +122,18 @@ object DslLexer {
                         val lex = source.substring(start, pos)
                         tokens.add(Token(TokenKind.COLOR, lex, lineNum, colStart, pos - lineStartOffset + 1, start, pos))
                         continue
+                    } else if (pos + 1 < rawEnd && (source[pos + 1].isLetter() || source[pos + 1] == '_') &&
+                        tokens.lastOrNull()?.let { prev ->
+                            prev.kind == TokenKind.IDENT && prev.lexeme.lowercase() in setOf("animate", "to", "connect", "erase")
+                        } == true
+                    ) {
+                        pos++ // skip '#'
+                        val start = pos
+                        val colStart = pos - lineStartOffset + 1
+                        while (pos < rawEnd && isIdentChar(source[pos])) pos++
+                        val lex = source.substring(start, pos)
+                        tokens.add(Token(TokenKind.IDENT, lex, lineNum, colStart, pos - lineStartOffset + 1, start, pos))
+                        continue
                     } else {
                         // Comment to end of line
                         break

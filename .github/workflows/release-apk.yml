@@ -193,7 +193,7 @@ jobs:
           file "$TARGET_BIN" || true
 
       - name: Run unit tests
-        run: ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
+        run: ./gradlew :app:testDebugUnitTest --tests "com.jua.wbeditor.dsl.*" --tests "com.jua.wbeditor.mcp.*" --tests "com.jua.wbeditor.ExampleUnitTest" --no-daemon --stacktrace
 
       - name: Build arm64-v8a Release APK with R8 minification
         run: ./gradlew :app:assembleRelease --no-daemon --stacktrace

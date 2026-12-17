@@ -989,6 +989,7 @@ class DslParser(
     }
 
     private fun parseTargetRef(): TargetRef? {
+        match(TokenKind.HASH)
         val idTok = match(TokenKind.IDENT) ?: return null
         var subField: String? = null
         var index: Int? = null

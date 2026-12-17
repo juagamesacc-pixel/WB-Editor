@@ -1678,8 +1678,8 @@ object DslCompiler {
             secondaryArgb = 0xFFFDE047.toInt()
         )
         "chalkboard" -> ThemeDefaults(
-            bgArgb = 0xFF1B2D24.toInt(),
-            inkArgb = 0xFFF1F5F9.toInt(),
+            bgArgb = 0xFF1A2E22.toInt(),
+            inkArgb = 0xFFF8FAFC.toInt(),
             accentArgb = 0xFF34D399.toInt(),
             secondaryArgb = 0xFFFBBF24.toInt()
         )

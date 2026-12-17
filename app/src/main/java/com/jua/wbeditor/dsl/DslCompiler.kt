@@ -1562,7 +1562,7 @@ object DslCompiler {
 
             val sceneBg = sceneMap[op.sceneIndex]?.bgColorArgb ?: continue
             val parentCard = op.parentId?.let { cardById[it] }
-            val containerBg = if (parentCard != null && !parentCard.transparent && ((parentCard.fillArgb ushr 24) and 0xFF) > 0) {
+            val containerBg = if (parentCard != null && ((parentCard.fillArgb ushr 24) and 0xFF) > 0) {
                 compositeOver(parentCard.fillArgb, sceneBg)
             } else {
                 sceneBg

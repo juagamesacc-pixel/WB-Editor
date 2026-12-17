@@ -2855,6 +2855,15 @@ class DeterministicFrameRenderer(
                 val fm = paint.fontMetrics
                 FormulaMetrics(w, -fm.ascent, fm.descent)
             }
+            is FormulaNode.Text -> {
+                val prevTf = paint.typeface
+                paint.typeface = Typeface.create(Typeface.SANS_SERIF, if (node.bold) Typeface.BOLD else Typeface.NORMAL)
+                paint.textSize = fontSize
+                val w = paint.measureText(node.text)
+                val fm = paint.fontMetrics
+                paint.typeface = prevTf
+                FormulaMetrics(w, -fm.ascent, fm.descent)
+            }
             is FormulaNode.Row -> {
                 var w = 0f
                 var maxAsc = fontSize * 0.7f
@@ -2958,6 +2967,18 @@ class DeterministicFrameRenderer(
                 paint.textAlign = Paint.Align.LEFT
                 canvas.drawText(node.text, x, baselineY, paint)
                 paint.measureText(node.text)
+            }
+            is FormulaNode.Text -> {
+                val prevTf = paint.typeface
+                paint.typeface = Typeface.create(Typeface.SANS_SERIF, if (node.bold) Typeface.BOLD else Typeface.NORMAL)
+                paint.textSize = fontSize
+                paint.color = colorArgb
+                paint.alpha = alphaInt
+                paint.textAlign = Paint.Align.LEFT
+                canvas.drawText(node.text, x, baselineY, paint)
+                val w = paint.measureText(node.text)
+                paint.typeface = prevTf
+                w
             }
             is FormulaNode.Row -> {
                 var curX = x

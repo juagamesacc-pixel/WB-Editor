@@ -27,6 +27,7 @@ import android.provider.MediaStore
 import android.view.Surface
 import com.jua.wbeditor.audio.AudioMixBuilder
 import com.jua.wbeditor.audio.AudioPrePassEngine
+import com.jua.wbeditor.audio.TtsVoiceCache
 import com.jua.wbeditor.dsl.CursorStyle
 import com.jua.wbeditor.dsl.DslCompiler
 import com.jua.wbeditor.dsl.OpPayload
@@ -121,17 +122,24 @@ class EglVideoExporter(
             val windowEndNs = targetScene?.endNs ?: compiled.totalDurationNs
             val windowDurationNs = (windowEndNs - windowStartNs).coerceAtLeast(100_000_000L)
 
-            // 2. Mix procedural SFX + scene music into streaming 48kHz Stereo AAC
+            // 2. Synthesize voiceovers (if needed) + mix procedural SFX, voice & ducked music into 48kHz Stereo AAC
             val tmpDir = File(context.cacheDir, "exports").apply { mkdirs() }
             val aacTmp = File(tmpDir, "audio_${projectId}.m4a")
             aacTmp.delete()
+            val voiceCache = if (preset.includeAudio && compiled.scenes.any { !it.voiceText.isNullOrBlank() || !it.voiceFile.isNullOrBlank() }) {
+                onProgress("Preparing narration audio...", 0, 1)
+                TtsVoiceCache(File(context.filesDir, "projects/$projectId/voice_cache")).also { cache ->
+                    audioEngine.synthesizeSceneVoices(compiled, cache)
+                }
+            } else null
             val audioClips = AudioMixBuilder.buildClips(
                 context = context,
                 projectId = projectId,
                 timeline = compiled,
                 includeAudio = preset.includeAudio,
                 sceneWindowStartNs = windowStartNs,
-                sceneWindowEndNs = windowEndNs
+                sceneWindowEndNs = windowEndNs,
+                voiceCache = voiceCache
             )
             val audioEncoded = if (audioClips.isNotEmpty()) {
                 onProgress("Mixing SFX & audio track...", 0, 1)
@@ -154,6 +162,7 @@ class EglVideoExporter(
                 .toInt()
                 .coerceAtLeast(1)
 
+            val encodeErrorRef = arrayOfNulls<String>(1)
             val videoOk = encodeVideoTrackEgl(
                 bakedTimeline = bakedTimeline,
                 preset = preset,
@@ -161,15 +170,17 @@ class EglVideoExporter(
                 totalFrames = totalFrames,
                 outFile = videoTmp,
                 cancelFlag = cancelFlag,
-                onFrame = { frame -> onProgress("Rendering ${preset.resolution.label}", frame, totalFrames) }
+                onFrame = { frame -> onProgress("Rendering ${preset.resolution.label}", frame, totalFrames) },
+                onError = { err -> encodeErrorRef[0] = err }
             )
 
             if (!videoOk || cancelFlag.get() || !coroutineContext.isActive) {
                 videoTmp.delete()
                 aacTmp.delete()
+                val detail = encodeErrorRef[0]?.let { ": $it" } ?: ""
                 return@withContext ExportResult(
                     success = false,
-                    errorMessage = if (cancelFlag.get()) "Export cancelled" else "Video encoder failed"
+                    errorMessage = if (cancelFlag.get()) "Export cancelled" else "Video encoder failed$detail"
                 )
             }
 
@@ -223,7 +234,7 @@ class EglVideoExporter(
                 errorMessage = if (publishedUri == null) "Failed saving video to Gallery" else null
             )
         } catch (e: Exception) {
-            ExportResult(success = false, errorMessage = e.message ?: "Export error")
+            ExportResult(success = false, errorMessage = "${e.javaClass.simpleName}: ${e.message ?: "Export error"}")
         } finally {
             imageMap.values.forEach { if (!it.isRecycled) it.recycle() }
         }
@@ -248,7 +259,8 @@ class EglVideoExporter(
         totalFrames: Int,
         outFile: File,
         cancelFlag: AtomicBoolean,
-        onFrame: (Int) -> Unit
+        onFrame: (Int) -> Unit,
+        onError: (String) -> Unit
     ): Boolean {
         val w = preset.targetWidth
         val h = preset.targetHeight
@@ -262,9 +274,11 @@ class EglVideoExporter(
             add(null to false)
         }.distinct()
 
+        var lastError = "No compatible hardware/software video encoder succeeded"
         for ((codecName, withColorSpec) in attempts) {
             if (cancelFlag.get()) return false
             outFile.delete()
+            val errRef = arrayOfNulls<String>(1)
             val ok = attemptEncodeVideoTrackEgl(
                 bakedTimeline = bakedTimeline,
                 preset = preset,
@@ -277,10 +291,13 @@ class EglVideoExporter(
                 totalFrames = totalFrames,
                 outFile = outFile,
                 cancelFlag = cancelFlag,
-                onFrame = onFrame
+                onFrame = onFrame,
+                onError = { errRef[0] = it }
             )
             if (ok && outFile.exists() && outFile.length() > 0L) return true
+            errRef[0]?.let { lastError = it }
         }
+        onError(lastError)
         return false
     }
 
@@ -296,7 +313,8 @@ class EglVideoExporter(
         totalFrames: Int,
         outFile: File,
         cancelFlag: AtomicBoolean,
-        onFrame: (Int) -> Unit
+        onFrame: (Int) -> Unit,
+        onError: (String) -> Unit
     ): Boolean {
         val format = MediaFormat.createVideoFormat(preset.codec.mimeType, w, h).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
@@ -317,7 +335,8 @@ class EglVideoExporter(
             } else {
                 MediaCodec.createEncoderByType(preset.codec.mimeType)
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            onError("Codec create failed (${codecName ?: preset.codec.mimeType}): ${e.message}")
             return false
         }
 
@@ -402,8 +421,12 @@ class EglVideoExporter(
             }
 
             val eosOk = !cancelFlag.get() && drainEncoder(endOfStream = true)
+            if (!eosOk && !cancelFlag.get()) {
+                onError("EOS drain incomplete (${w}x${h}, frames=$totalFrames, muxerStarted=$muxerStarted)")
+            }
             eosOk && muxerStarted && !cancelFlag.get()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            onError("${e.javaClass.simpleName} during ${w}x${h} encode: ${e.message}")
             false
         } finally {
             frameBitmap.recycle()

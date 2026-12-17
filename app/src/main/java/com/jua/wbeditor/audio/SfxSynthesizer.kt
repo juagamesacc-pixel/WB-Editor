@@ -10,6 +10,7 @@ import android.media.MediaFormat
 import android.util.LruCache
 import com.jua.wbeditor.dsl.CompiledTimeline
 import com.jua.wbeditor.dsl.SfxKind
+import com.jua.wbeditor.dsl.VoiceKey
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -568,11 +569,32 @@ object AudioMixBuilder {
         timeline: CompiledTimeline,
         includeAudio: Boolean,
         sceneWindowStartNs: Long = 0L,
-        sceneWindowEndNs: Long = timeline.totalDurationNs
+        sceneWindowEndNs: Long = timeline.totalDurationNs,
+        voiceCache: TtsVoiceCache? = null
     ): List<SceneAudioClip> {
         if (!includeAudio) return emptyList()
         val clips = mutableListOf<SceneAudioClip>()
+        val voiceWindows = mutableListOf<LongRange>()
         val assetsDir = File(context.filesDir, "projects/$projectId/assets")
+
+        // 0. Scene voiceover / narration clips (TTS or custom voiceFile)
+        if (voiceCache != null) {
+            for (scene in timeline.scenes) {
+                val text = scene.voiceText?.takeIf { it.isNotBlank() }
+                val vf = scene.voiceFile?.takeIf { it.isNotBlank() }
+                if (text == null && vf == null) continue
+                if (scene.endNs <= sceneWindowStartNs || scene.startNs >= sceneWindowEndNs) continue
+                val wav = voiceCache.wavFileFor(VoiceKey(scene.id, text ?: "", voiceFile = vf))
+                if (!wav.exists() || wav.length() <= 44L) continue
+                val pcm = WavReader.readAs48kStereoPcm(wav)
+                if (pcm.isEmpty()) continue
+                val relStartNs = (scene.startNs - sceneWindowStartNs).coerceAtLeast(0L)
+                val startSample = (relStartNs * SfxSynthesizer.SAMPLE_RATE.toLong()) / 1_000_000_000L
+                val frameCount = (pcm.size / 2).toLong()
+                clips.add(SceneAudioClip(startSample48k = startSample, pcm48kStereo = pcm, gain = 1.0f))
+                voiceWindows.add(startSample until (startSample + frameCount))
+            }
+        }
 
         // 1. Procedural SFX events
         for (ev in timeline.sfxEvents) {
@@ -584,7 +606,11 @@ object AudioMixBuilder {
             clips.add(SceneAudioClip(startSample48k = startSample, pcm48kStereo = pcm, gain = ev.gain))
         }
 
-        // 2. Optional background music per scene (music:"filename.mp3")
+        // 2. Optional background music per scene (music:"filename.mp3") with smooth auto-ducking under voiceover
+        val duckAttackSamples = (SfxSynthesizer.SAMPLE_RATE * 0.20f).toLong()
+        val duckReleaseSamples = (SfxSynthesizer.SAMPLE_RATE * 0.30f).toLong()
+        val duckMinGain = 0.32f
+
         for (scene in timeline.scenes) {
             val musicRel = scene.musicPath?.takeIf { it.isNotBlank() } ?: continue
             val overlapStart = maxOf(scene.startNs, sceneWindowStartNs)
@@ -600,6 +626,7 @@ object AudioMixBuilder {
             val musicFrames = musicPcm.size / 2
             val trimmed = ShortArray(targetFrames * 2)
             val fadeFrames = (SfxSynthesizer.SAMPLE_RATE * 0.25f).toInt().coerceAtMost(targetFrames / 3)
+            val startSample = ((overlapStart - sceneWindowStartNs) * SfxSynthesizer.SAMPLE_RATE.toLong()) / 1_000_000_000L
 
             for (i in 0 until targetFrames) {
                 val srcIdx = (i % musicFrames) * 2
@@ -607,16 +634,46 @@ object AudioMixBuilder {
                 val fadeOut = if (fadeFrames > 0 && i > targetFrames - fadeFrames) {
                     (targetFrames - i).coerceAtLeast(0).toFloat() / fadeFrames
                 } else 1f
-                val env = fadeIn * fadeOut
+                val duckEnv = if (voiceWindows.isEmpty()) {
+                    1f
+                } else {
+                    computeVoiceDuckEnvelope(startSample + i, voiceWindows, duckAttackSamples, duckReleaseSamples, duckMinGain)
+                }
+                val env = fadeIn * fadeOut * duckEnv
                 trimmed[i * 2] = (musicPcm[srcIdx] * env).roundToInt().toShort()
                 trimmed[i * 2 + 1] = (musicPcm[srcIdx + 1] * env).roundToInt().toShort()
             }
 
-            val startSample = ((overlapStart - sceneWindowStartNs) * SfxSynthesizer.SAMPLE_RATE.toLong()) / 1_000_000_000L
             clips.add(SceneAudioClip(startSample48k = startSample, pcm48kStereo = trimmed, gain = 0.34f))
         }
 
         return clips
+    }
+
+    private fun computeVoiceDuckEnvelope(
+        sample: Long,
+        voiceWindows: List<LongRange>,
+        attackSamples: Long,
+        releaseSamples: Long,
+        minGain: Float
+    ): Float {
+        var gain = 1f
+        for (win in voiceWindows) {
+            val duck = when {
+                sample in win -> minGain
+                sample in (win.first - attackSamples) until win.first -> {
+                    val t = (sample - (win.first - attackSamples)).toFloat() / attackSamples.coerceAtLeast(1L)
+                    1f - (1f - minGain) * t.coerceIn(0f, 1f)
+                }
+                sample in (win.last + 1)..(win.last + releaseSamples) -> {
+                    val t = (sample - win.last).toFloat() / releaseSamples.coerceAtLeast(1L)
+                    minGain + (1f - minGain) * t.coerceIn(0f, 1f)
+                }
+                else -> 1f
+            }
+            if (duck < gain) gain = duck
+        }
+        return gain
     }
 
     private fun resolveContainedAsset(assetsDir: File, requestedPath: String): File? {

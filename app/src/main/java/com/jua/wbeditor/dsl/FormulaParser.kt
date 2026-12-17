@@ -11,6 +11,7 @@ sealed interface FormulaNode {
     data class Colored(val colorArgb: Int, val body: FormulaNode) : FormulaNode
     data class Script(val base: FormulaNode, val sub: FormulaNode? = null, val sup: FormulaNode? = null) : FormulaNode
     data class Token(val text: String, val isOperator: Boolean = false) : FormulaNode
+    data class Text(val text: String, val bold: Boolean = false) : FormulaNode
 }
 
 /**
@@ -43,6 +44,16 @@ object FormulaParser {
                 continue
             }
             var atom: FormulaNode = when {
+                s.startsWith("\\text", idx[0]) || s.startsWith("\\mathrm", idx[0]) || s.startsWith("\\mathbf", idx[0]) -> {
+                    val (cmdLen, isBold) = when {
+                        s.startsWith("\\mathbf", idx[0]) -> 7 to true
+                        s.startsWith("\\mathrm", idx[0]) -> 7 to false
+                        else -> 5 to false
+                    }
+                    idx[0] += cmdLen
+                    val content = extractBracedRaw(s, idx)
+                    FormulaNode.Text(content, bold = isBold)
+                }
                 s.startsWith("\\frac", idx[0]) -> {
                     idx[0] += 5
                     skipSpaces(s, idx)

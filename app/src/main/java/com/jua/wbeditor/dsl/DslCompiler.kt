@@ -1524,6 +1524,10 @@ object DslCompiler {
         diagnostics: MutableList<Diagnostic>
     ) {
         val sceneMap = scenes.associateBy { it.index }
+        val cardById = ops.mapNotNull { op ->
+            val card = op.payload as? OpPayload.Card ?: return@mapNotNull null
+            op.opId to card
+        }.toMap()
         for (op in ops) {
             val rect = computeVisualRect(op, includeCaption = true)
             if (rect != null) {
@@ -1557,6 +1561,12 @@ object DslCompiler {
             }
 
             val sceneBg = sceneMap[op.sceneIndex]?.bgColorArgb ?: continue
+            val parentCard = op.parentId?.let { cardById[it] }
+            val containerBg = if (parentCard != null && !parentCard.transparent && ((parentCard.fillArgb ushr 24) and 0xFF) > 0) {
+                compositeOver(parentCard.fillArgb, sceneBg)
+            } else {
+                sceneBg
+            }
             when (val p = op.payload) {
                 is OpPayload.Text -> {
                     if (p.fontSize < 16f) {
@@ -1573,8 +1583,8 @@ object DslCompiler {
                             )
                         )
                     }
-                    val bg = if ((p.highlightArgb ushr 24) > 0) p.highlightArgb else sceneBg
-                    if (contrastRatio(p.colorArgb, bg) < 2.2) {
+                    val bg = if ((p.highlightArgb ushr 24) > 0) compositeOver(p.highlightArgb, containerBg) else containerBg
+                    if (contrastRatio(compositeOver(p.colorArgb, bg), bg) < 2.2) {
                         diagnostics.add(
                             Diagnostic(
                                 line = op.line,
@@ -1589,14 +1599,30 @@ object DslCompiler {
                         )
                     }
                 }
-                is OpPayload.DrawSvg -> {
-                    if (contrastRatio(p.colorArgb, sceneBg) < 1.8) {
+                is OpPayload.Formula -> {
+                    if (contrastRatio(compositeOver(p.colorArgb, containerBg), containerBg) < 2.2) {
                         diagnostics.add(
                             Diagnostic(
                                 line = op.line,
                                 colStart = 1,
                                 colEnd = 10,
-                                message = "Low color contrast on '${op.opId}' against scene background",
+                                message = "Low color contrast on formula '${op.opId}'",
+                                hint = "Increase contrast between formula color and background",
+                                severity = DiagnosticSeverity.WARNING,
+                                code = "LOW_CONTRAST",
+                                suggestedFix = "Choose a darker or lighter formula color with >= 3:1 contrast"
+                            )
+                        )
+                    }
+                }
+                is OpPayload.DrawSvg -> {
+                    if (contrastRatio(compositeOver(p.colorArgb, containerBg), containerBg) < 1.8) {
+                        diagnostics.add(
+                            Diagnostic(
+                                line = op.line,
+                                colStart = 1,
+                                colEnd = 10,
+                                message = "Low color contrast on '${op.opId}' against background",
                                 severity = DiagnosticSeverity.WARNING,
                                 code = "LOW_CONTRAST",
                                 suggestedFix = "Use a higher-contrast color for '${op.opId}'"
@@ -1607,6 +1633,17 @@ object DslCompiler {
                 else -> Unit
             }
         }
+    }
+
+    private fun compositeOver(fgArgb: Int, bgArgb: Int): Int {
+        val a = ((fgArgb ushr 24) and 0xFF) / 255.0
+        if (a >= 0.999) return fgArgb
+        if (a <= 0.001) return bgArgb
+        val invA = 1.0 - a
+        val r = (((fgArgb ushr 16) and 0xFF) * a + ((bgArgb ushr 16) and 0xFF) * invA).toInt().coerceIn(0, 255)
+        val g = (((fgArgb ushr 8) and 0xFF) * a + ((bgArgb ushr 8) and 0xFF) * invA).toInt().coerceIn(0, 255)
+        val b = ((fgArgb and 0xFF) * a + (bgArgb and 0xFF) * invA).toInt().coerceIn(0, 255)
+        return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
     }
 
     private fun contrastRatio(fgArgb: Int, bgArgb: Int): Double {

@@ -36,7 +36,7 @@ Scene & Commands:
   #id:wave1 shape wave at (640, 540) size:(420, 100) cycles:3 color:#3B5BDB in 0.8s
   #id:card1 card at (1360, 520) size:(540, 320) fill:#FBF8F1 border:#2C5282 radius:20 shadow:card material:paper title:"Key Principle" divider:true
     text "**Hund's Rule**: fill orbitals _{singly} first [bg:#FEF08A|important]." size:30 color:#1E242B
-    formula "\\sum_{i=1}^{n} \\sqrt{x_i} = \\boxed{E}" size:46 sticker:true sticker_color:#FFFFFF
+    formula "\\sum_{i=1}^{n} \\sqrt{x_i} + \\text{ const} = \\boxed{E}" size:46 sticker:true sticker_color:#FFFFFF
   +0.3s #id:bars chart bar [Q1:20, Q2:48, Q3:85] title:"Growth" at (1220, 540) size:(760, 460) in 1.4s
   callout "4.2x!" to bars.item[2] color:#E03131 in 0.6s
   connect hero to bars label:"HTTP/2" color:#475569 route:elbow arrows:both head:diamond dashed:true flow:true in 0.6s

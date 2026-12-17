@@ -92,4 +92,40 @@ class DslValidationRegressionTest {
         assertEquals(run1.ops.map { it.bounds }, run2.ops.map { it.bounds })
         assertTrue(run1.diagnostics.none { it.severity == DiagnosticSeverity.ERROR })
     }
+
+    @Test
+    fun `formula parser preserves spaces in text, mathrm, and mathbf commands`() {
+        val node = FormulaParser.parse("""3\text{ bp upstream} + \mathbf{PAM}""")
+        assertTrue(node is FormulaNode.Row)
+        val children = (node as FormulaNode.Row).children
+        val textNodes = children.filterIsInstance<FormulaNode.Text>()
+        assertEquals(2, textNodes.size)
+        assertEquals(" bp upstream", textNodes[0].text)
+        assertEquals(false, textNodes[0].bold)
+        assertEquals("PAM", textNodes[1].text)
+        assertEquals(true, textNodes[1].bold)
+    }
+
+    @Test
+    fun `contrast linter respects enclosing dark card fill on light scene`() {
+        val script = """
+            @canvas 1920x1080
+            @scene s1 | bg:#FFFFFF
+              #id:dark_card card at (960, 540) size:(700, 300) fill:#0F172A in 0.4s
+                #id:white_label text "High Contrast Inside Card" at (960, 540) size:28 color:#F8FAFC in 0.4s
+        """.trimIndent()
+
+        val compiled = DslCompiler.compile(script)
+        val contrastWarnings = compiled.diagnostics.filter { it.code == "LOW_CONTRAST" }
+        assertTrue("Expected no LOW_CONTRAST warnings inside dark card, got $contrastWarnings", contrastWarnings.isEmpty())
+    }
+
+    @Test
+    fun `rich text parser supports strike, underline, background highlight, and Greek symbols`() {
+        val parsed = RichTextParser.parse("""**Bold** ~~old~~ __new__ [bg:#FFEB3B|hi] \alpha\beta\sum""")
+        assertTrue(parsed.plainText.contains("Bold old new hi αβ∑"))
+        assertTrue(parsed.spans.any { it.style == RichStyle.STRIKE })
+        assertTrue(parsed.spans.any { it.style == RichStyle.UNDERLINE })
+        assertTrue(parsed.spans.any { it.style == RichStyle.HIGHLIGHT && it.colorArgb == 0xFFFFEB3B.toInt() })
+    }
 }

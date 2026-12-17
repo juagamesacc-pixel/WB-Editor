@@ -141,16 +141,16 @@ object FormulaParser {
                     skipSpaces(s, idx)
                     FormulaNode.Accent("dot", parseBracedOrSingle(s, idx))
                 }
-                s.startsWith("\\sum", idx[0]) -> {
-                    idx[0] += 4
+                s.startsWith("\\sum", idx[0]) || ch == '∑' -> {
+                    idx[0] += if (ch == '∑') 1 else 4
                     parseBigOpScripts("∑", s, idx)
                 }
-                s.startsWith("\\prod", idx[0]) -> {
-                    idx[0] += 5
+                s.startsWith("\\prod", idx[0]) || ch == '∏' -> {
+                    idx[0] += if (ch == '∏') 1 else 5
                     parseBigOpScripts("∏", s, idx)
                 }
-                s.startsWith("\\int", idx[0]) -> {
-                    idx[0] += 4
+                s.startsWith("\\int", idx[0]) || ch == '∫' -> {
+                    idx[0] += if (ch == '∫') 1 else 4
                     parseBigOpScripts("∫", s, idx)
                 }
                 s.startsWith("\\lim", idx[0]) -> {

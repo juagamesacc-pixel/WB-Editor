@@ -606,10 +606,10 @@ object DslCompiler {
                             slotBounds?.cx ?: (logicalW / 2f),
                             slotBounds?.cy ?: (logicalH * 0.16f)
                         )
-                        val rawFontSize = cmd.props["size"]?.toFloatOrNull()?.coerceIn(18f, 180f) ?: 56f
+                        val rawFontSize = cmd.props["size"]?.toFloatOrNull()?.coerceIn(10f, 180f) ?: 56f
                         val fontSize = (overrideSpec.fontSize?.apply(rawFontSize)
                             ?: overrideSpec.universalSize?.apply(rawFontSize)
-                            ?: rawFontSize).coerceIn(14f, 200f)
+                            ?: rawFontSize).coerceIn(10f, 200f)
                         val maxW = cmd.props["width"]?.toFloatOrNull() ?: (slotBounds?.width ?: (logicalW * 0.8f))
                         val bounds = AnchorBounds(cx, cy, maxW, fontSize * 2.2f)
                         anchors[opId] = bounds

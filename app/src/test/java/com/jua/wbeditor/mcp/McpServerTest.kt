@@ -421,7 +421,7 @@ class McpServerTest {
 
         val tools = result!!.listVal("tools")
         assertNotNull(tools)
-        assertEquals(31, tools!!.size)
+        assertEquals(36, tools!!.size)
 
         @Suppress("UNCHECKED_CAST")
         val toolNames = tools.mapNotNull { (it as? Map<String, Any?>)?.str("name") }

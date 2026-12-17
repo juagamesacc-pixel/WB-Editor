@@ -67,10 +67,10 @@ class DslParser(
                             val t = consumeValueToken()
                             if (t != null) {
                                 val norm = t.lowercase()
-                                if (norm in setOf("whiteboard_modern", "warm_paper", "dark_slate", "notebook_paper", "notebook_dark")) {
+                                if (norm in setOf("whiteboard_modern", "warm_paper", "dark_slate", "notebook_paper", "notebook_dark", "chalkboard", "blueprint", "kraft_paper", "midnight_oled")) {
                                     themeName = norm
                                 } else {
-                                    addError(tTok, "Unknown theme '$t'", "Supported: whiteboard_modern, warm_paper, dark_slate, notebook_paper, notebook_dark", code = "UNKNOWN_THEME")
+                                    addError(tTok, "Unknown theme '$t'", "Supported: whiteboard_modern, warm_paper, dark_slate, notebook_paper, notebook_dark, chalkboard, blueprint, kraft_paper, midnight_oled", code = "UNKNOWN_THEME")
                                 }
                             } else {
                                 addError(tok, "Expected theme name after @theme", "Example: @theme whiteboard_modern", code = "UNKNOWN_THEME")
@@ -652,10 +652,10 @@ class DslParser(
             skipToNewline()
             return null
         }
-        if (peek().kind == TokenKind.IDENT && peek().lexeme.equals("to", ignoreCase = true)) {
+        if ((peek().kind == TokenKind.IDENT && peek().lexeme.equals("to", ignoreCase = true)) || peek().kind == TokenKind.ARROW) {
             advance()
         } else {
-            addError(peek(), "Expected 'to <target>' in connect")
+            addError(peek(), "Expected 'to <target>' or '-> <target>' in connect")
         }
         val to = parseTargetRef() ?: TargetRef("")
         var durationNs = 700_000_000L

@@ -124,8 +124,9 @@ class DslValidationRegressionTest {
     fun `rich text parser supports strike, underline, background highlight, and Greek symbols`() {
         val parsed = RichTextParser.parse("""**Bold** ~~old~~ __new__ [bg:#FFEB3B|hi] \alpha\beta\sum""")
         assertTrue(parsed.plainText.contains("Bold old new hi αβ∑"))
-        assertTrue(parsed.spans.any { it.style == RichStyle.STRIKE })
-        assertTrue(parsed.spans.any { it.style == RichStyle.UNDERLINE })
-        assertTrue(parsed.spans.any { it.style == RichStyle.HIGHLIGHT && it.colorArgb == 0xFFFFEB3B.toInt() })
+        assertTrue(parsed.runs.any { it.bold && it.text == "Bold" })
+        assertTrue(parsed.runs.any { it.strike && it.text == "old" })
+        assertTrue(parsed.runs.any { it.underline && it.text == "new" })
+        assertTrue(parsed.runs.any { it.highlightArgb == 0xFFFFEB3B.toInt() && it.text == "hi" })
     }
 }

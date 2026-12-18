@@ -75,7 +75,7 @@ object SfxSynthesizer {
         SfxKind.FLIP -> synthFlip(durationSec = 0.16f)
         SfxKind.THUD -> synthThud(durationSec = 0.22f)
         SfxKind.SPARKLE -> synthSparkle(durationSec = 0.58f)
-        SfxKind.AUTO, SfxKind.NONE -> ShortArray(0)
+        SfxKind.AUTO, SfxKind.NONE, SfxKind.CUSTOM -> ShortArray(0)
     }
 
     private fun synthSuccess(durationSec: Float): ShortArray {

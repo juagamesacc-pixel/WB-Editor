@@ -581,7 +581,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
         val nextHand = when (curHand) {
             CursorStyle.MARKER -> CursorStyle.STYLUS
-            CursorStyle.STYLUS -> CursorStyle.NONE
+            CursorStyle.STYLUS -> CursorStyle.PENCIL
+            CursorStyle.PENCIL -> CursorStyle.PEN
+            CursorStyle.PEN -> CursorStyle.CHALK
+            CursorStyle.CHALK -> CursorStyle.BRUSH
+            CursorStyle.BRUSH -> CursorStyle.FINGER
+            CursorStyle.FINGER -> CursorStyle.NONE
             CursorStyle.NONE -> CursorStyle.MARKER
         }
         val patched = DslCompiler.patchPropertyInScript(state.scriptField.text, op, "hand", nextHand.dslName)
@@ -857,7 +862,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun insertLibraryDslItem(item: com.jua.wbeditor.svg.CustomLibraryItem) {
-        insertSnippetAtCursor(item.dsl)
+        insertDslSnippet(item.dsl)
         _uiState.update { it.copy(statusToast = "Inserted item '${item.name}'") }
     }
 

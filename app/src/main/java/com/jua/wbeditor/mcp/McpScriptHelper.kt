@@ -601,7 +601,7 @@ object McpScriptHelper {
                 val r = (args.intVal("width") ?: 360).coerceIn(140, 900)
                 val labels = args.listVal("items")?.mapNotNull { it?.toString()?.trim() }?.filter { it.isNotEmpty() }
                     ?: listOf("Group A", "Group B")
-                val baseId = (id ?: "venn_${System.currentTimeMillis() % 10000}").removePrefix("#")
+                val baseId = (args.str("id") ?: "venn_${System.currentTimeMillis() % 10000}").removePrefix("#")
                 val offset = (r * 0.36f).toInt()
                 val sb = StringBuilder()
                 sb.append("${timing}#id:${baseId}_a shape circle at (${cx - offset}, $cy) size:($r, $r) fill:#60A5FA opacity:0.45 stroke:3 color:#2563EB in ${dur ?: "0.7s"}\n")
@@ -623,7 +623,7 @@ object McpScriptHelper {
                 val gap = 110
                 val totalW = steps.size * stepW + (steps.size - 1) * gap
                 val startX = cx - totalW / 2 + stepW / 2
-                val baseId = (id ?: "flow_${System.currentTimeMillis() % 10000}").removePrefix("#")
+                val baseId = (args.str("id") ?: "flow_${System.currentTimeMillis() % 10000}").removePrefix("#")
                 val sb = StringBuilder()
                 steps.forEachIndexed { idx, label ->
                     val nodeId = "${baseId}_$idx"
@@ -645,7 +645,7 @@ object McpScriptHelper {
                 val stepW = 130
                 val totalW = bases.size * stepW
                 val startX = cx - totalW / 2 + stepW / 2
-                val baseId = (id ?: "dna_${System.currentTimeMillis() % 10000}").removePrefix("#")
+                val baseId = (args.str("id") ?: "dna_${System.currentTimeMillis() % 10000}").removePrefix("#")
                 fun baseColor(b: String) = when (b) {
                     "A" -> "#EF4444"
                     "T", "U" -> "#3B82F6"
@@ -685,7 +685,7 @@ object McpScriptHelper {
                 val cx = args.floatVal("x")?.toInt() ?: 960
                 val cy = args.floatVal("y")?.toInt() ?: 540
                 val cell = 150
-                val baseId = (id ?: "punnett_${System.currentTimeMillis() % 10000}").removePrefix("#")
+                val baseId = (args.str("id") ?: "punnett_${System.currentTimeMillis() % 10000}").removePrefix("#")
                 fun combine(x: String, y: String): String =
                     if (x.firstOrNull()?.isUpperCase() == true || y.firstOrNull()?.isUpperCase() != true) "$x$y" else "$y$x"
                 val sb = StringBuilder()
@@ -742,7 +742,7 @@ object McpScriptHelper {
                 val cy = args.floatVal("y")?.toInt() ?: 540
                 val w = (args.intVal("width") ?: 220).coerceIn(140, 480)
                 val h = (args.intVal("height") ?: 250).coerceIn(160, 520)
-                val baseId = (id ?: "elem_${System.currentTimeMillis() % 10000}").removePrefix("#")
+                val baseId = (args.str("id") ?: "elem_${System.currentTimeMillis() % 10000}").removePrefix("#")
                 val accent = args.str("color") ?: "#0284C7"
                 buildString {
                     append("${timing}#id:$baseId card at ($cx, $cy) size:($w, $h) color:$accent radius:16 shadow:card in 0.45s\n")
@@ -760,7 +760,7 @@ object McpScriptHelper {
                 val products = if (items.size >= 3) items[2] else items.getOrElse(1) { "AB" }
                 val cx = args.floatVal("x")?.toInt() ?: 960
                 val cy = args.floatVal("y")?.toInt() ?: 540
-                val baseId = (id ?: "rxn_${System.currentTimeMillis() % 10000}").removePrefix("#")
+                val baseId = (args.str("id") ?: "rxn_${System.currentTimeMillis() % 10000}").removePrefix("#")
                 buildString {
                     append("${timing}#id:${baseId}_r card at (${cx - 300}, $cy) size:(320, 120) radius:16 shadow:card in 0.4s\n")
                     append("  text \"${escapeQuotes(reactants)}\" size:32 in 0.3s\n")
@@ -780,7 +780,7 @@ object McpScriptHelper {
                 val rowH = 56
                 val h = (rawItems.size * rowH + 54).coerceIn(120, 900)
                 val topY = cy - h / 2 + 48
-                val baseId = (id ?: "legend_${System.currentTimeMillis() % 10000}").removePrefix("#")
+                val baseId = (args.str("id") ?: "legend_${System.currentTimeMillis() % 10000}").removePrefix("#")
                 val palette = listOf("#2563EB", "#10B981", "#F59E0B", "#EF4444", "#8B5CF6", "#06B6D4")
                 val sb = StringBuilder()
                 sb.append("${timing}#id:$baseId card at ($cx, $cy) size:($w, $h) radius:16 shadow:card in 0.4s")

@@ -488,9 +488,12 @@ object DslCompiler {
                                 ShapeKind.AXIS -> 420f to 280f
                                 ShapeKind.HIGHLIGHT_BAND -> 380f to 54f
                                 ShapeKind.ARROW_BLOCK -> 240f to 110f
-                                ShapeKind.SPEECH_BUBBLE -> 320f to 180f
+                                ShapeKind.SPEECH_BUBBLE, ShapeKind.THOUGHT_BUBBLE -> 320f to 180f
                                 ShapeKind.CLOUD -> 280f to 180f
-                                ShapeKind.RECT, ShapeKind.CIRCLE, ShapeKind.TRIANGLE, ShapeKind.DIAMOND, ShapeKind.HEXAGON, ShapeKind.STAR, ShapeKind.ARC -> 220f to 220f
+                                ShapeKind.COORDINATE_PLANE -> 440f to 340f
+                                ShapeKind.RESISTOR, ShapeKind.SPRING_COIL -> 220f to 90f
+                                ShapeKind.LENS_CONVEX -> 100f to 220f
+                                else -> 220f to 220f
                             }
                             val sb = AnchorBounds(bounds.cx, bounds.cy, defW * scale, defH * scale)
                             anchors[opId] = sb

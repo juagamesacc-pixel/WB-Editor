@@ -14,7 +14,7 @@ class DslValidationRegressionTest {
             @canvas 1920x1080
             @theme neon_space
             @font comic_sans
-            @hand brush
+            @hand crayon
 
             @scene intro
               text "Hello" at (960, 540)

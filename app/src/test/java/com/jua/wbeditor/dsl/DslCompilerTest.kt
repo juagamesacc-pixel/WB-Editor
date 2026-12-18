@@ -729,7 +729,7 @@ class DslCompilerTest {
               shape lens_convex at (1460, 480) size:(100, 220) in 0.4s
               shape prism at (1720, 480) size:(180, 180) in 0.4s
               chart scatter [1:2.1, 2:3.9, 3:6.2, 4:8.1] at (360, 780) size:(420, 260) in 0.6s
-              chart histogram [0-10:4, 10-20:9, 20-30:6, 30-40:2] at (960, 780) size:(420, 260) in 0.6s
+              chart histogram ["0-10":4, "10-20":9, "20-30":6, "30-40":2] at (960, 780) size:(420, 260) in 0.6s
               chart box_plot [A:12, B:18, C:24, D:31, E:45] at (1560, 780) size:(420, 260) in 0.6s
               transition fade in 0.4s
             @scene bio_check | theme:nature_doc

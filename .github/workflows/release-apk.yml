@@ -49,23 +49,8 @@ jobs:
               echo "KEY_PASSWORD=$SECRET_KEY_PASSWORD"
             } >> "$GITHUB_ENV"
           else
-            echo "Release keystore secrets not configured; generating temporary CI keystore (alias: upload)."
-            CI_PASS="scribeforge_ci_release"
-            keytool -genkeypair -v \
-              -keystore "$RUNNER_TEMP/ci-upload-key.jks" \
-              -storetype PKCS12 \
-              -alias upload \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -storepass "$CI_PASS" \
-              -keypass "$CI_PASS" \
-              -dname "CN=ScribeForge CI, O=ScribeForge, C=US"
-            {
-              echo "KEYSTORE_PATH=$RUNNER_TEMP/ci-upload-key.jks"
-              echo "STORE_PASSWORD=$CI_PASS"
-              echo "KEY_PASSWORD=$CI_PASS"
-            } >> "$GITHUB_ENV"
+            echo "::error::Missing required repository secrets for release signing: RELEASE_KEYSTORE_BASE64, STORE_PASSWORD, KEY_PASSWORD. Set all three secrets and re-run; refusing to generate a throwaway CI keystore."
+            exit 1
           fi
 
       - name: Make Gradle wrapper executable
@@ -73,13 +58,22 @@ jobs:
 
       - name: Inject arm64-v8a Cloudflare Tunnel binary (Android DNS patched)
         run: |
+          CF_VERSION="2026.12.2"
+          CF_COMMIT_SHA="73fc76dfd2d2af8e9714d0b31fbb81b95e4f40df"
+          CF_LINUX_ARM64_SHA256="4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947"
           mkdir -p app/src/main/jniLibs/arm64-v8a
           TARGET_BIN="app/src/main/jniLibs/arm64-v8a/libcloudflared.so"
           if [ ! -s "$TARGET_BIN" ] || [ "$(stat -c%s "$TARGET_BIN" 2>/dev/null || echo 0)" -lt 5000000 ]; then
             echo "Building Android DNS-compatible arm64-v8a cloudflared from source..."
             CF_SRC="$RUNNER_TEMP/cloudflared"
             rm -rf "$CF_SRC"
-            if git clone --depth 1 https://github.com/cloudflare/cloudflared.git "$CF_SRC"; then
+            if git clone --depth 1 --branch "$CF_VERSION" https://github.com/cloudflare/cloudflared.git "$CF_SRC"; then
+              CLONED_SHA="$(git -C "$CF_SRC" rev-parse HEAD)"
+              if [ "$CLONED_SHA" != "$CF_COMMIT_SHA" ]; then
+                echo "::error::cloudflared clone HEAD $CLONED_SHA does not match pinned CF_COMMIT_SHA $CF_COMMIT_SHA"
+                exit 1
+              fi
+              echo "Verified cloudflared clone commit: $CLONED_SHA"
               GO_VER=$(grep -E '^go [0-9]+\.[0-9]+' "$CF_SRC/go.mod" | head -n 1 | awk '{print $2}')
               echo "Detected cloudflared go.mod version: ${GO_VER:-latest}"
               if [ -n "$GO_VER" ]; then
@@ -162,12 +156,14 @@ jobs:
                 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 GOTOOLCHAIN=local \
                   go build -trimpath -ldflags="-s -w" -o "$GITHUB_WORKSPACE/$TARGET_BIN" ./cmd/cloudflared
               ) || true
+              [ -s "$TARGET_BIN" ] && sha256sum "$TARGET_BIN" || true
             fi
 
             if [ ! -s "$TARGET_BIN" ] || [ "$(stat -c%s "$TARGET_BIN" 2>/dev/null || echo 0)" -lt 5000000 ]; then
               echo "Source build unavailable; falling back to official cloudflared-linux-arm64 release binary..."
               curl -fSL --retry 3 --connect-timeout 20 -o "$TARGET_BIN" \
-                https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64
+                https://github.com/cloudflare/cloudflared/releases/download/${CF_VERSION}/cloudflared-linux-arm64
+              echo "${CF_LINUX_ARM64_SHA256}  $TARGET_BIN" | sha256sum -c -
             fi
           fi
           chmod 755 "$TARGET_BIN"

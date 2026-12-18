@@ -60,14 +60,15 @@ interface ProjectDao {
     suspend fun deleteById(id: String)
 }
 
-@Database(entities = [ProjectEntity::class], version = 1, exportSchema = false)
+@Database(entities = [ProjectEntity::class], version = 1, exportSchema = true)
 abstract class ScribeDatabase : RoomDatabase() {
     abstract fun projectDao(): ProjectDao
 
     companion object {
         fun create(context: Context): ScribeDatabase =
+            // Future schema changes must bump version and add an explicit Migration via addMigrations(...);
+            // never re-add a destructive-migration fallback, which would silently wipe user projects.
             Room.databaseBuilder(context.applicationContext, ScribeDatabase::class.java, "scribeforge.db")
-                .fallbackToDestructiveMigration(dropAllTables = true)
                 .build()
     }
 }

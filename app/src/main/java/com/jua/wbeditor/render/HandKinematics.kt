@@ -238,6 +238,62 @@ class HandCursorDrawer {
                 canvas.drawPath(stylusAccentBandPath, stylusHighlightPaint)
                 canvas.drawCircle(0f, 0f, 2.8f, stylusHighlightPaint)
             }
+            CursorStyle.PENCIL, CursorStyle.PEN, CursorStyle.CHALK, CursorStyle.BRUSH -> {
+                val opaqueInk = makeOpaque(inkColor)
+                val (barrelColor, collarColor, capColor, tipColor) = when (style) {
+                    CursorStyle.PENCIL -> listOf(0xFFFACC15.toInt(), 0xFFE6C29F.toInt(), 0xFFFB7185.toInt(), 0xFF334155.toInt())
+                    CursorStyle.PEN -> listOf(0xFF1E293B.toInt(), 0xFFFBBF24.toInt(), 0xFF94A3B8.toInt(), opaqueInk)
+                    CursorStyle.CHALK -> listOf(opaqueInk, opaqueInk, opaqueInk, opaqueInk)
+                    else -> listOf(0xFFB45309.toInt(), 0xFFCBD5E1.toInt(), 0xFF78350F.toInt(), opaqueInk)
+                }
+                canvas.save()
+                canvas.translate(6f + liftArc * 12f, 8f + liftArc * 14f)
+                canvas.drawPath(markerBarrelPath, shadowPaint)
+                canvas.drawPath(palmPath, shadowPaint)
+                canvas.restore()
+
+                canvas.drawPath(palmPath, skinPaint)
+                canvas.drawPath(palmPath, skinStrokePaint)
+                canvas.drawPath(lowerFingersPath, skinShadePaint)
+                canvas.drawPath(lowerFingersPath, skinStrokePaint)
+
+                nibPaint.color = tipColor
+                markerBodyPaint.color = barrelColor
+                markerAccentPaint.color = collarColor
+                canvas.drawPath(nibConePath, nibPaint)
+                canvas.drawPath(markerBarrelPath, markerBodyPaint)
+                canvas.drawPath(markerCollarPath, markerAccentPaint)
+                markerAccentPaint.color = capColor
+                canvas.drawPath(markerEndCapPath, markerAccentPaint)
+                canvas.drawPath(markerBarrelPath, markerOutlinePaint)
+                markerBodyPaint.color = 0xFFF8FAFC.toInt()
+
+                canvas.drawPath(thumbPath, skinShadePaint)
+                canvas.drawPath(thumbPath, skinStrokePaint)
+                canvas.drawPath(indexFingerPath, skinPaint)
+                canvas.drawPath(indexFingerPath, skinStrokePaint)
+                canvas.drawPath(cuffPath, cuffPaint)
+            }
+            CursorStyle.FINGER -> {
+                canvas.save()
+                canvas.translate(5f + liftArc * 10f, 7f + liftArc * 12f)
+                canvas.drawPath(palmPath, shadowPaint)
+                canvas.drawPath(indexFingerPath, shadowPaint)
+                canvas.restore()
+
+                canvas.drawPath(palmPath, skinPaint)
+                canvas.drawPath(palmPath, skinStrokePaint)
+                canvas.drawPath(lowerFingersPath, skinShadePaint)
+                canvas.drawPath(lowerFingersPath, skinStrokePaint)
+                canvas.drawPath(thumbPath, skinShadePaint)
+                canvas.drawPath(thumbPath, skinStrokePaint)
+                canvas.save()
+                canvas.translate(-22f, -18f)
+                canvas.drawPath(indexFingerPath, skinPaint)
+                canvas.drawPath(indexFingerPath, skinStrokePaint)
+                canvas.restore()
+                canvas.drawPath(cuffPath, cuffPaint)
+            }
             CursorStyle.NONE -> Unit
         }
         canvas.restore()

@@ -89,7 +89,12 @@ data class OverrideSpec(
     val speed: NumericConstraint? = null,
     val durationSec: NumericConstraint? = null,
     val movement: NumericConstraint? = null,
-    val zoom: NumericConstraint? = null
+    val zoom: NumericConstraint? = null,
+    val sfxVolume: NumericConstraint? = null,
+    val writeVolume: NumericConstraint? = null,
+    val transitionVolume: NumericConstraint? = null,
+    val cameraVolume: NumericConstraint? = null,
+    val eraseVolume: NumericConstraint? = null
 ) {
     val isEmpty: Boolean
         get() = themeName == null && bgColorArgb == null && colorArgb == null && accentArgb == null &&
@@ -97,7 +102,8 @@ data class OverrideSpec(
             fontSize == null && counterSize == null && universalSize == null && strokeWidth == null &&
             chartScale == null && chartSize == null && textStyle == null && easing == null &&
             sfx == null && fillMode == null && speed == null && durationSec == null &&
-            movement == null && zoom == null
+            movement == null && zoom == null && sfxVolume == null && writeVolume == null &&
+            transitionVolume == null && cameraVolume == null && eraseVolume == null
 
     fun merge(other: OverrideSpec?): OverrideSpec {
         if (other == null || other.isEmpty) return this
@@ -123,7 +129,12 @@ data class OverrideSpec(
             speed = speed?.merge(other.speed) ?: other.speed,
             durationSec = durationSec?.merge(other.durationSec) ?: other.durationSec,
             movement = movement?.merge(other.movement) ?: other.movement,
-            zoom = zoom?.merge(other.zoom) ?: other.zoom
+            zoom = zoom?.merge(other.zoom) ?: other.zoom,
+            sfxVolume = sfxVolume?.merge(other.sfxVolume) ?: other.sfxVolume,
+            writeVolume = writeVolume?.merge(other.writeVolume) ?: other.writeVolume,
+            transitionVolume = transitionVolume?.merge(other.transitionVolume) ?: other.transitionVolume,
+            cameraVolume = cameraVolume?.merge(other.cameraVolume) ?: other.cameraVolume,
+            eraseVolume = eraseVolume?.merge(other.eraseVolume) ?: other.eraseVolume
         )
     }
 
@@ -150,6 +161,11 @@ data class OverrideSpec(
         durationSec?.let { add("duration:${it.formatValue("s")}") }
         movement?.let { add("move:${it.formatValue()}") }
         zoom?.let { add("zoom:${it.formatValue()}") }
+        sfxVolume?.let { add("sfx_volume:${it.formatValue()}") }
+        writeVolume?.let { add("write_volume:${it.formatValue()}") }
+        transitionVolume?.let { add("transition_volume:${it.formatValue()}") }
+        cameraVolume?.let { add("camera_volume:${it.formatValue()}") }
+        eraseVolume?.let { add("erase_volume:${it.formatValue()}") }
     }
 }
 
@@ -179,7 +195,12 @@ object OverrideScriptHelper {
         "duration", "duration_min", "duration_max", "dur", "dur_min", "dur_max",
         "in", "in_min", "in_max",
         "move", "move_min", "move_max", "movement", "movement_min", "movement_max", "motion", "motion_min", "motion_max",
-        "zoom", "zoom_min", "zoom_max"
+        "zoom", "zoom_min", "zoom_max",
+        "sfx_volume", "sfx_gain", "volume", "gain",
+        "write_volume", "scribble_volume", "write_gain", "scribble_gain",
+        "transition_volume", "transition_gain",
+        "camera_volume", "camera_gain",
+        "erase_volume", "erase_gain"
     )
 
     fun isSupportedOverrideKey(rawKey: String): Boolean = rawKey.lowercase(Locale.US) in supportedKeys
@@ -219,6 +240,11 @@ object OverrideScriptHelper {
         var durationSec: NumericConstraint? = null
         var movement: NumericConstraint? = null
         var zoom: NumericConstraint? = null
+        var sfxVolume: NumericConstraint? = null
+        var writeVolume: NumericConstraint? = null
+        var transitionVolume: NumericConstraint? = null
+        var cameraVolume: NumericConstraint? = null
+        var eraseVolume: NumericConstraint? = null
 
         fun mergeNum(cur: NumericConstraint?, next: NumericConstraint?): NumericConstraint? =
             if (cur == null) next else cur.merge(next)
@@ -286,6 +312,12 @@ object OverrideScriptHelper {
                 "zoom_min" -> parseNumberValue(value)?.let { zoom = mergeNum(zoom, NumericConstraint(min = it)) }
                 "zoom_max" -> parseNumberValue(value)?.let { zoom = mergeNum(zoom, NumericConstraint(max = it)) }
 
+                "sfx_volume", "sfx_gain", "volume", "gain" -> sfxVolume = mergeNum(sfxVolume, parseVolumeConstraint(value))
+                "write_volume", "scribble_volume", "write_gain", "scribble_gain" -> writeVolume = mergeNum(writeVolume, parseVolumeConstraint(value))
+                "transition_volume", "transition_gain" -> transitionVolume = mergeNum(transitionVolume, parseVolumeConstraint(value))
+                "camera_volume", "camera_gain" -> cameraVolume = mergeNum(cameraVolume, parseVolumeConstraint(value))
+                "erase_volume", "erase_gain" -> eraseVolume = mergeNum(eraseVolume, parseVolumeConstraint(value))
+
                 else -> {
                     diagnostics?.add(
                         Diagnostic(
@@ -323,7 +355,12 @@ object OverrideScriptHelper {
             speed = speed,
             durationSec = durationSec,
             movement = movement,
-            zoom = zoom
+            zoom = zoom,
+            sfxVolume = sfxVolume,
+            writeVolume = writeVolume,
+            transitionVolume = transitionVolume,
+            cameraVolume = cameraVolume,
+            eraseVolume = eraseVolume
         )
     }
 
@@ -380,6 +417,27 @@ object OverrideScriptHelper {
             }
         }
         val fixed = parseDurationValueSec(cleaned) ?: return null
+        return NumericConstraint(fixed = fixed)
+    }
+
+    fun parseVolumeConstraint(raw: String): NumericConstraint? {
+        val cleaned = raw.trim()
+        if (cleaned.isEmpty()) return null
+        val sep = findRangeSeparator(cleaned)
+        if (sep != null) {
+            val (sepIdx, sepLen) = sep
+            val leftRaw = cleaned.substring(0, sepIdx).trim()
+            val rightRaw = cleaned.substring(sepIdx + sepLen).trim()
+            val lo = if (leftRaw.isNotEmpty()) parseVolumeGain(leftRaw) else null
+            val hi = if (rightRaw.isNotEmpty()) parseVolumeGain(rightRaw) else null
+            if (lo == null && hi == null) return null
+            return if (lo != null && hi != null) {
+                NumericConstraint(min = minOf(lo, hi), max = maxOf(lo, hi))
+            } else {
+                NumericConstraint(min = lo, max = hi)
+            }
+        }
+        val fixed = parseVolumeGain(cleaned) ?: return null
         return NumericConstraint(fixed = fixed)
     }
 

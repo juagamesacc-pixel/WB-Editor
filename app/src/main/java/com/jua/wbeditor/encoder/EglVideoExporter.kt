@@ -85,8 +85,6 @@ class EglVideoExporter(
             )
 
             val svgMap = mutableMapOf<String, com.jua.wbeditor.svg.BakedSvg>()
-            val assetsDir = File(context.filesDir, "projects/$projectId/assets").canonicalFile
-            val assetsPrefix = assetsDir.path + File.separator
             for (op in compiled.ops) {
                 when (val p = op.payload) {
                     is OpPayload.DrawSvg -> {
@@ -97,13 +95,7 @@ class EglVideoExporter(
                     }
                     is OpPayload.DrawImage -> {
                         if (!imageMap.containsKey(p.path)) {
-                            val file = listOf(
-                                File(assetsDir, p.path.substringAfterLast('/').substringAfterLast('\\')),
-                                File(assetsDir, p.path)
-                            ).firstOrNull { cand ->
-                                val canon = try { cand.canonicalFile } catch (_: Exception) { null }
-                                canon != null && canon.path.startsWith(assetsPrefix) && canon.exists() && canon.isFile
-                            }
+                            val file = svgRepo.resolveImageFile(projectId, p.path)
                             if (file != null) {
                                 decodeSampledBitmap(file, 1920)?.let { bmp ->
                                     imageMap[p.path] = bmp

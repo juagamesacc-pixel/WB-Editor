@@ -595,6 +595,170 @@ class DslCompilerTest {
         val children = (formula as FormulaNode.Row).children
         assertTrue(children.first() is FormulaNode.Fraction)
     }
+
+    @Test
+    fun `sfx none disables sfx per element, per scene, via @sfx, and via override`() {
+        val perElement = """
+            @scene s1
+              #id:a draw icon:rocket at (400, 400) sfx:none in 0.8s
+              text "Hello" at (400, 600) style:write sfx:none in 0.8s
+              camera to #a sfx:none in 0.5s
+              erase #a sfx:none in 0.4s
+              transition fade sfx:none in 0.4s
+        """.trimIndent()
+        val tlElement = DslCompiler.compile(perElement)
+        assertTrue("Expected no SFX events when sfx:none on every command, got ${tlElement.sfxEvents}", tlElement.sfxEvents.isEmpty())
+
+        val perScene = """
+            @scene s1 | sfx:none
+              #id:a draw icon:rocket at (400, 400) in 0.8s
+              text "Hello" at (400, 600) style:write in 0.8s
+              camera to #a in 0.5s
+              erase all in 0.4s
+        """.trimIndent()
+        val tlScene = DslCompiler.compile(perScene)
+        assertTrue("Expected no SFX events when @scene has sfx:none, got ${tlScene.sfxEvents}", tlScene.sfxEvents.isEmpty())
+
+        val headerSfx = """
+            @sfx none
+            @scene s1
+              #id:a draw icon:rocket at (400, 400) in 0.8s
+              text "Hello" at (400, 600) style:write in 0.8s
+        """.trimIndent()
+        val tlHeader = DslCompiler.compile(headerSfx)
+        assertTrue("Expected no SFX events when @sfx none is set, got ${tlHeader.sfxEvents}", tlHeader.sfxEvents.isEmpty())
+
+        val overrideSfx = """
+            @scene s1
+              #id:a draw icon:rocket at (400, 400) in 0.8s
+              camera to #a in 0.5s
+              erase all in 0.4s
+            override sfx:none
+        """.trimIndent()
+        val tlOverride = DslCompiler.compile(overrideSfx)
+        assertTrue("Expected no SFX events with override sfx:none, got ${tlOverride.sfxEvents}", tlOverride.sfxEvents.isEmpty())
+    }
+
+    @Test
+    fun `granular sfx volume and category overrides control event gains and zero silences`() {
+        val perCmd = """
+            @scene s1
+              #id:a draw icon:rocket at (400, 400) volume:0.25 in 0.8s
+              text "Hello" at (400, 600) style:write gain:40% in 0.8s
+              sfx chime volume:0.9 in 0.3s
+              camera to #a sfx_volume:0.15 in 0.5s
+              erase #a volume:0 in 0.4s
+              transition wipe_left volume:0.35 in 0.4s
+        """.trimIndent()
+        val tl = DslCompiler.compile(perCmd)
+        assertEquals(5, tl.sfxEvents.size)
+        assertEquals(0.25f, tl.sfxEvents[0].gain, 0.01f)
+        assertEquals(0.40f, tl.sfxEvents[1].gain, 0.01f)
+        assertEquals(0.90f, tl.sfxEvents[2].gain, 0.01f)
+        assertEquals(0.15f, tl.sfxEvents[3].gain, 0.01f)
+        assertEquals(0.35f, tl.sfxEvents[4].gain, 0.01f)
+
+        val categoryOverrides = """
+            @scene s1
+              #id:a draw icon:rocket at (400, 400) in 0.8s
+              text "Pop" at (400, 600) style:pop in 0.5s
+              camera to #a in 0.5s
+              erase #a in 0.4s
+              transition wipe_left in 0.4s
+            override sfx_volume:0.8 write_volume:0.15 camera_volume:0.1 erase_volume:0.2 transition_volume:0.3
+        """.trimIndent()
+        val tlCat = DslCompiler.compile(categoryOverrides)
+        assertEquals(5, tlCat.sfxEvents.size)
+        assertEquals(0.15f, tlCat.sfxEvents[0].gain, 0.01f) // draw SCRIBBLE -> write_volume
+        assertEquals(0.80f, tlCat.sfxEvents[1].gain, 0.01f) // text POP -> sfx_volume
+        assertEquals(0.10f, tlCat.sfxEvents[2].gain, 0.01f) // camera -> camera_volume
+        assertEquals(0.20f, tlCat.sfxEvents[3].gain, 0.01f) // erase -> erase_volume
+        assertEquals(0.30f, tlCat.sfxEvents[4].gain, 0.01f) // transition -> transition_volume
+    }
+
+    @Test
+    fun `expanded icon, shape, theme, and hand catalogs have no duplicates and compile cleanly`() {
+        val names = com.jua.wbeditor.svg.BundledIconCatalog.iconNames
+        assertEquals("Expected zero duplicate icon names", names.size, names.distinct().size)
+        assertTrue(names.size >= 115)
+        for (expected in listOf("tree", "car", "graduation_cap", "stethoscope", "music_note", "medal", "arrow_left", "doctor", "scissors", "molecule")) {
+            assertTrue("Missing bundled icon '$expected'", expected in names)
+        }
+
+        val script = """
+            @canvas 1920x1080
+            @theme cyber_neon
+            @hand chalk
+            @scene catalog_check
+              shape thought_bubble at (300, 300) size:(260, 160) in 0.5s
+              shape banner at (700, 300) size:(320, 100) in 0.5s
+              shape cylinder at (1100, 300) size:(180, 200) in 0.5s
+              shape blob at (1500, 300) size:(220, 180) in 0.5s
+              shape chevron at (400, 650) size:(240, 120) in 0.5s
+              shape number_line at (1100, 650) size:(800, 80) points:9 in 0.6s
+              draw icon:scissors "Cas9" at (300, 880) in 0.5s
+        """.trimIndent()
+        val tl = DslCompiler.compile(script)
+        assertTrue("Expected zero errors, got ${tl.diagnostics}", tl.diagnostics.none { it.severity == DiagnosticSeverity.ERROR })
+        assertEquals(7, tl.ops.size)
+    }
+
+    @Test
+    fun `science pack icons, charts, shapes, and themes compile cleanly`() {
+        val names = com.jua.wbeditor.svg.BundledIconCatalog.iconNames
+        assertTrue(names.size >= 145)
+        for (expected in listOf(
+            "mitochondria", "nucleus", "chloroplast", "bacteria", "neuron", "heart_anatomical",
+            "beaker", "bunsen_burner", "pipette", "petri_dish", "radiation",
+            "protractor", "geometry_compass", "pi",
+            "resistor", "capacitor", "diode", "prism", "lens", "spring", "pulley", "pendulum"
+        )) {
+            assertTrue("Missing science icon '$expected'", expected in names)
+        }
+
+        val script = """
+            @canvas 1920x1080
+            @theme clinical_lab
+            @hand pen
+            @scene science_check
+              shape coordinate_plane at (360, 320) size:(320, 260) in 0.5s
+              shape magnifier at (760, 320) size:(180, 180) in 0.4s
+              shape resistor at (1100, 280) size:(220, 90) in 0.4s
+              shape capacitor at (1460, 280) size:(180, 110) in 0.4s
+              shape spring_coil at (1100, 460) size:(240, 100) cycles:4 in 0.4s
+              shape lens_convex at (1460, 480) size:(100, 220) in 0.4s
+              shape prism at (1720, 480) size:(180, 180) in 0.4s
+              chart scatter [1:2.1, 2:3.9, 3:6.2, 4:8.1] at (360, 780) size:(420, 260) in 0.6s
+              chart histogram [0-10:4, 10-20:9, 20-30:6, 30-40:2] at (960, 780) size:(420, 260) in 0.6s
+              chart box_plot [A:12, B:18, C:24, D:31, E:45] at (1560, 780) size:(420, 260) in 0.6s
+              transition fade in 0.4s
+            @scene bio_check | theme:nature_doc
+              draw icon:mitochondria "Powerhouse" at (480, 540) in 0.5s
+              draw icon:chloroplast "Plastid" at (960, 540) in 0.5s
+        """.trimIndent()
+        val tl = DslCompiler.compile(script)
+        assertTrue("Expected zero errors, got ${tl.diagnostics}", tl.diagnostics.none { it.severity == DiagnosticSeverity.ERROR })
+        assertEquals(12, tl.ops.size)
+    }
+
+    @Test
+    fun `custom sfx file and scene music volume compile without warnings`() {
+        val script = """
+            @canvas 1920x1080
+            @scene audio_test | music:"downloads/bgm.mp3" | music_volume:0.65 | voice_file:"narration.mp3" | voice_volume:0.9
+              text "Sound Check" at (960, 540) in 0.5s
+              sfx "explosion.mp3" volume:0.8
+        """.trimIndent()
+        val tl = DslCompiler.compile(script)
+        assertTrue("Expected zero warnings/errors, got ${tl.diagnostics}", tl.diagnostics.isEmpty())
+        assertEquals("downloads/bgm.mp3", tl.scenes.first().musicPath)
+        assertEquals(0.65f, tl.scenes.first().musicVolume, 0.01f)
+        assertEquals(0.9f, tl.scenes.first().voiceVolume, 0.01f)
+        val customSfx = tl.sfxEvents.firstOrNull { it.kind == SfxKind.CUSTOM }
+        assertNotNull(customSfx)
+        assertEquals("explosion.mp3", customSfx?.customPath)
+        assertEquals(0.8f, customSfx?.gain ?: 0f, 0.01f)
+    }
 }
 
 

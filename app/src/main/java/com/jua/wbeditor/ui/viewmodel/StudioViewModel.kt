@@ -70,6 +70,13 @@ data class StudioUiState(
     val importedSvgs: List<String> = emptyList(),
     val importedImages: List<String> = emptyList(),
     val importedAudio: List<String> = emptyList(),
+    val librarySfx: List<String> = emptyList(),
+    val libraryAudio: List<String> = emptyList(),
+    val downloadsAudio: List<com.jua.wbeditor.audio.DownloadAudioEntry> = emptyList(),
+    val hasAudioPermission: Boolean = false,
+    val libraryItems: List<com.jua.wbeditor.svg.CustomLibraryItem> = emptyList(),
+    val libraryLinked: Boolean = false,
+    val libraryPublicPath: String = "Documents/ScribeForge/Library",
     val stageExpanded: Boolean = false,
     val showGridOverlay: Boolean = false,
     val canUndo: Boolean = false,
@@ -86,6 +93,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private val app = application as ScribeForgeApp
     private val projectRepo = app.projectRepository
     private val svgRepo = app.svgRepo
+    private val persistentLibrary = app.persistentLibrary
 
     private val compilerDispatcher = Dispatchers.Default.limitedParallelism(1)
     private val assetIoDispatcher = Dispatchers.IO.limitedParallelism(2)
@@ -184,8 +192,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             val entity = projectRepo.getProject(projectId) ?: return@launch
             val cursor = CursorStyle.fromDsl(entity.defaultCursor)
             val svgs = withContext(assetIoDispatcher) { svgRepo.listProjectSvgs(projectId) }
-            val imgs = projectRepo.listProjectImages(projectId)
-            val audio = projectRepo.listProjectAudio(projectId)
+            val imgs = (projectRepo.listProjectImages(projectId) + persistentLibrary.listLibraryImages()).distinct().sorted()
+            val audio = (projectRepo.listProjectAudio(projectId) + persistentLibrary.listLibraryAudio()).distinct().sorted()
+            val libSfx = persistentLibrary.listLibrarySfx()
+            val libAudio = persistentLibrary.listLibraryAudio()
+            val hasAudioPerm = com.jua.wbeditor.audio.DownloadsAudioScanner.hasAudioReadPermission(app)
+            val dlAudio = withContext(assetIoDispatcher) {
+                com.jua.wbeditor.audio.DownloadsAudioScanner.listDownloadsAudio(app, extensionFilter = "mp3")
+            }
+            val libItems = persistentLibrary.listCustomItems()
             undoStack.clear()
             redoStack.clear()
             lastUndoPushMs = 0L
@@ -203,6 +218,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     importedSvgs = svgs,
                     importedImages = imgs,
                     importedAudio = audio,
+                    librarySfx = libSfx,
+                    libraryAudio = libAudio,
+                    downloadsAudio = dlAudio,
+                    hasAudioPermission = hasAudioPerm,
+                    libraryItems = libItems,
+                    libraryLinked = persistentLibrary.linkedTreeUri() != null,
+                    libraryPublicPath = persistentLibrary.publicRelativeRoot,
                     isPlaying = false,
                     selectedOpId = null,
                     canUndo = false,
@@ -650,6 +672,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             val fileName = resolveDisplayName(uri) ?: "custom_${System.currentTimeMillis() % 10000}.svg"
             val result = projectRepo.importSvgFromUri(pid, uri, fileName)
             result.onSuccess { savedName ->
+                withContext(assetIoDispatcher) {
+                    app.contentResolver.openInputStream(uri)?.use { it.readBytes() }?.let { bytes ->
+                        persistentLibrary.addSvg(savedName, bytes)
+                    }
+                }
                 val list = withContext(assetIoDispatcher) { svgRepo.listProjectSvgs(pid) }
                 val baked = withContext(assetIoDispatcher) {
                     svgRepo.getOrBake(AssetRef.SvgFile(savedName), naturalOrder = true, projectId = pid)
@@ -659,7 +686,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         importedSvgs = list,
                         previewedSvg = baked,
                         previewedAssetName = savedName,
-                        statusToast = "Imported $savedName"
+                        statusToast = "Saved $savedName to project & public library"
                     )
                 }
             }.onFailure { err ->
@@ -675,11 +702,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             val fileName = resolveDisplayName(uri) ?: "photo_${System.currentTimeMillis() % 10000}.png"
             val result = projectRepo.importImageFromUri(pid, uri, fileName)
             result.onSuccess { savedName ->
-                val list = projectRepo.listProjectImages(pid)
+                withContext(assetIoDispatcher) {
+                    app.contentResolver.openInputStream(uri)?.use { it.readBytes() }?.let { bytes ->
+                        persistentLibrary.addImage(savedName, bytes)
+                    }
+                }
+                val list = (projectRepo.listProjectImages(pid) + persistentLibrary.listLibraryImages()).distinct().sorted()
                 _uiState.update {
                     it.copy(
                         importedImages = list,
-                        statusToast = "Imported photo $savedName"
+                        statusToast = "Saved $savedName to project & public library"
                     )
                 }
             }.onFailure { err ->
@@ -688,23 +720,171 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun importAudioUri(uri: Uri) {
+    fun importAudioUri(uri: Uri, asSfx: Boolean = false) {
         val pid = _uiState.value.projectId
         if (pid.isEmpty()) return
         viewModelScope.launch {
             val fileName = resolveDisplayName(uri) ?: "track_${System.currentTimeMillis() % 10000}.mp3"
-            val result = projectRepo.importAudioFromUri(pid, uri, fileName)
-            result.onSuccess { savedName ->
-                val list = projectRepo.listProjectAudio(pid)
-                _uiState.update {
-                    it.copy(
-                        importedAudio = list,
-                        statusToast = "Imported music $savedName"
-                    )
+            val bytesResult = withContext(assetIoDispatcher) {
+                runCatching {
+                    app.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: throw IllegalStateException("Could not read audio file")
+                }
+            }
+            bytesResult.onSuccess { bytes ->
+                if (asSfx) {
+                    val savedSfx = withContext(assetIoDispatcher) { persistentLibrary.addSfx(fileName, bytes) }
+                    savedSfx.onSuccess { savedName ->
+                        _uiState.update {
+                            it.copy(
+                                librarySfx = persistentLibrary.listLibrarySfx(),
+                                statusToast = "Saved SFX \"$savedName\" to Library/SFX/"
+                            )
+                        }
+                    }.onFailure { err ->
+                        _uiState.update { it.copy(statusToast = err.message ?: "SFX import failed") }
+                    }
+                } else {
+                    val result = projectRepo.importAudioBytes(pid, bytes, fileName)
+                    result.onSuccess { savedName ->
+                        withContext(assetIoDispatcher) { persistentLibrary.addAudio(savedName, bytes) }
+                        val list = (projectRepo.listProjectAudio(pid) + persistentLibrary.listLibraryAudio()).distinct().sorted()
+                        _uiState.update {
+                            it.copy(
+                                importedAudio = list,
+                                libraryAudio = persistentLibrary.listLibraryAudio(),
+                                statusToast = "Imported music $savedName (saved to Library/Audio/)"
+                            )
+                        }
+                    }.onFailure { err ->
+                        _uiState.update { it.copy(statusToast = err.message ?: "Audio import failed") }
+                    }
                 }
             }.onFailure { err ->
                 _uiState.update { it.copy(statusToast = err.message ?: "Audio import failed") }
             }
+        }
+    }
+
+    fun refreshDownloadsAudio() {
+        viewModelScope.launch {
+            val hasPerm = com.jua.wbeditor.audio.DownloadsAudioScanner.hasAudioReadPermission(app)
+            val entries = withContext(assetIoDispatcher) {
+                com.jua.wbeditor.audio.DownloadsAudioScanner.listDownloadsAudio(app, extensionFilter = "mp3")
+            }
+            _uiState.update {
+                it.copy(
+                    hasAudioPermission = hasPerm,
+                    downloadsAudio = entries,
+                    statusToast = if (hasPerm) "Found ${entries.size} MP3 file(s) in Downloads" else null
+                )
+            }
+        }
+    }
+
+    fun importDownloadAudio(entry: com.jua.wbeditor.audio.DownloadAudioEntry, asSfx: Boolean) {
+        val pid = _uiState.value.projectId
+        if (pid.isEmpty()) return
+        viewModelScope.launch {
+            val readRes = withContext(assetIoDispatcher) {
+                com.jua.wbeditor.audio.DownloadsAudioScanner.readAudioBytes(app, entry.path.ifBlank { entry.uri })
+            }
+            readRes.onSuccess { (origName, bytes) ->
+                if (asSfx) {
+                    val savedSfx = withContext(assetIoDispatcher) { persistentLibrary.addSfx(origName, bytes) }
+                    savedSfx.onSuccess { savedName ->
+                        applySfxToScript(savedName)
+                        _uiState.update {
+                            it.copy(
+                                librarySfx = persistentLibrary.listLibrarySfx(),
+                                statusToast = "Saved SFX \"$savedName\" to Library/SFX/ & inserted"
+                            )
+                        }
+                    }.onFailure { err ->
+                        _uiState.update { it.copy(statusToast = err.message ?: "SFX save failed") }
+                    }
+                } else {
+                    val projRes = projectRepo.importAudioBytes(pid, bytes, origName)
+                    projRes.onSuccess { savedName ->
+                        withContext(assetIoDispatcher) { persistentLibrary.addAudio(savedName, bytes) }
+                        applyMusicToActiveScene(savedName)
+                        val list = (projectRepo.listProjectAudio(pid) + persistentLibrary.listLibraryAudio()).distinct().sorted()
+                        _uiState.update {
+                            it.copy(
+                                importedAudio = list,
+                                libraryAudio = persistentLibrary.listLibraryAudio(),
+                                statusToast = "Added \"$savedName\" from Downloads to scene & Library/Audio/"
+                            )
+                        }
+                    }.onFailure { err ->
+                        _uiState.update { it.copy(statusToast = err.message ?: "Music import failed") }
+                    }
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(statusToast = err.message ?: "Could not read ${entry.name}") }
+            }
+        }
+    }
+
+    fun applySfxToScript(sfxRef: String) {
+        insertDslSnippet("sfx \"$sfxRef\"")
+        _uiState.update { it.copy(statusToast = "Inserted sfx \"$sfxRef\"") }
+    }
+
+    fun linkExternalLibraryFolder(treeUri: Uri) {
+        viewModelScope.launch {
+            val summary = withContext(assetIoDispatcher) { persistentLibrary.linkTreeUri(treeUri) }
+            refreshLibraryUiState(
+                "Linked external folder (${summary.iconsCount} icons, ${summary.svgsCount} SVGs, ${summary.itemsCount} items; restored ${summary.restoredFromExternal})"
+            )
+        }
+    }
+
+    fun syncExternalLibrary() {
+        viewModelScope.launch {
+            val summary = withContext(assetIoDispatcher) { persistentLibrary.syncFromExternal() }
+            refreshLibraryUiState(
+                "Synced library (${summary.iconsCount} custom icons, ${summary.svgsCount} SVGs, ${summary.itemsCount} items)"
+            )
+        }
+    }
+
+    fun removeLibraryItem(kind: com.jua.wbeditor.svg.LibraryItemKind, name: String) {
+        viewModelScope.launch {
+            withContext(assetIoDispatcher) { persistentLibrary.removeItem(kind, name) }
+            refreshLibraryUiState("Removed $name from persistent library")
+        }
+    }
+
+    fun insertLibraryDslItem(item: com.jua.wbeditor.svg.CustomLibraryItem) {
+        insertSnippetAtCursor(item.dsl)
+        _uiState.update { it.copy(statusToast = "Inserted item '${item.name}'") }
+    }
+
+    private suspend fun refreshLibraryUiState(toast: String) {
+        val pid = _uiState.value.projectId
+        val svgs = withContext(assetIoDispatcher) {
+            if (pid.isNotBlank()) svgRepo.listProjectSvgs(pid) else persistentLibrary.listLibrarySvgs()
+        }
+        val imgs = withContext(assetIoDispatcher) {
+            val proj = if (pid.isNotBlank()) projectRepo.listProjectImages(pid) else emptyList()
+            (proj + persistentLibrary.listLibraryImages()).distinct().sorted()
+        }
+        val audio = withContext(assetIoDispatcher) {
+            val proj = if (pid.isNotBlank()) projectRepo.listProjectAudio(pid) else emptyList()
+            (proj + persistentLibrary.listLibraryAudio()).distinct().sorted()
+        }
+        _uiState.update {
+            it.copy(
+                importedSvgs = svgs,
+                importedImages = imgs,
+                importedAudio = audio,
+                librarySfx = persistentLibrary.listLibrarySfx(),
+                libraryAudio = persistentLibrary.listLibraryAudio(),
+                libraryItems = persistentLibrary.listCustomItems(),
+                libraryLinked = persistentLibrary.linkedTreeUri() != null,
+                statusToast = toast
+            )
         }
     }
 
@@ -850,8 +1030,6 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val (svgs, images) = withContext(assetIoDispatcher) {
             val svgMap = mutableMapOf<String, BakedSvg>()
             val imgMap = mutableMapOf<String, Bitmap>()
-            val assetsDir = File(app.filesDir, "projects/$pid/assets").canonicalFile
-            val assetsPrefix = assetsDir.path.trimEnd(File.separatorChar) + File.separatorChar
             for (op in compiled.ops) {
                 when (val payload = op.payload) {
                     is OpPayload.DrawSvg -> {
@@ -866,14 +1044,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             if (cached != null && !cached.isRecycled) {
                                 imgMap[payload.path] = cached
                             } else {
-                                val cleanRel = payload.path.replace('\\', '/').trimStart('/')
-                                val relFile = File(assetsDir, cleanRel).canonicalFile
-                                val resolvedFile = if (relFile.path.startsWith(assetsPrefix) && relFile.isFile) {
-                                    relFile
-                                } else {
-                                    val byName = File(assetsDir, cleanRel.substringAfterLast('/')).canonicalFile
-                                    if (byName.path.startsWith(assetsPrefix) && byName.isFile) byName else null
-                                }
+                                val resolvedFile = svgRepo.resolveImageFile(pid, payload.path)
                                 resolvedFile?.let { decodeSampledBitmap(it, 1440) }?.let { bmp ->
                                     decodedImageCache[payload.path] = bmp
                                     imgMap[payload.path] = bmp

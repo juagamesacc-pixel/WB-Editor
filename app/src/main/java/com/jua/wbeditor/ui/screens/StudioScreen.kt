@@ -150,7 +150,25 @@ fun StudioScreen(
     val audioPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri != null) viewModel.importAudioUri(uri)
+        if (uri != null) viewModel.importAudioUri(uri, asSfx = false)
+    }
+
+    val sfxPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) viewModel.importAudioUri(uri, asSfx = true)
+    }
+
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        viewModel.refreshDownloadsAudio()
+    }
+
+    val externalFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) viewModel.linkExternalLibraryFolder(uri)
     }
 
     val notificationPermLauncher = rememberLauncherForActivityResult(
@@ -535,6 +553,13 @@ fun StudioScreen(
             importedSvgs = state.importedSvgs,
             importedImages = state.importedImages,
             importedAudio = state.importedAudio,
+            librarySfx = state.librarySfx,
+            libraryAudio = state.libraryAudio,
+            downloadsAudio = state.downloadsAudio,
+            hasAudioPermission = state.hasAudioPermission,
+            libraryItems = state.libraryItems,
+            libraryLinked = state.libraryLinked,
+            libraryPublicPath = state.libraryPublicPath,
             previewedSvg = state.previewedSvg,
             previewedName = state.previewedAssetName,
             onPreviewAsset = viewModel::previewAsset,
@@ -544,6 +569,17 @@ fun StudioScreen(
                 photoPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
             },
             onPickAudio = { audioPickerLauncher.launch(arrayOf("audio/*")) },
+            onPickSfx = { sfxPickerLauncher.launch(arrayOf("audio/*")) },
+            onRequestAudioPermission = {
+                audioPermissionLauncher.launch(com.jua.wbeditor.audio.DownloadsAudioScanner.requiredAudioPermission())
+            },
+            onRefreshDownloadsAudio = viewModel::refreshDownloadsAudio,
+            onImportDownloadAudio = viewModel::importDownloadAudio,
+            onApplySfxToScript = viewModel::applySfxToScript,
+            onLinkExternalFolder = { externalFolderLauncher.launch(null) },
+            onSyncExternalLibrary = viewModel::syncExternalLibrary,
+            onInsertLibraryItem = viewModel::insertLibraryDslItem,
+            onRemoveLibraryItem = viewModel::removeLibraryItem,
             onInsertAsset = { ref, fillMode ->
                 val cx = state.compiled.logicalWidth / 2
                 val cy = state.compiled.logicalHeight / 2

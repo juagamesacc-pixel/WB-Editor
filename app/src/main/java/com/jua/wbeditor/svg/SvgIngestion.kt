@@ -275,13 +275,54 @@ class SvgAssetRepository(private val appAssetsDirProvider: () -> File) {
         return bakeTier2AndroidSvg(key, bytes, naturalOrder)
     }
 
-    fun listProjectSvgs(projectId: String): List<String> {
-        val dir = File(appAssetsDirProvider(), "$projectId/assets")
+    fun evictIcon(name: String) {
+        cache.remove("icon:$name:true")
+        cache.remove("icon:$name:false")
+    }
+
+    fun evictSvg(pathName: String) {
+        cache.snapshot().keys
+            .filter { it.startsWith("svg:") && (it.contains(":$pathName:") || it.contains(":${pathName.substringAfterLast('/')}:")) }
+            .forEach { cache.remove(it) }
+    }
+
+    fun listSharedSvgs(): List<String> {
+        val dir = File(appAssetsDirProvider(), "shared")
         if (!dir.exists()) return emptyList()
         return dir.listFiles { f -> f.isFile && f.extension.equals("svg", ignoreCase = true) }
             ?.map { it.name }
             ?.sorted()
             ?: emptyList()
+    }
+
+    fun listProjectSvgs(projectId: String): List<String> {
+        val dir = File(appAssetsDirProvider(), "$projectId/assets")
+        val proj = if (dir.exists()) {
+            dir.listFiles { f -> f.isFile && f.extension.equals("svg", ignoreCase = true) }
+                ?.map { it.name }
+                ?: emptyList()
+        } else emptyList()
+        return (proj + listSharedSvgs()).distinct().sorted()
+    }
+
+    fun resolveImageFile(projectId: String?, pathName: String): File? {
+        val rootDir = appAssetsDirProvider().canonicalFile
+        val cleanPid = projectId?.takeIf { it.isNotBlank() && !it.contains('/') && !it.contains('\\') && !it.contains("..") }
+        val allowedDirs = buildList {
+            if (cleanPid != null) add(File(rootDir, "$cleanPid/assets").canonicalFile)
+            add(File(rootDir, "shared").canonicalFile)
+        }
+        val normalizedLeaf = pathName.substringAfterLast('/').substringAfterLast('\\')
+        for (dir in allowedDirs) {
+            val prefix = dir.path + File.separator
+            for (rel in listOf(pathName, normalizedLeaf)) {
+                val cand = try { File(dir, rel).canonicalFile } catch (_: Exception) { null } ?: continue
+                if (cand.path.startsWith(prefix) && cand.exists() && cand.isFile) {
+                    return cand
+                }
+            }
+        }
+        return null
     }
 
     private fun bakeBundledIcon(key: String, name: String, naturalOrder: Boolean): BakedSvg {

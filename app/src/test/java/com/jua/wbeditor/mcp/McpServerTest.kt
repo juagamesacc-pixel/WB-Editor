@@ -421,10 +421,14 @@ class McpServerTest {
 
         val tools = result!!.listVal("tools")
         assertNotNull(tools)
-        assertEquals(35, tools!!.size)
+        assertEquals(42, tools!!.size)
 
         @Suppress("UNCHECKED_CAST")
         val toolNames = tools.mapNotNull { (it as? Map<String, Any?>)?.str("name") }
+        assertTrue(toolNames.contains("add_library_item"))
+        assertTrue(toolNames.contains("list_library_items"))
+        assertTrue(toolNames.contains("remove_library_item"))
+        assertTrue(toolNames.contains("sync_external_library"))
         assertTrue(toolNames.contains("search"))
         assertTrue(toolNames.contains("fetch"))
         assertTrue(toolNames.contains("get_dsl_spec"))

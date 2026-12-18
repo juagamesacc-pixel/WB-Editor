@@ -8,6 +8,7 @@ import com.jua.wbeditor.mcp.AndroidMcpBackend
 import com.jua.wbeditor.mcp.McpServerController
 import com.jua.wbeditor.mcp.McpToolRegistry
 import com.jua.wbeditor.mcp.ScreenshotRenderer
+import com.jua.wbeditor.svg.PersistentAssetLibrary
 import com.jua.wbeditor.svg.SvgAssetRepository
 import java.io.File
 
@@ -22,15 +23,19 @@ class ScribeForgeApp : Application() {
     val svgRepo: SvgAssetRepository by lazy {
         SvgAssetRepository { File(filesDir, "projects") }
     }
+    val persistentLibrary: PersistentAssetLibrary by lazy {
+        PersistentAssetLibrary(this, svgRepo)
+    }
     val screenshotRenderer: ScreenshotRenderer by lazy {
         ScreenshotRenderer(this, svgRepo, overrideSettingsRepository)
     }
     val mcpToolRegistry: McpToolRegistry by lazy {
-        McpToolRegistry(AndroidMcpBackend(this, projectRepository, svgRepo, screenshotRenderer, overrideSettingsRepository))
+        McpToolRegistry(AndroidMcpBackend(this, projectRepository, svgRepo, screenshotRenderer, overrideSettingsRepository, persistentLibrary))
     }
 
     override fun onCreate() {
         super.onCreate()
+        persistentLibrary.syncLocalIntoCatalog()
         McpServerController.syncInitialState(this)
     }
 }

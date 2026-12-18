@@ -86,8 +86,6 @@ class ScreenshotRenderer(
 
         val svgMap = mutableMapOf<String, BakedSvg>()
         val imgMap = mutableMapOf<String, Bitmap>()
-        val assetsDir = File(context.filesDir, "projects/$projectId/assets").canonicalFile
-        val assetsPrefix = assetsDir.path + File.separator
 
         try {
             for (op in compiled.ops) {
@@ -100,13 +98,7 @@ class ScreenshotRenderer(
                     }
                     is OpPayload.DrawImage -> {
                         if (!imgMap.containsKey(payload.path)) {
-                            val file = listOf(
-                                File(assetsDir, payload.path.substringAfterLast('/').substringAfterLast('\\')),
-                                File(assetsDir, payload.path)
-                            ).firstOrNull { cand ->
-                                val canon = try { cand.canonicalFile } catch (_: Exception) { null }
-                                canon != null && canon.path.startsWith(assetsPrefix) && canon.exists() && canon.isFile
-                            }
+                            val file = svgRepo.resolveImageFile(projectId, payload.path)
                             if (file != null) {
                                 decodeSampledBitmap(file, 1280)?.let { bmp ->
                                     imgMap[payload.path] = bmp

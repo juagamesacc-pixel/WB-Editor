@@ -66,6 +66,42 @@ interface McpBackend {
     fun readExportVideoBytes(jobId: String? = null): Pair<String, ByteArray>? = null
     suspend fun importAsset(projectId: String, kind: String, filename: String, bytes: ByteArray): Result<String> =
         Result.failure(UnsupportedOperationException("Asset import not supported"))
+    suspend fun addLibraryItem(
+        kind: String,
+        name: String,
+        category: String = "Custom",
+        description: String = "",
+        paths: List<String> = emptyList(),
+        svgText: String? = null,
+        bytes: ByteArray? = null,
+        dsl: String? = null,
+        sourcePath: String? = null
+    ): Result<Map<String, Any?>> =
+        Result.failure(UnsupportedOperationException("Persistent library not supported"))
+    suspend fun listLibraryItems(): Map<String, Any?> = McpJson.obj(
+        "publicPath" to "Documents/ScribeForge/Library",
+        "icons" to emptyList<Any>(),
+        "svgs" to emptyList<String>(),
+        "images" to emptyList<String>(),
+        "items" to emptyList<Any>(),
+        "sfx" to emptyList<String>(),
+        "audio" to emptyList<String>()
+    )
+    suspend fun removeLibraryItem(kind: String, name: String): Boolean = false
+    suspend fun syncExternalLibrary(): Map<String, Any?> = McpJson.obj("synced" to false)
+    suspend fun listDownloadsAudio(extensionFilter: String? = "mp3", query: String? = null): Map<String, Any?> = McpJson.obj(
+        "permissionGranted" to false,
+        "downloadsDir" to "",
+        "count" to 0,
+        "files" to emptyList<Any>()
+    )
+    suspend fun importDownloadsAudio(
+        pathOrName: String,
+        projectId: String? = null,
+        saveToLibrary: String? = null,
+        customName: String? = null
+    ): Result<Map<String, Any?>> =
+        Result.failure(UnsupportedOperationException("Downloads audio import not supported"))
     fun getDefaultOverrideSource(): String? = null
     fun getDefaultOverrides(): OverrideSettingsSnapshot? = null
     fun setDefaultOverrides(script: String): OverrideSettingsSnapshot? = null
@@ -77,7 +113,8 @@ class AndroidMcpBackend(
     private val projectRepo: ProjectRepository,
     private val svgRepo: SvgAssetRepository,
     private val screenshotRenderer: ScreenshotRenderer,
-    val overrideSettingsRepo: com.jua.wbeditor.data.OverrideSettingsRepository? = null
+    val overrideSettingsRepo: com.jua.wbeditor.data.OverrideSettingsRepository? = null,
+    val persistentLibrary: com.jua.wbeditor.svg.PersistentAssetLibrary? = null
 ) : McpBackend {
     override fun getDefaultOverrideSource(): String? = overrideSettingsRepo?.currentScript()
 
@@ -288,6 +325,229 @@ class AndroidMcpBackend(
             else -> Result.failure(IllegalArgumentException("Unsupported asset kind '$kind'. Use svg, image, or audio."))
         }
     }
+
+    override suspend fun addLibraryItem(
+        kind: String,
+        name: String,
+        category: String,
+        description: String,
+        paths: List<String>,
+        svgText: String?,
+        bytes: ByteArray?,
+        dsl: String?,
+        sourcePath: String?
+    ): Result<Map<String, Any?>> {
+        val lib = persistentLibrary
+            ?: return Result.failure(IllegalStateException("Persistent library unavailable"))
+        val parsedKind = com.jua.wbeditor.svg.LibraryItemKind.parse(kind)
+            ?: return Result.failure(IllegalArgumentException("Unsupported kind '$kind'. Use icon, svg, image, item, sfx, or audio."))
+        return when (parsedKind) {
+            com.jua.wbeditor.svg.LibraryItemKind.ICON -> {
+                lib.addIcon(name, category, paths, svgText).map { icon ->
+                    McpJson.obj(
+                        "saved" to true,
+                        "kind" to "icon",
+                        "name" to icon.name,
+                        "category" to icon.category,
+                        "pathCount" to icon.paths.size,
+                        "dslUsage" to "draw icon:${icon.name}",
+                        "publicPath" to "${lib.publicRelativeRoot}/icons/${icon.name}.json"
+                    )
+                }
+            }
+            com.jua.wbeditor.svg.LibraryItemKind.SVG -> {
+                val raw = bytes ?: svgText?.toByteArray(Charsets.UTF_8)
+                    ?: return Result.failure(IllegalArgumentException("Provide 'svgText' or 'contentBase64' for svg"))
+                lib.addSvg(name, raw).map { saved ->
+                    McpJson.obj(
+                        "saved" to true,
+                        "kind" to "svg",
+                        "filename" to saved,
+                        "dslUsage" to "draw svg:\"$saved\"",
+                        "publicPath" to "${lib.publicRelativeRoot}/svgs/$saved"
+                    )
+                }
+            }
+            com.jua.wbeditor.svg.LibraryItemKind.IMAGE -> {
+                val raw = bytes
+                    ?: return Result.failure(IllegalArgumentException("Provide 'contentBase64' for image"))
+                lib.addImage(name, raw).map { saved ->
+                    McpJson.obj(
+                        "saved" to true,
+                        "kind" to "image",
+                        "filename" to saved,
+                        "dslUsage" to "draw image:\"$saved\"",
+                        "publicPath" to "${lib.publicRelativeRoot}/images/$saved"
+                    )
+                }
+            }
+            com.jua.wbeditor.svg.LibraryItemKind.ITEM -> {
+                val snippet = dsl ?: return Result.failure(IllegalArgumentException("Provide 'dsl' snippet for item"))
+                lib.addDslItem(name, category, description, snippet).map { item ->
+                    McpJson.obj(
+                        "saved" to true,
+                        "kind" to "item",
+                        "name" to item.name,
+                        "category" to item.category,
+                        "description" to item.description,
+                        "publicPath" to "${lib.publicRelativeRoot}/items/${item.name}.json"
+                    )
+                }
+            }
+            com.jua.wbeditor.svg.LibraryItemKind.SFX -> {
+                val resolved = resolveAudioBytesForLibrary(bytes, sourcePath, name)
+                    .getOrElse { return Result.failure(it) }
+                lib.addSfx(resolved.first, resolved.second).map { saved ->
+                    McpJson.obj(
+                        "saved" to true,
+                        "kind" to "sfx",
+                        "filename" to saved,
+                        "dslUsage" to "sfx \"$saved\"",
+                        "publicPath" to "${lib.publicRelativeRoot}/SFX/$saved"
+                    )
+                }
+            }
+            com.jua.wbeditor.svg.LibraryItemKind.AUDIO -> {
+                val resolved = resolveAudioBytesForLibrary(bytes, sourcePath, name)
+                    .getOrElse { return Result.failure(it) }
+                lib.addAudio(resolved.first, resolved.second).map { saved ->
+                    McpJson.obj(
+                        "saved" to true,
+                        "kind" to "audio",
+                        "filename" to saved,
+                        "dslUsage" to "@scene s1 | music:\"$saved\"",
+                        "publicPath" to "${lib.publicRelativeRoot}/Audio/$saved"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun resolveAudioBytesForLibrary(
+        bytes: ByteArray?,
+        sourcePath: String?,
+        targetName: String
+    ): Result<Pair<String, ByteArray>> {
+        if (bytes != null) return Result.success(targetName to bytes)
+        val src = sourcePath?.takeIf { it.isNotBlank() }
+            ?: return Result.failure(IllegalArgumentException("Provide 'contentBase64' or 'sourcePath' (e.g. from list_downloads_audio)"))
+        return com.jua.wbeditor.audio.DownloadsAudioScanner.readAudioBytes(context, src).map { (origName, data) ->
+            val ext = origName.substringAfterLast('.', "mp3")
+            val finalName = if (targetName.contains('.')) targetName else "$targetName.$ext"
+            finalName to data
+        }
+    }
+
+    override suspend fun listLibraryItems(): Map<String, Any?> {
+        val lib = persistentLibrary
+        val customIcons = BundledIconCatalog.customIconsList()
+        return McpJson.obj(
+            "publicPath" to (lib?.publicRelativeRoot ?: "Documents/ScribeForge/Library"),
+            "linkedFolderUri" to lib?.linkedTreeUri()?.toString(),
+            "icons" to customIcons.map { McpJson.obj("name" to it.name, "category" to it.category, "dsl" to "draw icon:${it.name}") },
+            "svgs" to (lib?.listLibrarySvgs() ?: emptyList()),
+            "images" to (lib?.listLibraryImages() ?: emptyList()),
+            "items" to (lib?.listCustomItems()?.map {
+                McpJson.obj("name" to it.name, "category" to it.category, "description" to it.description, "dsl" to it.dsl)
+            } ?: emptyList()),
+            "sfx" to (lib?.listLibrarySfx() ?: emptyList()),
+            "audio" to (lib?.listLibraryAudio() ?: emptyList())
+        )
+    }
+
+    override suspend fun listDownloadsAudio(extensionFilter: String?, query: String?): Map<String, Any?> {
+        val permitted = com.jua.wbeditor.audio.DownloadsAudioScanner.hasAudioReadPermission(context)
+        val entries = com.jua.wbeditor.audio.DownloadsAudioScanner.listDownloadsAudio(context, extensionFilter, query)
+        return McpJson.obj(
+            "permissionGranted" to permitted,
+            "downloadsDir" to com.jua.wbeditor.audio.DownloadsAudioScanner.downloadsDirectory().absolutePath,
+            "count" to entries.size,
+            "files" to entries.map { e ->
+                McpJson.obj(
+                    "name" to e.name,
+                    "path" to e.path,
+                    "uri" to e.uri,
+                    "sizeBytes" to e.sizeBytes,
+                    "durationMs" to e.durationMs,
+                    "mimeType" to e.mimeType,
+                    "musicDsl" to "music:\"${e.path}\"",
+                    "sfxDsl" to "sfx \"${e.path}\""
+                )
+            }
+        )
+    }
+
+    override suspend fun importDownloadsAudio(
+        pathOrName: String,
+        projectId: String?,
+        saveToLibrary: String?,
+        customName: String?
+    ): Result<Map<String, Any?>> {
+        val (origName, data) = com.jua.wbeditor.audio.DownloadsAudioScanner.readAudioBytes(context, pathOrName)
+            .getOrElse { return Result.failure(it) }
+        val targetName = customName?.takeIf { it.isNotBlank() }?.let {
+            if (it.contains('.')) it else "$it.${origName.substringAfterLast('.', "mp3")}"
+        } ?: origName
+
+        var projectSaved: String? = null
+        if (!projectId.isNullOrBlank()) {
+            projectSaved = projectRepo.importAudioBytes(projectId, data, targetName)
+                .getOrElse { return Result.failure(it) }
+        }
+
+        var librarySaved: String? = null
+        var libraryPath: String? = null
+        val lib = persistentLibrary
+        if (lib != null && !saveToLibrary.isNullOrBlank()) {
+            when (saveToLibrary.trim().lowercase(Locale.US)) {
+                "sfx" -> {
+                    librarySaved = lib.addSfx(targetName, data).getOrElse { return Result.failure(it) }
+                    libraryPath = "${lib.publicRelativeRoot}/SFX/$librarySaved"
+                }
+                "audio", "music" -> {
+                    librarySaved = lib.addAudio(targetName, data).getOrElse { return Result.failure(it) }
+                    libraryPath = "${lib.publicRelativeRoot}/Audio/$librarySaved"
+                }
+                else -> return Result.failure(IllegalArgumentException("saveToLibrary must be 'sfx' or 'audio'"))
+            }
+        }
+
+        return Result.success(
+            McpJson.obj(
+                "imported" to true,
+                "filename" to (librarySaved ?: projectSaved ?: targetName),
+                "projectId" to projectId,
+                "projectAsset" to projectSaved,
+                "librarySaved" to librarySaved,
+                "libraryPath" to libraryPath,
+                "dslMusicUsage" to "@scene s1 | music:\"${librarySaved ?: projectSaved ?: targetName}\"",
+                "dslSfxUsage" to "sfx \"${librarySaved ?: projectSaved ?: targetName}\""
+            )
+        )
+    }
+
+    override suspend fun removeLibraryItem(kind: String, name: String): Boolean {
+        val lib = persistentLibrary ?: return false
+        val parsed = com.jua.wbeditor.svg.LibraryItemKind.parse(kind) ?: return false
+        return lib.removeItem(parsed, name)
+    }
+
+    override suspend fun syncExternalLibrary(): Map<String, Any?> {
+        val lib = persistentLibrary ?: return McpJson.obj("synced" to false)
+        val summary = lib.syncFromExternal()
+        return McpJson.obj(
+            "synced" to true,
+            "iconsCount" to summary.iconsCount,
+            "svgsCount" to summary.svgsCount,
+            "imagesCount" to summary.imagesCount,
+            "itemsCount" to summary.itemsCount,
+            "sfxCount" to summary.sfxCount,
+            "audioCount" to summary.audioCount,
+            "restoredFromExternal" to summary.restoredFromExternal,
+            "publicPath" to summary.publicPath,
+            "linkedFolderUri" to summary.linkedFolderUri
+        )
+    }
 }
 
 class McpToolRegistry(private val backend: McpBackend) {
@@ -466,18 +726,25 @@ class McpToolRegistry(private val backend: McpBackend) {
                         "5. Visually verify composition with render_screenshot or render_storyboard (showOpBounds:true).",
                         "6. Export final MP4 via export_project_video and poll get_export_status."
                     ),
-                    "overrideGuide" to "Universal override directive: place 'override <key:val|min..max> ...' anywhere or at the bottom of the script to override/clamp icon_scale, icon_size, font_size, counter_size, size, stroke, chart_scale, chart_size, speed, duration, in, move, zoom, theme, bg, color, accent, font, hand, anim, ease, sfx, outline. Manage global defaults across all projects via get_default_overrides, set_default_overrides, and reset_default_overrides.",
+                    "overrideGuide" to "Universal override directive: place 'override <key:val|min..max> ...' anywhere or at the bottom of the script to override/clamp icon_scale, icon_size, font_size, counter_size, size, stroke, chart_scale, chart_size, speed, duration, in, move, zoom, theme, bg, color, accent, font, hand, anim, ease, sfx, sfx_volume, write_volume, transition_volume, camera_volume, erase_volume, outline. Manage global defaults across all projects via get_default_overrides, set_default_overrides, and reset_default_overrides.",
                     "defaultOverrides" to (backend.getDefaultOverrideSource() ?: ""),
                     "defaultOverrideBadges" to (backend.getDefaultOverrides()?.parseResult?.summaryBadges ?: emptyList<String>()),
                     "overlapCheckHint" to "Every compile/edit tool returns overlapCount and overlaps[].culpritSegments showing the exact offending tokens (at (x,y), scale:, or colliding caption).",
-                    "themes" to listOf("whiteboard_modern", "warm_paper", "dark_slate"),
+                    "themes" to listOf(
+                        "whiteboard_modern", "warm_paper", "dark_slate", "notebook_paper", "notebook_dark",
+                        "chalkboard", "blueprint", "kraft_paper", "midnight_oled",
+                        "pastel_kids", "bold_comic", "minimal_corporate", "cyber_neon", "sepia_vintage", "mint_studio",
+                        "clinical_lab", "nature_doc"
+                    ),
                     "fonts" to listOf("sans", "serif", "mono", "hand", "condensed"),
-                    "hands" to listOf("marker", "stylus", "none"),
-                    "charts" to listOf("bar", "hbar", "donut", "pie", "line", "area", "table"),
-                    "textStyles" to listOf("write", "type", "pop", "highlight", "fade"),
-                    "transitions" to listOf("wipe_left", "wipe_right", "push_left", "push_right", "fade", "zoom_out", "none"),
-                    "sfx" to listOf("whoosh", "pop", "chime", "tick", "scribble", "swipe", "erase", "none"),
-                    "easings" to listOf("linear", "cubic_out", "cubic_in_out", "back_out", "spring")
+                    "hands" to com.jua.wbeditor.dsl.CursorStyle.entries.map { it.dslName },
+                    "charts" to com.jua.wbeditor.dsl.ChartKind.entries.map { it.dslName },
+                    "shapes" to com.jua.wbeditor.dsl.ShapeKind.entries.map { it.dslName },
+                    "textStyles" to com.jua.wbeditor.dsl.TextAnimStyle.entries.map { it.dslName },
+                    "transitions" to com.jua.wbeditor.dsl.TransitionKind.entries.map { it.dslName },
+                    "sfx" to com.jua.wbeditor.dsl.SfxKind.entries.map { it.dslName },
+                    "easings" to com.jua.wbeditor.dsl.EasingType.entries.map { it.dslName },
+                    "boardPatterns" to com.jua.wbeditor.dsl.BoardPattern.entries.map { it.dslName }
                 )
             )
 
@@ -506,7 +773,8 @@ class McpToolRegistry(private val backend: McpBackend) {
             "list_icons" -> {
                 val category = args.str("category")
                 val query = args.str("query")
-                val filtered = BundledIconCatalog.icons.filter { icon ->
+                val customNames = BundledIconCatalog.customIconsList().map { it.name.lowercase(Locale.US) }.toSet()
+                val filtered = BundledIconCatalog.allIcons().filter { icon ->
                     (category == null || icon.category.equals(category, ignoreCase = true)) &&
                         (query == null || icon.name.contains(query, true) || icon.category.contains(query, true))
                 }
@@ -514,7 +782,27 @@ class McpToolRegistry(private val backend: McpBackend) {
                     McpJson.obj(
                         "categories" to BundledIconCatalog.categories,
                         "count" to filtered.size,
-                        "icons" to filtered.map { McpJson.obj("name" to it.name, "category" to it.category) }
+                        "customCount" to customNames.size,
+                        "icons" to filtered.map {
+                            McpJson.obj(
+                                "name" to it.name,
+                                "category" to it.category,
+                                "source" to if (it.name.lowercase(Locale.US) in customNames) "custom" else "bundled"
+                            )
+                        }
+                    )
+                )
+            }
+
+            "list_shapes" -> {
+                val query = args.str("query")
+                val allShapes = com.jua.wbeditor.dsl.ShapeKind.entries.filter { shape ->
+                    query == null || shape.dslName.contains(query, true)
+                }
+                textToolResult(
+                    McpJson.obj(
+                        "count" to allShapes.size,
+                        "shapes" to allShapes.map { it.dslName }
                     )
                 )
             }
@@ -738,10 +1026,14 @@ class McpToolRegistry(private val backend: McpBackend) {
                     sceneId = sceneId,
                     bg = args.str("bg"),
                     music = args.str("music"),
+                    musicVolume = args.floatVal("musicVolume") ?: args.floatVal("music_volume"),
                     pattern = args.str("pattern"),
                     grain = args.floatVal("grain"),
                     vignette = args.floatVal("vignette"),
-                    voiceFile = args.str("voiceFile"),
+                    voiceFile = args.str("voiceFile") ?: args.str("voice_file"),
+                    voiceVolume = args.floatVal("voiceVolume") ?: args.floatVal("voice_volume"),
+                    sfx = args.str("sfx"),
+                    sfxVolume = args.floatVal("sfxVolume") ?: args.floatVal("sfx_volume"),
                     statements = stmts,
                     transition = args.str("transition"),
                     insertAtIndex = args.intVal("insertAtIndex")
@@ -762,10 +1054,14 @@ class McpToolRegistry(private val backend: McpBackend) {
                     sceneSelector = selector,
                     newBg = args.str("bg"),
                     newMusic = args.rawStr("music"),
+                    newMusicVolume = args.floatVal("musicVolume") ?: args.floatVal("music_volume"),
                     newPattern = args.str("pattern"),
                     newGrain = args.floatVal("grain"),
                     newVignette = args.floatVal("vignette"),
-                    newVoiceFile = args.rawStr("voiceFile"),
+                    newVoiceFile = args.rawStr("voiceFile") ?: args.rawStr("voice_file"),
+                    newVoiceVolume = args.floatVal("voiceVolume") ?: args.floatVal("voice_volume"),
+                    newSfx = args.str("sfx"),
+                    newSfxVolume = args.floatVal("sfxVolume") ?: args.floatVal("sfx_volume"),
                     replaceStatements = stmts,
                     deleteScene = args.boolVal("delete") ?: false
                 ).getOrElse { return toolError(it.message ?: "Scene update failed") }
@@ -984,11 +1280,65 @@ class McpToolRegistry(private val backend: McpBackend) {
                 )
             }
 
+            "add_library_item" -> {
+                val kind = args.str("kind") ?: return toolError("Missing 'kind' (icon | svg | image | item | sfx | audio)")
+                val name = args.str("name") ?: return toolError("Missing 'name'")
+                val category = args.str("category") ?: "Custom"
+                val description = args.rawStr("description") ?: ""
+                val paths = args.listVal("paths")?.mapNotNull { it?.toString()?.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+                val svgText = args.rawStr("svgText")
+                val dsl = args.rawStr("dsl")
+                val sourcePath = args.rawStr("sourcePath")
+                val b64 = args.rawStr("contentBase64")
+                val bytes = b64?.let {
+                    try {
+                        android.util.Base64.decode(it, android.util.Base64.DEFAULT)
+                    } catch (_: Exception) {
+                        return toolError("Invalid base64 in 'contentBase64'")
+                    }
+                }
+                val result = backend.addLibraryItem(kind, name, category, description, paths, svgText, bytes, dsl, sourcePath)
+                    .getOrElse { return toolError(it.message ?: "Failed saving library item") }
+                textToolResult(result)
+            }
+
+            "list_library_items" -> textToolResult(backend.listLibraryItems())
+
+            "remove_library_item" -> {
+                val kind = args.str("kind") ?: return toolError("Missing 'kind' (icon | svg | image | item | sfx | audio)")
+                val name = args.str("name") ?: return toolError("Missing 'name'")
+                val removed = backend.removeLibraryItem(kind, name)
+                textToolResult(McpJson.obj("removed" to removed, "kind" to kind, "name" to name))
+            }
+
+            "sync_external_library" -> textToolResult(backend.syncExternalLibrary())
+
+            "list_downloads_audio" -> {
+                val ext = args.str("extension") ?: "mp3"
+                val query = args.str("query")
+                textToolResult(backend.listDownloadsAudio(ext, query))
+            }
+
+            "import_downloads_audio" -> {
+                val pathOrName = args.str("pathOrName") ?: return toolError("Missing 'pathOrName'")
+                val projectId = args.str("projectId")
+                val saveToLibrary = args.str("saveToLibrary")
+                val customName = args.str("name")
+                val result = backend.importDownloadsAudio(pathOrName, projectId, saveToLibrary, customName)
+                    .getOrElse { return toolError(it.message ?: "Failed importing audio from Downloads") }
+                textToolResult(result)
+            }
+
             "get_capabilities" -> textToolResult(
                 McpJson.obj(
                     "app" to "WB Editor",
                     "package" to "com.jua.wbeditor",
-                    "themes" to listOf("whiteboard_modern", "warm_paper", "dark_slate", "notebook_paper", "notebook_dark", "chalkboard", "blueprint", "kraft_paper", "midnight_oled"),
+                    "themes" to listOf(
+                        "whiteboard_modern", "warm_paper", "dark_slate", "notebook_paper", "notebook_dark",
+                        "chalkboard", "blueprint", "kraft_paper", "midnight_oled",
+                        "pastel_kids", "bold_comic", "minimal_corporate", "cyber_neon", "sepia_vintage", "mint_studio",
+                        "clinical_lab", "nature_doc"
+                    ),
                     "fonts" to listOf("sans", "serif", "mono", "hand", "condensed"),
                     "hands" to com.jua.wbeditor.dsl.CursorStyle.entries.map { it.dslName },
                     "transitions" to com.jua.wbeditor.dsl.TransitionKind.entries.map { it.dslName },
@@ -1000,6 +1350,9 @@ class McpToolRegistry(private val backend: McpBackend) {
                     "elementKinds" to listOf(
                         "text", "draw_icon", "draw_svg", "draw_image", "draw_shape",
                         "shape", "card", "formula", "animate",
+                        "sticky_note", "checklist", "bullet_list", "numbered_list",
+                        "number_line", "venn", "flowchart",
+                        "dna_strand", "punnett_square", "ph_scale", "periodic_tile", "reaction_equation", "legend",
                         "chart", "counter", "callout", "connect", "camera",
                         "erase", "sfx", "wait", "transition"
                     ),
@@ -1016,8 +1369,12 @@ class McpToolRegistry(private val backend: McpBackend) {
                         "scaleMax" to 5.0
                     ),
                     "bundledIconCount" to BundledIconCatalog.icons.size,
+                    "customIconCount" to BundledIconCatalog.customIconsList().size,
                     "bundledIcons" to BundledIconCatalog.iconNames,
-                    "bundledIconCategories" to BundledIconCatalog.categories
+                    "bundledIconCategories" to BundledIconCatalog.categories,
+                    "audioControls" to listOf("sfx", "sfx_volume", "write_volume", "transition_volume", "camera_volume", "erase_volume", "music", "music_volume", "voice_file", "voice_volume"),
+                    "downloadsAudioSupported" to true,
+                    "persistentLibraryKinds" to listOf("icon", "svg", "image", "item", "sfx", "audio")
                 )
             )
 
@@ -1408,6 +1765,9 @@ class McpToolRegistry(private val backend: McpBackend) {
             "category" to prop("string", "Optional category filter"),
             "query" to prop("string", "Optional keyword filter")
         ), readOnly = true, idempotent = true),
+        toolDef("list_shapes", "List all supported vector shape kinds for shape <kind>.", mapOf(
+            "query" to prop("string", "Optional keyword filter")
+        ), readOnly = true, idempotent = true),
         toolDef("list_templates", "List starter whiteboard & infographic templates.", mapOf(
             "includeScript" to prop("boolean", "Include full DSL script (default true)")
         ), readOnly = true, idempotent = true),
@@ -1420,9 +1780,9 @@ class McpToolRegistry(private val backend: McpBackend) {
             "script" to prop("string", "Optional full .sf DSL script"),
             "templateId" to prop("string", "Optional starter template ID"),
             "aspectRatio" to prop("string", "16:9, 9:16, 1:1, or 4:5 (default 16:9)"),
-            "theme" to prop("string", "whiteboard_modern | warm_paper | dark_slate | notebook_paper | notebook_dark | chalkboard | blueprint | kraft_paper | midnight_oled"),
+            "theme" to prop("string", "whiteboard_modern | warm_paper | dark_slate | notebook_paper | notebook_dark | chalkboard | blueprint | kraft_paper | midnight_oled | pastel_kids | bold_comic | minimal_corporate | cyber_neon | sepia_vintage | mint_studio | clinical_lab | nature_doc"),
             "font" to prop("string", "sans | serif | mono | hand | condensed"),
-            "hand" to prop("string", "marker | stylus | none"),
+            "hand" to prop("string", "marker | stylus | pencil | pen | chalk | brush | finger | none"),
             "fps" to prop("integer", "Frame rate 15..60 (default 30)"),
             "sceneId" to prop("string", "Initial scene ID (default intro)"),
             "bg" to prop("string", "Initial background hex color")
@@ -1461,7 +1821,7 @@ class McpToolRegistry(private val backend: McpBackend) {
             "width" to prop("integer", "Custom logical canvas width"),
             "height" to prop("integer", "Custom logical canvas height"),
             "fps" to prop("integer", "Frames per second"),
-            "theme" to prop("string", "whiteboard_modern | warm_paper | dark_slate | notebook_paper | notebook_dark | chalkboard | blueprint | kraft_paper | midnight_oled"),
+            "theme" to prop("string", "whiteboard_modern | warm_paper | dark_slate | notebook_paper | notebook_dark | chalkboard | blueprint | kraft_paper | midnight_oled | clinical_lab | nature_doc"),
             "hand" to prop("string", "marker | stylus | none"),
             "font" to prop("string", "sans | serif | mono | hand | condensed"),
             "title" to prop("string", "Optional new title")
@@ -1473,11 +1833,15 @@ class McpToolRegistry(private val backend: McpBackend) {
             "projectId" to prop("string", "Project ID"),
             "sceneId" to prop("string", "Unique scene identifier"),
             "bg" to prop("string", "Background hex color e.g. #FAFAFA"),
-            "music" to prop("string", "Optional imported audio filename"),
+            "music" to prop("string", "Optional imported audio filename, Library/Audio file, or Downloads path"),
+            "musicVolume" to prop("number", "Background music gain/volume 0.0..2.0 (default 0.34)"),
             "pattern" to prop("string", "Board pattern: dots_dense | dots_subtle | grid | ruled | isometric | crosshair | none"),
             "grain" to prop("number", "Paper grain strength 0.0..1.0"),
             "vignette" to prop("number", "Radial edge vignette 0.0..1.0"),
-            "voiceFile" to prop("string", "Optional imported WAV narration asset filename"),
+            "voiceFile" to prop("string", "Optional imported WAV/MP3 narration asset filename or Downloads path"),
+            "voiceVolume" to prop("number", "Narration voiceover gain/volume 0.0..2.0 (default 1.0)"),
+            "sfx" to prop("string", "Scene default SFX kind or 'none' to disable"),
+            "sfxVolume" to prop("number", "Scene default SFX gain/volume 0.0..2.0"),
             "statements" to prop("array", "Optional array of DSL command lines inside the scene"),
             "transition" to prop("string", "wipe_left | wipe_right | wipe_up | wipe_down | push_left | push_right | push_up | push_down | fade | zoom_out | zoom_in | iris | none"),
             "insertAtIndex" to prop("integer", "Optional 0-based insertion index")
@@ -1487,11 +1851,15 @@ class McpToolRegistry(private val backend: McpBackend) {
             "sceneId" to prop("string", "Scene ID"),
             "sceneIndex" to prop("integer", "Alternative 0-based scene index"),
             "bg" to prop("string", "New background hex color"),
-            "music" to prop("string", "New music filename or 'none' to remove"),
+            "music" to prop("string", "New music filename, Downloads path, or 'none' to remove"),
+            "musicVolume" to prop("number", "Background music gain/volume 0.0..2.0"),
             "pattern" to prop("string", "Board pattern: dots_dense | dots_subtle | grid | ruled | isometric | crosshair | none"),
             "grain" to prop("number", "Paper grain strength 0.0..1.0"),
             "vignette" to prop("number", "Radial edge vignette 0.0..1.0"),
-            "voiceFile" to prop("string", "Imported WAV narration asset filename or 'none' to remove"),
+            "voiceFile" to prop("string", "Imported WAV/MP3 narration filename, Downloads path, or 'none' to remove"),
+            "voiceVolume" to prop("number", "Narration voiceover gain/volume 0.0..2.0"),
+            "sfx" to prop("string", "Scene default SFX kind or 'none' to disable"),
+            "sfxVolume" to prop("number", "Scene default SFX gain/volume 0.0..2.0"),
             "statements" to prop("array", "Replace scene body statements"),
             "delete" to prop("boolean", "Set true to delete this scene")
         ), listOf("projectId"), destructive = true),
@@ -1499,11 +1867,11 @@ class McpToolRegistry(private val backend: McpBackend) {
             "projectId" to prop("string", "Project ID"),
             "sceneOrder" to prop("array", "Ordered list of scene IDs")
         ), listOf("projectId", "sceneOrder"), idempotent = true),
-        toolDef("add_element", "Add any animated element (text, draw_icon, draw_svg, draw_image, draw_shape, shape, card, formula, animate, chart, counter, callout, connect, camera, erase, sfx, wait, transition) to a scene cleanly.", mapOf(
+        toolDef("add_element", "Add any animated element or whiteboard preset (text, draw_icon, draw_svg, draw_image, draw_shape, shape, card, formula, animate, sticky_note, checklist, bullet_list, numbered_list, number_line, venn, flowchart, dna_strand, punnett_square, ph_scale, periodic_tile, reaction_equation, legend, chart, counter, callout, connect, camera, erase, sfx, wait, transition) to a scene cleanly.", mapOf(
             "projectId" to prop("string", "Project ID"),
             "sceneId" to prop("string", "Target scene ID (defaults to last scene)"),
             "sceneIndex" to prop("integer", "Alternative 0-based scene index"),
-            "kind" to prop("string", "text | draw_icon | draw_svg | draw_image | draw_shape | shape | card | formula | animate | chart | counter | callout | connect | camera | erase | sfx | wait | transition"),
+            "kind" to prop("string", "text | draw_icon | draw_svg | draw_image | draw_shape | shape | card | formula | animate | sticky_note | checklist | bullet_list | numbered_list | number_line | venn | flowchart | dna_strand | punnett_square | ph_scale | periodic_tile | reaction_equation | legend | chart | counter | callout | connect | camera | erase | sfx | wait | transition"),
             "dslLine" to prop("string", "Optional raw DSL statement instead of structured fields"),
             "id" to prop("string", "Optional #id tag for callout/connect/camera/animate/update"),
             "timing" to prop("string", "Optional timing prefix e.g. +0.3s or @1.5s"),
@@ -1514,10 +1882,11 @@ class McpToolRegistry(private val backend: McpBackend) {
             "halo" to prop("boolean", "Paper sticker halo outline for formula"),
             "body" to prop("string", "Shorthand body text inside a card"),
             "children" to prop("array", "Optional child DSL statements inside a card"),
+            "items" to prop("array", "Optional string items for checklist, bullet_list, numbered_list, venn, flowchart, dna_strand, punnett_square, reaction_equation, or legend"),
             "icon" to prop("string", "Bundled icon name for draw_icon"),
             "svg" to prop("string", "Imported SVG filename for draw_svg"),
             "image" to prop("string", "Imported image filename for draw_image"),
-            "shape" to prop("string", "Shape name: rect | circle | ellipse | pill | divider | orbital | brace | dot | triangle | diamond | hexagon | star | arrow_block | speech_bubble | cloud | wave | axis | arc | highlight_band"),
+            "shape" to prop("string", "Shape name: rect | circle | ellipse | pill | divider | orbital | brace | dot | triangle | diamond | hexagon | star | arrow_block | chevron | speech_bubble | thought_bubble | cloud | banner | cylinder | blob | number_line | wave | axis | arc | highlight_band | coordinate_plane | magnifier | resistor | capacitor | spring_coil | lens_convex | prism"),
             "direction" to prop("string", "Shape direction for brace/triangle/arrow_block: up | down | left | right"),
             "points" to prop("integer", "Number of points/sides for star/polygon (3..12)"),
             "cycles" to prop("number", "Wave cycles for wave shape (0.5..12)"),
@@ -1527,7 +1896,7 @@ class McpToolRegistry(private val backend: McpBackend) {
             "transparent" to prop("boolean", "Invisible container card for grouping & group animation"),
             "divider" to prop("boolean", "Show header divider inside card"),
             "label" to prop("string", "Caption below icon/counter/image or pill label on connect"),
-            "chartKind" to prop("string", "bar | hbar | donut | pie | line | area | table | gauge | funnel | timeline | kpi"),
+            "chartKind" to prop("string", "bar | hbar | donut | pie | line | area | table | gauge | funnel | timeline | kpi | scatter | histogram | box_plot"),
             "entries" to prop("string", "Chart entries e.g. 'Q1:20, Q2:50, Q3:90' or array of {label,value}"),
             "title" to prop("string", "Chart or card title"),
             "from" to prop("number", "Counter start value"),
@@ -1573,8 +1942,9 @@ class McpToolRegistry(private val backend: McpBackend) {
             "stroke" to prop("number", "Stroke width (1..32)"),
             "radius" to prop("number", "Corner radius (0..80)"),
             "style" to prop("string", "Animation style (write|type|pop|highlight|fade) or connector/transition style"),
-            "hand" to prop("string", "marker | stylus | none"),
-            "sfx" to prop("string", "whoosh | pop | chime | tick | scribble | swipe | erase | paper_slide | ink_swipe | soft_pop | success | alert | flip | thud | sparkle | none"),
+            "hand" to prop("string", "marker | stylus | pencil | pen | chalk | brush | finger | none"),
+            "sfx" to prop("string", "whoosh | pop | chime | tick | scribble | swipe | erase | paper_slide | ink_swipe | soft_pop | success | alert | flip | thud | sparkle | none | <custom_sfx.mp3>"),
+            "sfxVolume" to prop("number", "Optional SFX gain/volume (0.0 to 2.0; 0 disables)"),
             "ease" to prop("string", "linear | cubic_in | cubic_out | cubic_in_out | expo_out | back_out | spring | elastic"),
             "zoom" to prop("number", "Camera zoom factor (0.4..4.0)"),
             "tiltX" to prop("number", "2.5D camera pitch angle in degrees (-35..35)"),
@@ -1595,7 +1965,7 @@ class McpToolRegistry(private val backend: McpBackend) {
             "svg" to prop("string", "New imported SVG filename for draw elements"),
             "image" to prop("string", "New imported image filename for draw elements"),
             "shape" to prop("string", "New built-in shape name for draw/shape elements"),
-            "chartKind" to prop("string", "New chart kind: bar | hbar | donut | pie | line | area | table | gauge | funnel | timeline | kpi"),
+            "chartKind" to prop("string", "New chart kind: bar | hbar | donut | pie | line | area | table | gauge | funnel | timeline | kpi | scatter | histogram | box_plot"),
             "entries" to prop("string", "Updated chart entries e.g. 'Q1:20, Q2:50' or array of {label,value}"),
             "title" to prop("string", "Updated chart or card title"),
             "from" to prop("number", "Updated counter start value"),
@@ -1638,10 +2008,11 @@ class McpToolRegistry(private val backend: McpBackend) {
             "order" to prop("string", "SVG stroke order: natural | default"),
             "radius" to prop("number", "Corner radius (0..80)"),
             "durationSec" to prop("number", "New duration in seconds"),
-            "hand" to prop("string", "marker | stylus | none"),
+            "hand" to prop("string", "marker | stylus | pencil | pen | chalk | brush | finger | none"),
             "style" to prop("string", "New text/connector style"),
             "ease" to prop("string", "New easing curve"),
-            "sfx" to prop("string", "New SFX kind")
+            "sfx" to prop("string", "New SFX kind, 'none', or custom audio file"),
+            "sfxVolume" to prop("number", "New SFX gain/volume (0.0 to 2.0; 0 disables)")
         ), listOf("projectId", "opId"), idempotent = true),
         toolDef("delete_element", "Remove an element by opId from a project script.", mapOf(
             "projectId" to prop("string", "Project ID"),
@@ -1690,6 +2061,33 @@ class McpToolRegistry(private val backend: McpBackend) {
             "contentBase64" to prop("string", "Base64-encoded file bytes"),
             "svgText" to prop("string", "Raw UTF-8 SVG XML text (alternative to contentBase64 when kind='svg')")
         ), listOf("projectId", "kind", "filename")),
+        toolDef("add_library_item", "Save a custom icon, SVG, image, DSL item, SFX, or audio track into the persistent public external library (Documents/ScribeForge/Library) so it survives app uninstall and is available across all projects.", mapOf(
+            "kind" to prop("string", "icon | svg | image | item | sfx | audio"),
+            "name" to prop("string", "Unique slug or filename (e.g. 'helicase', 'explosion.mp3', or 'bgm.mp3')"),
+            "category" to prop("string", "Category label (default 'Custom')"),
+            "description" to prop("string", "Optional description for reusable DSL items"),
+            "paths" to prop("array", "SVG path 'd' strings (for kind='icon')"),
+            "svgText" to prop("string", "Raw UTF-8 SVG XML (for kind='svg', or auto-extracts <path d> for kind='icon')"),
+            "contentBase64" to prop("string", "Base64-encoded SVG, PNG/JPG/WEBP, or MP3/WAV/M4A bytes"),
+            "sourcePath" to prop("string", "Optional Downloads path/filename (e.g. from list_downloads_audio) for kind='sfx' or 'audio'"),
+            "dsl" to prop("string", "Reusable .sf DSL snippet (for kind='item')")
+        ), listOf("kind", "name")),
+        toolDef("list_library_items", "List all custom icons, SVGs, images, DSL items, SFX (Library/SFX/), and audio tracks (Library/Audio/) stored in the persistent external library (Documents/ScribeForge/Library).", emptyMap(), readOnly = true, idempotent = true),
+        toolDef("remove_library_item", "Remove an item from the persistent external library.", mapOf(
+            "kind" to prop("string", "icon | svg | image | item | sfx | audio"),
+            "name" to prop("string", "Item name or filename to remove")
+        ), listOf("kind", "name"), destructive = true),
+        toolDef("sync_external_library", "Re-scan Documents/ScribeForge/Library and any linked SAF folder to restore or refresh custom icons, SVGs, images, DSL items, SFX, and audio tracks.", emptyMap()),
+        toolDef("list_downloads_audio", "List .mp3 (or all audio) files in the device's public Download directory so you can source their path directly in DSL (music:\"<path>\", sfx \"<path>\") or import them.", mapOf(
+            "extension" to prop("string", "File extension filter: 'mp3' (default), 'wav', 'm4a', 'ogg', or 'all'"),
+            "query" to prop("string", "Optional case-insensitive filename substring filter")
+        ), readOnly = true, idempotent = true),
+        toolDef("import_downloads_audio", "Import an audio file (.mp3/.wav/.m4a) from the Download directory into a project's assets and/or the persistent external library (Library/SFX/ or Library/Audio/).", mapOf(
+            "pathOrName" to prop("string", "Full path, content:// URI, or filename from list_downloads_audio"),
+            "projectId" to prop("string", "Optional project ID to copy into project assets"),
+            "saveToLibrary" to prop("string", "Optional persistent library target: 'sfx' (Library/SFX/) or 'audio' (Library/Audio/)"),
+            "name" to prop("string", "Optional target filename override")
+        ), listOf("pathOrName")),
         toolDef("get_capabilities", "Return exact supported DSL themes, fonts, hands, transitions, charts, easing, SFX, limits, and bundled icons for this version.", emptyMap(), readOnly = true, idempotent = true)
     )
 

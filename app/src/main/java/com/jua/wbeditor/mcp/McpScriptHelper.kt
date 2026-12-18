@@ -179,10 +179,14 @@ object McpScriptHelper {
         sceneId: String,
         bg: String? = null,
         music: String? = null,
+        musicVolume: Float? = null,
         pattern: String? = null,
         grain: Float? = null,
         vignette: Float? = null,
         voiceFile: String? = null,
+        voiceVolume: Float? = null,
+        sfx: String? = null,
+        sfxVolume: Float? = null,
         statements: List<String> = emptyList(),
         transition: String? = null,
         insertAtIndex: Int? = null
@@ -192,10 +196,14 @@ object McpScriptHelper {
         val hdrParts = mutableListOf("@scene $cleanId")
         if (!bg.isNullOrBlank()) hdrParts.add("bg:${bg.trim()}")
         if (!music.isNullOrBlank()) hdrParts.add("music:\"${escapeQuotes(music.trim())}\"")
+        if (musicVolume != null) hdrParts.add("music_volume:${String.format(Locale.US, "%.2f", musicVolume.coerceIn(0f, 2f))}")
         if (!pattern.isNullOrBlank()) hdrParts.add("pattern:${pattern.trim()}")
         if (grain != null) hdrParts.add("grain:${String.format(Locale.US, "%.2f", grain.coerceIn(0f, 1f))}")
         if (vignette != null) hdrParts.add("vignette:${String.format(Locale.US, "%.2f", vignette.coerceIn(0f, 1f))}")
         if (!voiceFile.isNullOrBlank()) hdrParts.add("voice_file:\"${escapeQuotes(voiceFile.trim())}\"")
+        if (voiceVolume != null) hdrParts.add("voice_volume:${String.format(Locale.US, "%.2f", voiceVolume.coerceIn(0f, 2f))}")
+        if (!sfx.isNullOrBlank()) hdrParts.add("sfx:${sfx.trim()}")
+        if (sfxVolume != null) hdrParts.add("sfx_volume:${String.format(Locale.US, "%.2f", sfxVolume.coerceIn(0f, 2f))}")
         val headerLine = hdrParts.joinToString(" | ")
 
         val body = mutableListOf<String>()
@@ -224,10 +232,14 @@ object McpScriptHelper {
         sceneSelector: String,
         newBg: String? = null,
         newMusic: String? = null,
+        newMusicVolume: Float? = null,
         newPattern: String? = null,
         newGrain: Float? = null,
         newVignette: Float? = null,
         newVoiceFile: String? = null,
+        newVoiceVolume: Float? = null,
+        newSfx: String? = null,
+        newSfxVolume: Float? = null,
         replaceStatements: List<String>? = null,
         deleteScene: Boolean = false
     ): Result<String> {
@@ -269,6 +281,18 @@ object McpScriptHelper {
             } else {
                 upsertSceneProp(hdr, "voice_file", "\"${escapeQuotes(newVoiceFile.trim())}\"")
             }
+        }
+        if (newMusicVolume != null) {
+            hdr = upsertSceneProp(hdr, "music_volume", String.format(Locale.US, "%.2f", newMusicVolume.coerceIn(0f, 2f)))
+        }
+        if (newVoiceVolume != null) {
+            hdr = upsertSceneProp(hdr, "voice_volume", String.format(Locale.US, "%.2f", newVoiceVolume.coerceIn(0f, 2f)))
+        }
+        if (newSfx != null) {
+            hdr = upsertSceneProp(hdr, "sfx", newSfx.trim())
+        }
+        if (newSfxVolume != null) {
+            hdr = upsertSceneProp(hdr, "sfx_volume", String.format(Locale.US, "%.2f", newSfxVolume.coerceIn(0f, 2f)))
         }
         val newBody = if (replaceStatements != null) {
             val formatted = replaceStatements.flatMap { it.lines() }
@@ -355,6 +379,9 @@ object McpScriptHelper {
         args.str("bg")?.let { props.add("bg:${ensureHashColor(it)}") }
         args.str("hand")?.let { props.add("hand:${it.trim()}") }
         args.str("sfx")?.let { props.add("sfx:${it.trim()}") }
+        (args.floatVal("sfxVolume") ?: args.floatVal("sfx_volume") ?: args.floatVal("volume") ?: args.floatVal("gain"))?.let {
+            props.add("volume:${String.format(Locale.US, "%.2f", it.coerceIn(0f, 2f))}")
+        }
         args.str("ease")?.let { props.add("ease:${it.trim()}") }
         args.floatVal("scale")?.let { props.add("scale:${String.format(Locale.US, "%.2f", it)}") }
         args.str("material")?.let { props.add("material:${it.trim()}") }
@@ -508,6 +535,265 @@ object McpScriptHelper {
                 args.str("ease")?.let { sb.append(" ease:${it.trim()}") }
                 sb.toString()
             }
+            "sticky_note" -> {
+                val sb = StringBuilder("$timing${idPrefix}card")
+                sb.append(" ${pos ?: "at (50%, 50%)"}")
+                val w = args.intVal("width") ?: 380
+                val h = args.intVal("height") ?: 300
+                sb.append(" size:(${w.coerceIn(140, 1600)}, ${h.coerceIn(120, 1600)})")
+                val fill = args.str("fill")?.let { ensureHashColor(it) } ?: "#FEF08A"
+                val border = args.str("border")?.let { ensureHashColor(it) } ?: "#EAB308"
+                sb.append(" fill:$fill border:$border radius:${args.floatVal("radius")?.toInt() ?: 12} material:paper shadow:card")
+                args.rawStr("title")?.takeIf { it.isNotBlank() }?.let { sb.append(" title:\"${escapeQuotes(it)}\" divider:true") }
+                props.forEach { sb.append(" $it") }
+                sb.append(" in ${dur ?: "0.6s"}")
+                val body = args.rawStr("text") ?: args.rawStr("body") ?: args.rawStr("content")
+                if (!body.isNullOrBlank()) {
+                    sb.append("\n  text \"${escapeQuotes(body)}\" align:left size:${args.intVal("size") ?: 28} in 0.4s")
+                }
+                sb.toString()
+            }
+            "checklist", "bullet_list", "numbered_list" -> {
+                val rawItems = args.listVal("items")?.mapNotNull { it?.toString()?.trim() }?.filter { it.isNotEmpty() }
+                    ?: args.listVal("children")?.mapNotNull { it?.toString()?.trim() }?.filter { it.isNotEmpty() }
+                    ?: listOf("First item", "Second item", "Third item")
+                val sb = StringBuilder("$timing${idPrefix}card")
+                sb.append(" ${pos ?: "at (50%, 50%)"}")
+                val w = args.intVal("width") ?: 580
+                val h = args.intVal("height") ?: (120 + rawItems.size * 64).coerceIn(180, 1400)
+                sb.append(" size:(${w.coerceIn(180, 2400)}, ${h.coerceIn(140, 1800)})")
+                if (args.str("fill") == null && kind != "checklist") {
+                    sb.append(" transparent:true")
+                } else {
+                    args.str("fill")?.let { sb.append(" fill:${ensureHashColor(it)}") }
+                    args.str("border")?.let { sb.append(" border:${ensureHashColor(it)}") }
+                }
+                args.rawStr("title")?.takeIf { it.isNotBlank() }?.let { sb.append(" title:\"${escapeQuotes(it)}\" divider:true") }
+                sb.append(" padding:24 gap:12")
+                props.forEach { sb.append(" $it") }
+                sb.append(" in ${dur ?: "0.5s"}")
+                val fontSize = args.intVal("size") ?: 28
+                rawItems.forEachIndexed { idx, item ->
+                    val prefix = when (kind) {
+                        "checklist" -> if (item.startsWith("[x]", true) || item.startsWith("✓")) "☑ " else "☐ "
+                        "numbered_list" -> "${idx + 1}. "
+                        else -> "• "
+                    }
+                    val cleanItem = item.removePrefix("[x]").removePrefix("[X]").removePrefix("[ ]").removePrefix("✓").trim()
+                    sb.append("\n  text \"${escapeQuotes(prefix + cleanItem)}\" align:left size:$fontSize in 0.35s")
+                }
+                sb.toString()
+            }
+            "number_line" -> {
+                val ticks = args.intVal("points") ?: args.intVal("ticks") ?: 7
+                val sb = StringBuilder("$timing${idPrefix}shape number_line")
+                sb.append(" ${pos ?: "at (50%, 55%)"}")
+                val w = args.intVal("width") ?: 960
+                val h = args.intVal("height") ?: 80
+                sb.append(" size:(${w.coerceIn(200, 3200)}, ${h.coerceIn(40, 400)}) points:${ticks.coerceIn(3, 21)}")
+                props.forEach { sb.append(" $it") }
+                sb.append(" in ${dur ?: "0.9s"}")
+                sb.toString()
+            }
+            "venn" -> {
+                val cx = args.floatVal("x")?.toInt() ?: 960
+                val cy = args.floatVal("y")?.toInt() ?: 540
+                val r = (args.intVal("width") ?: 360).coerceIn(140, 900)
+                val labels = args.listVal("items")?.mapNotNull { it?.toString()?.trim() }?.filter { it.isNotEmpty() }
+                    ?: listOf("Group A", "Group B")
+                val baseId = (id ?: "venn_${System.currentTimeMillis() % 10000}").removePrefix("#")
+                val offset = (r * 0.36f).toInt()
+                val sb = StringBuilder()
+                sb.append("${timing}#id:${baseId}_a shape circle at (${cx - offset}, $cy) size:($r, $r) fill:#60A5FA opacity:0.45 stroke:3 color:#2563EB in ${dur ?: "0.7s"}\n")
+                sb.append("#id:${baseId}_b shape circle at (${cx + offset}, $cy) size:($r, $r) fill:#F472B6 opacity:0.45 stroke:3 color:#DB2777 in ${dur ?: "0.7s"}\n")
+                sb.append("text \"${escapeQuotes(labels.getOrElse(0) { "A" })}\" at (${cx - offset - r / 5}, $cy) size:28 in 0.4s\n")
+                sb.append("text \"${escapeQuotes(labels.getOrElse(1) { "B" })}\" at (${cx + offset + r / 5}, $cy) size:28 in 0.4s")
+                if (labels.size >= 3) {
+                    sb.append("\ntext \"${escapeQuotes(labels[2])}\" at ($cx, $cy) size:26 in 0.4s")
+                }
+                sb.toString()
+            }
+            "flowchart" -> {
+                val steps = args.listVal("items")?.mapNotNull { it?.toString()?.trim() }?.filter { it.isNotEmpty() }
+                    ?: listOf("Start", "Process", "Finish")
+                val cx = args.floatVal("x")?.toInt() ?: 960
+                val cy = args.floatVal("y")?.toInt() ?: 540
+                val stepW = (args.intVal("width") ?: 280).coerceIn(140, 600)
+                val stepH = (args.intVal("height") ?: 130).coerceIn(80, 360)
+                val gap = 110
+                val totalW = steps.size * stepW + (steps.size - 1) * gap
+                val startX = cx - totalW / 2 + stepW / 2
+                val baseId = (id ?: "flow_${System.currentTimeMillis() % 10000}").removePrefix("#")
+                val sb = StringBuilder()
+                steps.forEachIndexed { idx, label ->
+                    val nodeId = "${baseId}_$idx"
+                    val nx = startX + idx * (stepW + gap)
+                    if (idx > 0) sb.append("\n")
+                    sb.append("${if (idx == 0) timing else ""}#id:$nodeId card at ($nx, $cy) size:($stepW, $stepH) radius:16 shadow:card in 0.45s\n")
+                    sb.append("  text \"${escapeQuotes(label)}\" size:26 in 0.3s")
+                    if (idx > 0) {
+                        sb.append("\nconnect ${baseId}_${idx - 1} to $nodeId arrows:end in 0.35s")
+                    }
+                }
+                sb.toString()
+            }
+            "dna_strand" -> {
+                val bases = args.listVal("items")?.mapNotNull { it?.toString()?.trim()?.uppercase(Locale.US) }?.filter { it.isNotEmpty() }
+                    ?: listOf("A", "T", "C", "G", "A", "T")
+                val cx = args.floatVal("x")?.toInt() ?: 960
+                val cy = args.floatVal("y")?.toInt() ?: 540
+                val stepW = 130
+                val totalW = bases.size * stepW
+                val startX = cx - totalW / 2 + stepW / 2
+                val baseId = (id ?: "dna_${System.currentTimeMillis() % 10000}").removePrefix("#")
+                fun baseColor(b: String) = when (b) {
+                    "A" -> "#EF4444"
+                    "T", "U" -> "#3B82F6"
+                    "C" -> "#10B981"
+                    "G" -> "#F59E0B"
+                    else -> "#8B5CF6"
+                }
+                fun complement(b: String) = when (b) {
+                    "A" -> "T"
+                    "T", "U" -> "A"
+                    "C" -> "G"
+                    "G" -> "C"
+                    else -> "N"
+                }
+                val sb = StringBuilder()
+                bases.forEachIndexed { idx, b ->
+                    val comp = complement(b)
+                    val bx = startX + idx * stepW
+                    val topId = "${baseId}_t$idx"
+                    val botId = "${baseId}_b$idx"
+                    if (idx > 0) sb.append("\n")
+                    sb.append("${if (idx == 0) timing else ""}#id:$topId card at ($bx, ${cy - 95}) size:(96, 76) fill:${baseColor(b)} radius:12 in 0.3s\n")
+                    sb.append("  text \"${escapeQuotes(b)}\" size:32 color:#FFFFFF in 0.2s\n")
+                    sb.append("#id:$botId card at ($bx, ${cy + 95}) size:(96, 76) fill:${baseColor(comp)} radius:12 in 0.3s\n")
+                    sb.append("  text \"${escapeQuotes(comp)}\" size:32 color:#FFFFFF in 0.2s\n")
+                    sb.append("connect $topId to $botId arrows:none dashed:true in 0.25s")
+                }
+                sb.toString()
+            }
+            "punnett_square" -> {
+                val alleles = args.listVal("items")?.mapNotNull { it?.toString()?.trim() }?.filter { it.isNotEmpty() }
+                    ?: listOf("A", "a", "A", "a")
+                val p1a = alleles.getOrElse(0) { "A" }
+                val p1b = alleles.getOrElse(1) { "a" }
+                val p2a = alleles.getOrElse(2) { "A" }
+                val p2b = alleles.getOrElse(3) { "a" }
+                val cx = args.floatVal("x")?.toInt() ?: 960
+                val cy = args.floatVal("y")?.toInt() ?: 540
+                val cell = 150
+                val baseId = (id ?: "punnett_${System.currentTimeMillis() % 10000}").removePrefix("#")
+                fun combine(x: String, y: String): String =
+                    if (x.firstOrNull()?.isUpperCase() == true || y.firstOrNull()?.isUpperCase() != true) "$x$y" else "$y$x"
+                val sb = StringBuilder()
+                sb.append("${timing}text \"${escapeQuotes(p1a)}\" at (${cx - cell / 2}, ${cy - cell - 45}) size:34 in 0.25s\n")
+                sb.append("text \"${escapeQuotes(p1b)}\" at (${cx + cell / 2}, ${cy - cell - 45}) size:34 in 0.25s\n")
+                sb.append("text \"${escapeQuotes(p2a)}\" at (${cx - cell - 45}, ${cy - cell / 2}) size:34 in 0.25s\n")
+                sb.append("text \"${escapeQuotes(p2b)}\" at (${cx - cell - 45}, ${cy + cell / 2}) size:34 in 0.25s\n")
+                val cells = listOf(
+                    Triple(cx - cell / 2, cy - cell / 2, combine(p1a, p2a)),
+                    Triple(cx + cell / 2, cy - cell / 2, combine(p1b, p2a)),
+                    Triple(cx - cell / 2, cy + cell / 2, combine(p1a, p2b)),
+                    Triple(cx + cell / 2, cy + cell / 2, combine(p1b, p2b))
+                )
+                cells.forEachIndexed { idx, (gx, gy, geno) ->
+                    sb.append("#id:${baseId}_$idx card at ($gx, $gy) size:($cell, $cell) radius:8 in 0.35s\n")
+                    sb.append("  text \"${escapeQuotes(geno)}\" size:36 in 0.25s")
+                    if (idx < cells.lastIndex) sb.append("\n")
+                }
+                sb.toString()
+            }
+            "ph_scale" -> {
+                val cx = args.floatVal("x")?.toInt() ?: 960
+                val cy = args.floatVal("y")?.toInt() ?: 540
+                val totalW = (args.intVal("width") ?: 980).coerceIn(420, 1600)
+                val bands = listOf(
+                    Triple("0", "#DC2626", "Acidic"),
+                    Triple("3", "#F97316", ""),
+                    Triple("5", "#EAB308", ""),
+                    Triple("7", "#22C55E", "Neutral"),
+                    Triple("9", "#06B6D4", ""),
+                    Triple("11", "#3B82F6", ""),
+                    Triple("14", "#7C3AED", "Basic")
+                )
+                val bandW = totalW / bands.size
+                val startX = cx - totalW / 2 + bandW / 2
+                val sb = StringBuilder()
+                bands.forEachIndexed { idx, (ph, hex, lbl) ->
+                    val bx = startX + idx * bandW
+                    if (idx > 0) sb.append("\n")
+                    sb.append("${if (idx == 0) timing else ""}shape rect at ($bx, $cy) size:($bandW, 76) fill:$hex color:$hex in 0.25s\n")
+                    sb.append("text \"$ph\" at ($bx, ${cy + 62}) size:22 in 0.2s")
+                    if (lbl.isNotEmpty()) {
+                        sb.append("\ntext \"$lbl\" at ($bx, ${cy - 62}) size:22 in 0.2s")
+                    }
+                }
+                sb.toString()
+            }
+            "periodic_tile" -> {
+                val symbol = args.rawStr("text") ?: "C"
+                val name = args.rawStr("title") ?: "Carbon"
+                val number = args.rawStr("label") ?: args.rawStr("value") ?: "6"
+                val mass = args.rawStr("subtitle") ?: args.rawStr("caption") ?: "12.011"
+                val cx = args.floatVal("x")?.toInt() ?: 960
+                val cy = args.floatVal("y")?.toInt() ?: 540
+                val w = (args.intVal("width") ?: 220).coerceIn(140, 480)
+                val h = (args.intVal("height") ?: 250).coerceIn(160, 520)
+                val baseId = (id ?: "elem_${System.currentTimeMillis() % 10000}").removePrefix("#")
+                val accent = args.str("color") ?: "#0284C7"
+                buildString {
+                    append("${timing}#id:$baseId card at ($cx, $cy) size:($w, $h) color:$accent radius:16 shadow:card in 0.45s\n")
+                    append("  text \"${escapeQuotes(number)}\" at (${cx - w / 2 + 28}, ${cy - h / 2 + 32}) size:24 in 0.2s\n")
+                    append("  text \"${escapeQuotes(symbol)}\" at ($cx, ${cy - 14}) size:64 color:$accent in 0.3s\n")
+                    append("  text \"${escapeQuotes(name)}\" at ($cx, ${cy + 46}) size:24 in 0.25s\n")
+                    append("  text \"${escapeQuotes(mass)}\" at ($cx, ${cy + 78}) size:20 in 0.2s")
+                }
+            }
+            "reaction_equation" -> {
+                val items = args.listVal("items")?.mapNotNull { it?.toString()?.trim() }?.filter { it.isNotEmpty() }
+                    ?: listOf("2H₂ + O₂", "Δ", "2H₂O")
+                val reactants = items.getOrElse(0) { "A + B" }
+                val condition = if (items.size >= 3) items[1] else args.rawStr("label")
+                val products = if (items.size >= 3) items[2] else items.getOrElse(1) { "AB" }
+                val cx = args.floatVal("x")?.toInt() ?: 960
+                val cy = args.floatVal("y")?.toInt() ?: 540
+                val baseId = (id ?: "rxn_${System.currentTimeMillis() % 10000}").removePrefix("#")
+                buildString {
+                    append("${timing}#id:${baseId}_r card at (${cx - 300}, $cy) size:(320, 120) radius:16 shadow:card in 0.4s\n")
+                    append("  text \"${escapeQuotes(reactants)}\" size:32 in 0.3s\n")
+                    append("#id:${baseId}_p card at (${cx + 300}, $cy) size:(320, 120) radius:16 shadow:card in 0.4s\n")
+                    append("  text \"${escapeQuotes(products)}\" size:32 in 0.3s\n")
+                    append("connect ${baseId}_r to ${baseId}_p")
+                    if (!condition.isNullOrBlank()) append(" label:\"${escapeQuotes(condition)}\"")
+                    append(" arrows:end in 0.4s")
+                }
+            }
+            "legend" -> {
+                val rawItems = args.listVal("items")?.mapNotNull { it?.toString()?.trim() }?.filter { it.isNotEmpty() }
+                    ?: listOf("Group A:#2563EB", "Group B:#10B981", "Group C:#F59E0B")
+                val cx = args.floatVal("x")?.toInt() ?: 1540
+                val cy = args.floatVal("y")?.toInt() ?: 340
+                val w = (args.intVal("width") ?: 340).coerceIn(200, 720)
+                val rowH = 56
+                val h = (rawItems.size * rowH + 54).coerceIn(120, 900)
+                val topY = cy - h / 2 + 48
+                val baseId = (id ?: "legend_${System.currentTimeMillis() % 10000}").removePrefix("#")
+                val palette = listOf("#2563EB", "#10B981", "#F59E0B", "#EF4444", "#8B5CF6", "#06B6D4")
+                val sb = StringBuilder()
+                sb.append("${timing}#id:$baseId card at ($cx, $cy) size:($w, $h) radius:16 shadow:card in 0.4s")
+                rawItems.forEachIndexed { idx, entry ->
+                    val parts = entry.split(":", limit = 2)
+                    val label = parts[0].trim()
+                    val color = parts.getOrNull(1)?.trim()?.takeIf { it.startsWith("#") } ?: palette[idx % palette.size]
+                    val ry = topY + idx * rowH
+                    sb.append("\nshape circle at (${cx - w / 2 + 38}, $ry) size:(26, 26) fill:$color color:$color in 0.2s")
+                    sb.append("\ntext \"${escapeQuotes(label)}\" at (${cx - w / 2 + 72}, $ry) align:left size:24 in 0.25s")
+                }
+                sb.toString()
+            }
             "chart" -> {
                 val chartKind = (args.str("chartKind") ?: args.str("chartType") ?: "bar").lowercase(Locale.US)
                 val entriesText = formatChartEntries(args) ?: "A:25, B:55, C:85"
@@ -584,17 +870,27 @@ object McpScriptHelper {
             }
             "erase" -> {
                 val target = args.str("target") ?: "all"
-                "${timing}erase $target in ${dur ?: "0.6s"}"
+                val sfx = args.str("sfx")?.let { " sfx:${it.trim()}" } ?: ""
+                val vol = (args.floatVal("sfxVolume") ?: args.floatVal("sfx_volume") ?: args.floatVal("volume") ?: args.floatVal("gain"))?.let {
+                    " volume:${String.format(Locale.US, "%.2f", it.coerceIn(0f, 2f))}"
+                } ?: ""
+                "${timing}erase $target$sfx$vol in ${dur ?: "0.6s"}"
             }
             "sfx" -> {
                 val sound = args.str("sfx") ?: args.str("sound") ?: "chime"
-                "${timing}sfx $sound"
+                val vol = (args.floatVal("sfxVolume") ?: args.floatVal("sfx_volume") ?: args.floatVal("volume") ?: args.floatVal("gain"))?.let {
+                    " volume:${String.format(Locale.US, "%.2f", it.coerceIn(0f, 2f))}"
+                } ?: ""
+                "${timing}sfx $sound$vol"
             }
             "wait" -> "wait ${dur ?: "0.5s"}"
             "transition" -> {
                 val style = args.str("style") ?: args.str("transition") ?: "wipe_left"
                 val sfx = args.str("sfx")?.let { " sfx:$it" } ?: ""
-                "transition $style$sfx in ${dur ?: "0.5s"}"
+                val vol = (args.floatVal("sfxVolume") ?: args.floatVal("sfx_volume") ?: args.floatVal("volume") ?: args.floatVal("gain"))?.let {
+                    " volume:${String.format(Locale.US, "%.2f", it.coerceIn(0f, 2f))}"
+                } ?: ""
+                "transition $style$sfx$vol in ${dur ?: "0.5s"}"
             }
             else -> return Result.failure(IllegalArgumentException("Unsupported element kind '$kind'"))
         }
@@ -851,6 +1147,14 @@ object McpScriptHelper {
         }
         args.str("sfx")?.let { sfx ->
             current = DslCompiler.patchPropertyInScript(current, recompile(current), "sfx", sfx.trim())
+        }
+        (args.floatVal("sfxVolume") ?: args.floatVal("sfx_volume") ?: args.floatVal("volume") ?: args.floatVal("gain"))?.let { vol ->
+            current = DslCompiler.patchPropertyInScript(
+                current,
+                recompile(current),
+                "volume",
+                String.format(Locale.US, "%.2f", vol.coerceIn(0f, 2f))
+            )
         }
         args.str("outline")?.let { ol ->
             current = DslCompiler.patchPropertyInScript(current, recompile(current), "outline", ol.trim())

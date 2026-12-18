@@ -16,6 +16,7 @@ class DslParser(
         var themeName = "whiteboard_modern"
         var defaultHand: CursorStyle? = null
         var fontName = "sans"
+        var defaultSfx: SfxKind? = null
         val scenes = mutableListOf<SceneAst>()
         val overrides = mutableListOf<OverrideAst>()
 
@@ -67,10 +68,17 @@ class DslParser(
                             val t = consumeValueToken()
                             if (t != null) {
                                 val norm = t.lowercase()
-                                if (norm in setOf("whiteboard_modern", "warm_paper", "dark_slate", "notebook_paper", "notebook_dark", "chalkboard", "blueprint", "kraft_paper", "midnight_oled")) {
+                                if (norm in setOf(
+                                        "whiteboard_modern", "warm_paper", "dark_slate",
+                                        "notebook_paper", "notebook_dark", "chalkboard",
+                                        "blueprint", "kraft_paper", "midnight_oled",
+                                        "pastel_kids", "bold_comic", "minimal_corporate",
+                                        "cyber_neon", "sepia_vintage", "mint_studio",
+                                        "clinical_lab", "nature_doc"
+                                    )) {
                                     themeName = norm
                                 } else {
-                                    addError(tTok, "Unknown theme '$t'", "Supported: whiteboard_modern, warm_paper, dark_slate, notebook_paper, notebook_dark, chalkboard, blueprint, kraft_paper, midnight_oled", code = "UNKNOWN_THEME")
+                                    addError(tTok, "Unknown theme '$t'", "Supported: whiteboard_modern, warm_paper, dark_slate, notebook_paper, notebook_dark, chalkboard, blueprint, kraft_paper, midnight_oled, pastel_kids, bold_comic, minimal_corporate, cyber_neon, sepia_vintage, mint_studio, clinical_lab, nature_doc", code = "UNKNOWN_THEME")
                                 }
                             } else {
                                 addError(tok, "Expected theme name after @theme", "Example: @theme whiteboard_modern", code = "UNKNOWN_THEME")
@@ -86,10 +94,10 @@ class DslParser(
                                 if (parsed != null) {
                                     defaultHand = parsed
                                 } else {
-                                    addError(hTok, "Unknown hand style '$h'", "Supported: marker, stylus, none", code = "UNKNOWN_HAND")
+                                    addError(hTok, "Unknown hand style '$h'", "Supported: marker, stylus, pencil, pen, chalk, brush, finger, none", code = "UNKNOWN_HAND")
                                 }
                             } else {
-                                addError(tok, "Expected marker, stylus, or none after @hand", code = "UNKNOWN_HAND")
+                                addError(tok, "Expected marker, stylus, pencil, pen, chalk, brush, finger, or none after @hand", code = "UNKNOWN_HAND")
                             }
                             skipToNewline()
                         }
@@ -109,10 +117,21 @@ class DslParser(
                             }
                             skipToNewline()
                         }
+                        "@sfx" -> {
+                            advance()
+                            val sTok = peek()
+                            val s = consumeValueToken()
+                            if (s != null) {
+                                defaultSfx = SfxKind.fromDsl(s)
+                            } else {
+                                addError(sTok, "Expected SFX name after @sfx", "Example: @sfx none")
+                            }
+                            skipToNewline()
+                        }
                         "@scene" -> scenes.add(parseScene(overrides))
                         "@override" -> overrides.add(parseOverrideDirective())
                         else -> {
-                            addError(tok, "Unknown directive '${tok.lexeme}'", "Supported: @canvas, @fps, @theme, @hand, @font, @scene, @override")
+                            addError(tok, "Unknown directive '${tok.lexeme}'", "Supported: @canvas, @fps, @theme, @hand, @font, @sfx, @scene, @override")
                             skipToNewline()
                         }
                     }
@@ -160,7 +179,8 @@ class DslParser(
             defaultHand = defaultHand,
             fontName = fontName,
             scenes = scenes,
-            overrides = overrides
+            overrides = overrides,
+            defaultSfx = defaultSfx
         ) to diagnostics
     }
 
@@ -692,17 +712,31 @@ class DslParser(
             if (target == null) addError(cmdTok, "Expected element id or 'all' after erase")
         }
         var durationNs = 500_000_000L
+        var sfx = SfxKind.AUTO
+        var sfxVolume: Float? = null
         while (!isLineEnd()) {
             val t = peek()
-            if (t.kind == TokenKind.IDENT && t.lexeme.equals("in", ignoreCase = true)) {
-                advance()
-                durationNs = parseDurationOrDefault(durationNs)
-            } else {
-                advance()
+            when {
+                t.kind == TokenKind.IDENT && t.lexeme.equals("in", ignoreCase = true) -> {
+                    advance()
+                    durationNs = parseDurationOrDefault(durationNs)
+                }
+                t.kind == TokenKind.IDENT -> {
+                    val key = advance().lexeme.lowercase()
+                    if (match(TokenKind.COLON) != null) {
+                        when (key) {
+                            "sfx" -> sfx = SfxKind.fromDsl(consumeValueToken())
+                            "volume", "gain", "sfx_volume", "sfx_gain", "erase_volume", "erase_gain" ->
+                                sfxVolume = parseVolumeGain(consumeValueToken())
+                            else -> consumeValueToken()
+                        }
+                    }
+                }
+                else -> advance()
             }
         }
         skipToNewline()
-        return CommandAst.Erase(target, eraseAll, durationNs)
+        return CommandAst.Erase(target, eraseAll, durationNs, sfx, sfxVolume)
     }
 
     private fun parseCamera(cmdTok: Token): CommandAst.Camera {
@@ -715,6 +749,8 @@ class DslParser(
         var tiltYDeg: Float? = null
         var rollDeg: Float? = null
         var drift: Float? = null
+        var sfx = SfxKind.AUTO
+        var sfxVolume: Float? = null
 
         while (!isLineEnd()) {
             val t = peek()
@@ -738,6 +774,9 @@ class DslParser(
                             "tilt_y", "yaw" -> tiltYDeg = match(TokenKind.NUMBER)?.lexeme?.toFloatOrNull()?.coerceIn(-45f, 45f)
                             "roll" -> rollDeg = match(TokenKind.NUMBER)?.lexeme?.toFloatOrNull()?.coerceIn(-45f, 45f)
                             "drift" -> drift = match(TokenKind.NUMBER)?.lexeme?.toFloatOrNull()?.coerceIn(0f, 1f)
+                            "sfx" -> sfx = SfxKind.fromDsl(consumeValueToken())
+                            "volume", "gain", "sfx_volume", "sfx_gain", "camera_volume", "camera_gain" ->
+                                sfxVolume = parseVolumeGain(consumeValueToken())
                             else -> consumeValueToken()
                         }
                     }
@@ -756,7 +795,7 @@ class DslParser(
             addWarning(cmdTok, "Zero-second camera move", "Use a non-zero duration (e.g. in 0.8s) for smooth camera motion", code = "ZERO_DURATION_MOVE")
         }
         skipToNewline()
-        return CommandAst.Camera(zoom, pan, target, durationNs, easing, tiltXDeg, tiltYDeg, rollDeg, drift)
+        return CommandAst.Camera(zoom, pan, target, durationNs, easing, tiltXDeg, tiltYDeg, rollDeg, drift, sfx, sfxVolume)
     }
 
     private fun parseFormula(cmdTok: Token): CommandAst.Formula {
@@ -839,6 +878,7 @@ class DslParser(
         }
         var durationNs = 500_000_000L
         var sfx = SfxKind.AUTO
+        var volume: Float? = null
         while (!isLineEnd()) {
             val t = peek()
             when {
@@ -852,21 +892,58 @@ class DslParser(
                         sfx = SfxKind.fromDsl(consumeValueToken())
                     }
                 }
+                t.kind == TokenKind.IDENT -> {
+                    val key = advance().lexeme.lowercase()
+                    if (match(TokenKind.COLON) != null) {
+                        when (key) {
+                            "volume", "gain", "sfx_volume", "sfx_gain", "transition_volume", "transition_gain" ->
+                                volume = parseVolumeGain(consumeValueToken())
+                            else -> consumeValueToken()
+                        }
+                    }
+                }
                 else -> advance()
             }
         }
         skipToNewline()
-        return CommandAst.Transition(kind, durationNs, sfx)
+        return CommandAst.Transition(kind, durationNs, sfx, volume)
     }
 
     private fun parseSfx(cmdTok: Token): CommandAst.Sfx {
         val name = consumeValueToken()
         val kind = SfxKind.fromDsl(name)
-        if (name == null || kind == SfxKind.AUTO) {
-            addWarning(cmdTok, "Expected SFX name (whoosh, pop, chime, tick, scribble, swipe, erase)")
+        val isCustomFile = name != null && kind == SfxKind.AUTO && (
+            name.contains('.') ||
+                name.contains('/') ||
+                name.startsWith("library:", ignoreCase = true) ||
+                name.startsWith("downloads:", ignoreCase = true) ||
+                name.startsWith("content://", ignoreCase = true)
+            )
+        if (name == null || (kind == SfxKind.AUTO && !isCustomFile)) {
+            addWarning(cmdTok, "Expected SFX name (whoosh, pop, chime, tick, scribble, swipe, erase) or audio file path")
+        }
+        var volume: Float? = null
+        while (!isLineEnd()) {
+            val t = peek()
+            if (t.kind == TokenKind.IDENT) {
+                val key = advance().lexeme.lowercase()
+                if (match(TokenKind.COLON) != null) {
+                    when (key) {
+                        "volume", "gain", "sfx_volume", "sfx_gain" ->
+                            volume = parseVolumeGain(consumeValueToken())
+                        else -> consumeValueToken()
+                    }
+                }
+            } else {
+                advance()
+            }
         }
         skipToNewline()
-        return CommandAst.Sfx(if (kind == SfxKind.AUTO) SfxKind.WHOOSH else kind)
+        return if (isCustomFile) {
+            CommandAst.Sfx(SfxKind.CUSTOM, volume, customPath = name)
+        } else {
+            CommandAst.Sfx(if (kind == SfxKind.AUTO) SfxKind.WHOOSH else kind, volume)
+        }
     }
 
     private fun parseLayoutBlock(kindName: String, cmdTok: Token): CommandAst.LayoutBlock {

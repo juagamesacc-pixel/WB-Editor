@@ -3,12 +3,22 @@ package com.jua.wbeditor.dsl
 enum class CursorStyle(val dslName: String, val displayName: String) {
     MARKER("marker", "Marker Hand"),
     STYLUS("stylus", "Stylus Pen"),
+    PENCIL("pencil", "Wooden Pencil"),
+    PEN("pen", "Fountain Pen"),
+    CHALK("chalk", "Chalk Stick"),
+    BRUSH("brush", "Paint Brush"),
+    FINGER("finger", "Pointing Hand"),
     NONE("none", "No Cursor");
 
     companion object {
         fun fromDslOrNull(value: String?): CursorStyle? = when (value?.lowercase()) {
             "marker", "hand" -> MARKER
-            "stylus", "pen" -> STYLUS
+            "stylus" -> STYLUS
+            "pencil", "graphite" -> PENCIL
+            "pen", "fountain_pen", "ink" -> PEN
+            "chalk" -> CHALK
+            "brush", "paintbrush" -> BRUSH
+            "finger", "pointer" -> FINGER
             "none", "off" -> NONE
             else -> null
         }
@@ -93,10 +103,16 @@ enum class ChartKind(val dslName: String) {
     GAUGE("gauge"),
     FUNNEL("funnel"),
     TIMELINE("timeline"),
-    KPI("kpi");
+    KPI("kpi"),
+    SCATTER("scatter"),
+    HISTOGRAM("histogram"),
+    BOX_PLOT("box_plot");
 
     companion object {
-        fun fromDsl(value: String): ChartKind? = entries.find { it.dslName.equals(value, ignoreCase = true) }
+        fun fromDsl(value: String): ChartKind? = when (value.lowercase()) {
+            "boxplot", "box" -> BOX_PLOT
+            else -> entries.find { it.dslName.equals(value, ignoreCase = true) }
+        }
     }
 }
 
@@ -140,7 +156,8 @@ enum class SfxKind(val dslName: String) {
     ALERT("alert"),
     FLIP("flip"),
     THUD("thud"),
-    SPARKLE("sparkle");
+    SPARKLE("sparkle"),
+    CUSTOM("custom");
 
     companion object {
         fun fromDsl(value: String?): SfxKind = when (value?.lowercase()) {
@@ -162,6 +179,16 @@ enum class SfxKind(val dslName: String) {
             "sparkle", "magic", "shimmer" -> SPARKLE
             else -> AUTO
         }
+    }
+}
+
+fun parseVolumeGain(raw: String?): Float? {
+    val cleaned = raw?.trim()?.lowercase() ?: return null
+    if (cleaned.isEmpty()) return null
+    return when {
+        cleaned.endsWith("%") -> cleaned.dropLast(1).trim().toFloatOrNull()?.div(100f)?.coerceIn(0f, 2.0f)
+        cleaned.endsWith("x") -> cleaned.dropLast(1).trim().toFloatOrNull()?.coerceIn(0f, 2.0f)
+        else -> cleaned.toFloatOrNull()?.coerceIn(0f, 2.0f)
     }
 }
 
@@ -256,7 +283,8 @@ data class ScriptAst(
     val defaultHand: CursorStyle? = null,
     val fontName: String = "sans",
     val scenes: List<SceneAst>,
-    val overrides: List<OverrideAst> = emptyList()
+    val overrides: List<OverrideAst> = emptyList(),
+    val defaultSfx: SfxKind? = null
 )
 
 data class SceneAst(
@@ -330,7 +358,9 @@ sealed interface CommandAst {
     data class Erase(
         val target: TargetRef?,
         val eraseAll: Boolean,
-        val durationNs: Long
+        val durationNs: Long,
+        val sfx: SfxKind = SfxKind.AUTO,
+        val sfxVolume: Float? = null
     ) : CommandAst
 
     data class Camera(
@@ -342,17 +372,22 @@ sealed interface CommandAst {
         val tiltXDeg: Float? = null,
         val tiltYDeg: Float? = null,
         val rollDeg: Float? = null,
-        val drift: Float? = null
+        val drift: Float? = null,
+        val sfx: SfxKind = SfxKind.AUTO,
+        val sfxVolume: Float? = null
     ) : CommandAst
 
     data class Transition(
         val kind: TransitionKind,
         val durationNs: Long,
-        val sfx: SfxKind = SfxKind.AUTO
+        val sfx: SfxKind = SfxKind.AUTO,
+        val volume: Float? = null
     ) : CommandAst
 
     data class Sfx(
-        val kind: SfxKind
+        val kind: SfxKind,
+        val volume: Float? = null,
+        val customPath: String? = null
     ) : CommandAst
 
     data class LayoutBlock(
@@ -401,7 +436,20 @@ enum class ShapeKind(val dslName: String) {
     STAR("star"),
     ARROW_BLOCK("arrow_block"),
     SPEECH_BUBBLE("speech_bubble"),
+    THOUGHT_BUBBLE("thought_bubble"),
     CLOUD("cloud"),
+    BANNER("banner"),
+    CYLINDER("cylinder"),
+    BLOB("blob"),
+    CHEVRON("chevron"),
+    NUMBER_LINE("number_line"),
+    COORDINATE_PLANE("coordinate_plane"),
+    MAGNIFIER("magnifier"),
+    RESISTOR("resistor"),
+    CAPACITOR("capacitor"),
+    SPRING_COIL("spring_coil"),
+    LENS_CONVEX("lens_convex"),
+    PRISM("prism"),
     WAVE("wave"),
     AXIS("axis"),
     ARC("arc"),
@@ -421,9 +469,22 @@ enum class ShapeKind(val dslName: String) {
             "diamond", "rhombus", "decision" -> DIAMOND
             "hexagon", "hex", "benzene" -> HEXAGON
             "star", "spark", "burst" -> STAR
-            "arrow_block", "block_arrow", "chevron" -> ARROW_BLOCK
+            "arrow_block", "block_arrow" -> ARROW_BLOCK
+            "chevron", "process_chevron" -> CHEVRON
             "speech_bubble", "bubble", "speech" -> SPEECH_BUBBLE
+            "thought_bubble", "thought" -> THOUGHT_BUBBLE
             "cloud" -> CLOUD
+            "banner", "ribbon" -> BANNER
+            "cylinder", "db", "drum" -> CYLINDER
+            "blob", "organic" -> BLOB
+            "number_line", "numberline" -> NUMBER_LINE
+            "coordinate_plane", "coord_plane", "xy_plane", "graph_axes" -> COORDINATE_PLANE
+            "magnifier", "zoom_lens", "inset" -> MAGNIFIER
+            "resistor" -> RESISTOR
+            "capacitor" -> CAPACITOR
+            "spring_coil", "coil" -> SPRING_COIL
+            "lens_convex", "convex_lens", "lens" -> LENS_CONVEX
+            "prism" -> PRISM
             "wave", "sine", "sin" -> WAVE
             "axis", "axes" -> AXIS
             "arc", "ring", "progress_ring" -> ARC
@@ -568,7 +629,9 @@ data class SceneIR(
     val pattern: BoardPattern = BoardPattern.DOTS_SUBTLE,
     val grain: Float = 0f,
     val vignette: Float = 0f,
-    val voiceFile: String? = null
+    val voiceFile: String? = null,
+    val musicVolume: Float = 0.34f,
+    val voiceVolume: Float = 1.0f
 )
 
 data class TimelineOp(
@@ -740,7 +803,8 @@ data class SfxEvent(
     val timeNs: Long,
     val kind: SfxKind,
     val durationNs: Long,
-    val gain: Float = 0.75f
+    val gain: Float = 0.75f,
+    val customPath: String? = null
 )
 
 data class OverlapCauseSpan(

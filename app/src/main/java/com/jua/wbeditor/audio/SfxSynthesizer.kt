@@ -584,29 +584,39 @@ object AudioMixBuilder {
                 val vf = scene.voiceFile?.takeIf { it.isNotBlank() }
                 if (text == null && vf == null) continue
                 if (scene.endNs <= sceneWindowStartNs || scene.startNs >= sceneWindowEndNs) continue
-                val wav = voiceCache.wavFileFor(VoiceKey(scene.id, text ?: "", voiceFile = vf))
-                if (!wav.exists() || wav.length() <= 44L) continue
-                val pcm = WavReader.readAs48kStereoPcm(wav)
+                val cachedWav = voiceCache.wavFileFor(VoiceKey(scene.id, text ?: "", voiceFile = vf))
+                val resolvedVoice = if (cachedWav.exists() && cachedWav.length() > 44L) {
+                    cachedWav
+                } else if (vf != null) {
+                    resolveAudioAsset(context, assetsDir, vf, preferSfx = false)
+                } else null
+                if (resolvedVoice == null || !resolvedVoice.exists()) continue
+                val pcm = decodeAudioFileTo48kStereoPcm(resolvedVoice)
                 if (pcm.isEmpty()) continue
                 val relStartNs = (scene.startNs - sceneWindowStartNs).coerceAtLeast(0L)
                 val startSample = (relStartNs * SfxSynthesizer.SAMPLE_RATE.toLong()) / 1_000_000_000L
                 val frameCount = (pcm.size / 2).toLong()
-                clips.add(SceneAudioClip(startSample48k = startSample, pcm48kStereo = pcm, gain = 1.0f))
+                clips.add(SceneAudioClip(startSample48k = startSample, pcm48kStereo = pcm, gain = scene.voiceVolume))
                 voiceWindows.add(startSample until (startSample + frameCount))
             }
         }
 
-        // 1. Procedural SFX events
+        // 1. Procedural & Custom SFX events (from Library/SFX, project assets, or Downloads)
         for (ev in timeline.sfxEvents) {
             if (ev.timeNs < sceneWindowStartNs || ev.timeNs >= sceneWindowEndNs) continue
-            val pcm = SfxSynthesizer.getPcm(ev.kind, ev.durationNs)
+            val pcm = if (ev.kind == SfxKind.CUSTOM && !ev.customPath.isNullOrBlank()) {
+                val sfxFile = resolveAudioAsset(context, assetsDir, ev.customPath, preferSfx = true)
+                if (sfxFile != null) getCachedDecodedAudio(sfxFile) else ShortArray(0)
+            } else {
+                SfxSynthesizer.getPcm(ev.kind, ev.durationNs)
+            }
             if (pcm.isEmpty()) continue
             val relStartNs = (ev.timeNs - sceneWindowStartNs).coerceAtLeast(0L)
             val startSample = (relStartNs * SfxSynthesizer.SAMPLE_RATE.toLong()) / 1_000_000_000L
             clips.add(SceneAudioClip(startSample48k = startSample, pcm48kStereo = pcm, gain = ev.gain))
         }
 
-        // 2. Optional background music per scene (music:"filename.mp3") with smooth auto-ducking under voiceover
+        // 2. Optional background music per scene (music:"filename.mp3" or "downloads/track.mp3") with smooth auto-ducking under voiceover
         val duckAttackSamples = (SfxSynthesizer.SAMPLE_RATE * 0.20f).toLong()
         val duckReleaseSamples = (SfxSynthesizer.SAMPLE_RATE * 0.30f).toLong()
         val duckMinGain = 0.32f
@@ -617,8 +627,8 @@ object AudioMixBuilder {
             val overlapEnd = minOf(scene.endNs, sceneWindowEndNs)
             if (overlapEnd <= overlapStart) continue
 
-            val musicFile = resolveContainedAsset(assetsDir, musicRel) ?: continue
-            val musicPcm = MusicDecoder.decodeTo48kStereoPcm(musicFile)
+            val musicFile = resolveAudioAsset(context, assetsDir, musicRel, preferSfx = false) ?: continue
+            val musicPcm = getCachedDecodedAudio(musicFile)
             if (musicPcm.isEmpty()) continue
 
             val durNs = overlapEnd - overlapStart
@@ -644,7 +654,7 @@ object AudioMixBuilder {
                 trimmed[i * 2 + 1] = (musicPcm[srcIdx + 1] * env).roundToInt().toShort()
             }
 
-            clips.add(SceneAudioClip(startSample48k = startSample, pcm48kStereo = trimmed, gain = 0.34f))
+            clips.add(SceneAudioClip(startSample48k = startSample, pcm48kStereo = trimmed, gain = scene.musicVolume))
         }
 
         return clips
@@ -674,6 +684,61 @@ object AudioMixBuilder {
             if (duck < gain) gain = duck
         }
         return gain
+    }
+
+    private val decodedAudioCache = LruCache<String, ShortArray>(16)
+
+    private fun decodeAudioFileTo48kStereoPcm(file: File): ShortArray {
+        if (file.extension.equals("wav", ignoreCase = true)) {
+            val wav = WavReader.readAs48kStereoPcm(file)
+            if (wav.isNotEmpty()) return wav
+        }
+        return MusicDecoder.decodeTo48kStereoPcm(file)
+    }
+
+    private fun getCachedDecodedAudio(file: File): ShortArray {
+        val key = "${file.absolutePath}|${file.lastModified()}|${file.length()}"
+        decodedAudioCache.get(key)?.let { return it }
+        val pcm = decodeAudioFileTo48kStereoPcm(file)
+        if (pcm.isNotEmpty() && pcm.size <= 48_000 * 2 * 180) {
+            decodedAudioCache.put(key, pcm)
+        }
+        return pcm
+    }
+
+    private fun resolveAudioAsset(
+        context: Context,
+        assetsDir: File,
+        requestedPath: String,
+        preferSfx: Boolean
+    ): File? {
+        val cleanReq = requestedPath
+            .removePrefix("library:")
+            .removePrefix("sfx:")
+            .removePrefix("audio:")
+            .trim()
+        val leafName = cleanReq.substringAfterLast('/').substringAfterLast('\\')
+
+        // 1. Project assets
+        resolveContainedAsset(assetsDir, cleanReq)?.let { return it }
+
+        // 2. Shared Library (SFX & Audio)
+        val sharedSfx = File(context.filesDir, "projects/shared/sfx")
+        val sharedAudio = File(context.filesDir, "projects/shared/audio")
+        val libSfx = File(context.filesDir, "library/SFX")
+        val libAudio = File(context.filesDir, "library/Audio")
+        val searchDirs = if (preferSfx) {
+            listOf(sharedSfx, libSfx, sharedAudio, libAudio)
+        } else {
+            listOf(sharedAudio, libAudio, sharedSfx, libSfx)
+        }
+        for (dir in searchDirs) {
+            if (!dir.exists()) continue
+            resolveContainedAsset(dir, leafName)?.let { return it }
+        }
+
+        // 3. Downloads directory (direct path, downloads/<name>, content://, or filename in Downloads)
+        return DownloadsAudioScanner.resolveDownloadAudioFile(context, requestedPath)
     }
 
     private fun resolveContainedAsset(assetsDir: File, requestedPath: String): File? {

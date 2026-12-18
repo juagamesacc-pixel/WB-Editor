@@ -223,6 +223,13 @@ fun AssetManagerSheet(
     importedSvgs: List<String>,
     importedImages: List<String> = emptyList(),
     importedAudio: List<String> = emptyList(),
+    librarySfx: List<String> = emptyList(),
+    libraryAudio: List<String> = emptyList(),
+    downloadsAudio: List<com.jua.wbeditor.audio.DownloadAudioEntry> = emptyList(),
+    hasAudioPermission: Boolean = false,
+    libraryItems: List<com.jua.wbeditor.svg.CustomLibraryItem> = emptyList(),
+    libraryLinked: Boolean = false,
+    libraryPublicPath: String = "Documents/ScribeForge/Library",
     previewedSvg: BakedSvg?,
     previewedName: String?,
     onPreviewAsset: (AssetRef, String) -> Unit,
@@ -230,18 +237,28 @@ fun AssetManagerSheet(
     onPickCustomSvg: () -> Unit,
     onPickPhoto: () -> Unit = {},
     onPickAudio: () -> Unit = {},
+    onPickSfx: () -> Unit = {},
+    onRequestAudioPermission: () -> Unit = {},
+    onRefreshDownloadsAudio: () -> Unit = {},
+    onImportDownloadAudio: (com.jua.wbeditor.audio.DownloadAudioEntry, Boolean) -> Unit = { _, _ -> },
+    onApplySfxToScript: (String) -> Unit = {},
+    onLinkExternalFolder: () -> Unit = {},
+    onSyncExternalLibrary: () -> Unit = {},
+    onInsertLibraryItem: (com.jua.wbeditor.svg.CustomLibraryItem) -> Unit = {},
+    onRemoveLibraryItem: (com.jua.wbeditor.svg.LibraryItemKind, String) -> Unit = { _, _ -> },
     onInsertAsset: (AssetRef, SvgFillMode) -> Unit,
     onApplyMusicToScene: (String) -> Unit = {},
     onDismiss: () -> Unit
 ) {
-    var activeTab by remember { mutableIntStateOf(0) } // 0: Icons/SVG, 1: Photos, 2: Music
+    var activeTab by remember { mutableIntStateOf(0) } // 0: Icons/SVG, 1: Photos, 2: Music, 3: Persistent Library
     var search by remember { mutableStateOf("") }
     var selectedCategory by remember { mutableStateOf("All") }
     var selectedFillMode by remember { mutableStateOf(SvgFillMode.AUTO) }
-    val categories = remember { listOf("All") + BundledIconCatalog.categories }
+    val allIcons = BundledIconCatalog.allIcons()
+    val categories = remember(allIcons.size) { listOf("All") + BundledIconCatalog.categories }
 
-    val filteredIcons = remember(search, selectedCategory) {
-        BundledIconCatalog.icons.filter { icon ->
+    val filteredIcons = remember(search, selectedCategory, allIcons.size) {
+        allIcons.filter { icon ->
             (selectedCategory == "All" || icon.category == selectedCategory) &&
                 (search.isBlank() || icon.name.contains(search, ignoreCase = true) || icon.category.contains(search, ignoreCase = true))
         }
@@ -293,28 +310,50 @@ fun AssetManagerSheet(
                         Spacer(Modifier.width(6.dp))
                         Text("Import Audio")
                     }
+                    3 -> OutlinedButton(
+                        onClick = onSyncExternalLibrary,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Icon(Icons.Filled.Refresh, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Sync")
+                    }
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
-                    selected = activeTab == 0,
-                    onClick = { activeTab = 0 },
-                    label = { Text("Icons & SVG") },
-                    modifier = Modifier.testTag("tab_icons_svg")
-                )
-                FilterChip(
-                    selected = activeTab == 1,
-                    onClick = { activeTab = 1 },
-                    label = { Text("Photos (${importedImages.size})") },
-                    modifier = Modifier.testTag("tab_photos")
-                )
-                FilterChip(
-                    selected = activeTab == 2,
-                    onClick = { activeTab = 2 },
-                    label = { Text("Music (${importedAudio.size})") },
-                    modifier = Modifier.testTag("tab_music")
-                )
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                item {
+                    FilterChip(
+                        selected = activeTab == 0,
+                        onClick = { activeTab = 0 },
+                        label = { Text("Icons & SVG") },
+                        modifier = Modifier.testTag("tab_icons_svg")
+                    )
+                }
+                item {
+                    FilterChip(
+                        selected = activeTab == 1,
+                        onClick = { activeTab = 1 },
+                        label = { Text("Photos (${importedImages.size})") },
+                        modifier = Modifier.testTag("tab_photos")
+                    )
+                }
+                item {
+                    FilterChip(
+                        selected = activeTab == 2,
+                        onClick = { activeTab = 2 },
+                        label = { Text("Audio (${importedAudio.size + librarySfx.size})") },
+                        modifier = Modifier.testTag("tab_music")
+                    )
+                }
+                item {
+                    FilterChip(
+                        selected = activeTab == 3,
+                        onClick = { activeTab = 3 },
+                        label = { Text("Public Library (${BundledIconCatalog.customIconsList().size + libraryItems.size + librarySfx.size + libraryAudio.size})") },
+                        modifier = Modifier.testTag("tab_public_library")
+                    )
+                }
             }
 
             when (activeTab) {
@@ -454,21 +493,128 @@ fun AssetManagerSheet(
                 }
                 2 -> {
                     Text(
-                        "Import background music tracks (MP3/M4A/WAV) to underscore scenes alongside procedural SFX.",
+                        "Import MP3/WAV/M4A music or custom SFX (saved to Library/SFX/ & Library/Audio/), or pick directly from Downloads.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    if (importedAudio.isEmpty()) {
-                        OutlinedButton(onClick = onPickAudio, modifier = Modifier.fillMaxWidth()) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(onClick = onPickAudio, modifier = Modifier.weight(1f)) {
                             Icon(Icons.Filled.MusicNote, null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Choose Music File")
+                            Spacer(Modifier.width(4.dp))
+                            Text("Import Music")
                         }
-                    } else {
-                        LazyColumn(
-                            modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
+                        OutlinedButton(onClick = onPickSfx, modifier = Modifier.weight(1f)) {
+                            Icon(Icons.Filled.AudioFile, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Import SFX")
+                        }
+                    }
+
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 310.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        item {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("DOWNLOADS (.MP3)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    if (!hasAudioPermission) {
+                                        TextButton(onClick = onRequestAudioPermission, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                                            Text("Grant Permission")
+                                        }
+                                    }
+                                    TextButton(onClick = onRefreshDownloadsAudio, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                                        Text("Refresh")
+                                    }
+                                }
+                            }
+                        }
+                        if (downloadsAudio.isEmpty()) {
+                            item {
+                                Text(
+                                    if (hasAudioPermission) "No .mp3 files found in Downloads." else "Tap 'Grant Permission' to browse .mp3 files in Downloads, or use Import Music / Import SFX above.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        } else {
+                            items(downloadsAudio) { entry ->
+                                Surface(
+                                    shape = MaterialTheme.shapes.small,
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(entry.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text("${(entry.sizeBytes / 1024).coerceAtLeast(1)} KB • Downloads", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
+                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            OutlinedButton(
+                                                onClick = {
+                                                    onImportDownloadAudio(entry, true)
+                                                    onDismiss()
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                            ) { Text("+ SFX") }
+                                            Button(
+                                                onClick = {
+                                                    onImportDownloadAudio(entry, false)
+                                                    onDismiss()
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                            ) { Text("Music") }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (librarySfx.isNotEmpty()) {
+                            item {
+                                Text("LIBRARY/SFX/", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                            }
+                            items(librarySfx) { sfxName ->
+                                Surface(
+                                    shape = MaterialTheme.shapes.small,
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.weight(1f)) {
+                                            Icon(Icons.Filled.AudioFile, null, tint = MaterialTheme.colorScheme.primary)
+                                            Text(sfxName, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                        Button(
+                                            onClick = {
+                                                onApplySfxToScript(sfxName)
+                                                onDismiss()
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                        ) { Text("Insert SFX") }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (importedAudio.isNotEmpty()) {
+                            item {
+                                Text("PROJECT & LIBRARY MUSIC", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                            }
                             items(importedAudio) { trackName ->
                                 Surface(
                                     shape = MaterialTheme.shapes.small,
@@ -477,7 +623,7 @@ fun AssetManagerSheet(
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Row(
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
@@ -491,7 +637,180 @@ fun AssetManagerSheet(
                                                 onDismiss()
                                             },
                                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                                        ) { Text("Set Scene Music") }
+                                        ) { Text("Set Music") }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                3 -> {
+                    val customIcons = BundledIconCatalog.customIconsList()
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                "Persistent Public Library: $libraryPublicPath",
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                            Text(
+                                "Custom icons, SVGs, photos & DSL items are saved to public external storage so uninstalling the app does not delete them.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = onLinkExternalFolder,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                ) {
+                                    Text(if (libraryLinked) "Relink Folder" else "Link / Restore Folder")
+                                }
+                                OutlinedButton(
+                                    onClick = onSyncExternalLibrary,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                ) {
+                                    Text("Sync Now")
+                                }
+                            }
+                        }
+                    }
+
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(customIcons) { icon ->
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("icon:${icon.name}", style = MaterialTheme.typography.titleSmall)
+                                        Text(icon.category, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        TextButton(onClick = { onRemoveLibraryItem(com.jua.wbeditor.svg.LibraryItemKind.ICON, icon.name) }) {
+                                            Text("Delete")
+                                        }
+                                        Button(
+                                            onClick = {
+                                                onInsertAsset(AssetRef.Icon(icon.name), selectedFillMode)
+                                                onDismiss()
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                        ) { Text("Insert") }
+                                    }
+                                }
+                            }
+                        }
+                        items(librarySfx) { sfxName ->
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("SFX/$sfxName", style = MaterialTheme.typography.titleSmall)
+                                        Text("Library/SFX/", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        TextButton(onClick = { onRemoveLibraryItem(com.jua.wbeditor.svg.LibraryItemKind.SFX, sfxName) }) {
+                                            Text("Delete")
+                                        }
+                                        Button(
+                                            onClick = {
+                                                onApplySfxToScript(sfxName)
+                                                onDismiss()
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                        ) { Text("Insert") }
+                                    }
+                                }
+                            }
+                        }
+                        items(libraryAudio) { audioName ->
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("Audio/$audioName", style = MaterialTheme.typography.titleSmall)
+                                        Text("Library/Audio/", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        TextButton(onClick = { onRemoveLibraryItem(com.jua.wbeditor.svg.LibraryItemKind.AUDIO, audioName) }) {
+                                            Text("Delete")
+                                        }
+                                        Button(
+                                            onClick = {
+                                                onApplyMusicToScene(audioName)
+                                                onDismiss()
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                        ) { Text("Set Music") }
+                                    }
+                                }
+                            }
+                        }
+                        items(libraryItems) { item ->
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(item.name, style = MaterialTheme.typography.titleSmall)
+                                        Text(
+                                            item.description.ifBlank { item.category },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        TextButton(onClick = { onRemoveLibraryItem(com.jua.wbeditor.svg.LibraryItemKind.ITEM, item.name) }) {
+                                            Text("Delete")
+                                        }
+                                        Button(
+                                            onClick = {
+                                                onInsertLibraryItem(item)
+                                                onDismiss()
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                        ) { Text("Insert") }
                                     }
                                 }
                             }

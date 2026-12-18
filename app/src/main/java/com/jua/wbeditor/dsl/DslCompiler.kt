@@ -36,6 +36,8 @@ object DslCompiler {
         val effectiveFontName = overrideSpec.fontName ?: ast.fontName
         val theme = resolveTheme(effectiveThemeName)
         val scriptDefaultHand = overrideSpec.hand ?: ast.defaultHand ?: defaultCursorOverride ?: CursorStyle.MARKER
+        val effectiveOverrideSfx = overrideSpec.sfx?.takeIf { it != SfxKind.AUTO }
+        val scriptDefaultSfx = ast.defaultSfx?.takeIf { it != SfxKind.AUTO }
         val effectiveSpeed = (overrideSpec.speed?.apply(1.0f) ?: 1.0f).coerceIn(0.15f, 8.0f)
         val motionScale = (overrideSpec.movement?.apply(1.0f) ?: 1.0f).coerceIn(0f, 3.5f)
 
@@ -91,15 +93,62 @@ object DslCompiler {
             val sceneOpsStartIdx = ops.size
             val bgColor = overrideSpec.bgColorArgb ?: parseColorValidated(scene.props["bg"], theme.bgArgb, scene.line, diagnostics)
             val sceneHand = overrideSpec.hand ?: scene.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: scriptDefaultHand
+            val sceneSfx = scene.props["sfx"]?.let { SfxKind.fromDsl(it) }?.takeIf { it != SfxKind.AUTO }
+            val sceneSfxVolume = parseVolumeGain(scene.props["sfx_volume"] ?: scene.props["sfx_gain"] ?: scene.props["volume"] ?: scene.props["gain"])
+            val sceneWriteVolume = parseVolumeGain(scene.props["write_volume"] ?: scene.props["scribble_volume"] ?: scene.props["write_gain"] ?: scene.props["scribble_gain"])
+            val sceneTransitionVolume = parseVolumeGain(scene.props["transition_volume"] ?: scene.props["transition_gain"])
+            val sceneCameraVolume = parseVolumeGain(scene.props["camera_volume"] ?: scene.props["camera_gain"])
+            val sceneEraseVolume = parseVolumeGain(scene.props["erase_volume"] ?: scene.props["erase_gain"])
+
+            fun resolveEffectiveSfx(cmdSfx: SfxKind): SfxKind =
+                effectiveOverrideSfx
+                    ?: cmdSfx.takeIf { it != SfxKind.AUTO }
+                    ?: sceneSfx
+                    ?: scriptDefaultSfx
+                    ?: SfxKind.AUTO
+
+            fun cmdVolumeProp(props: Map<String, String>): Float? =
+                parseVolumeGain(props["sfx_volume"] ?: props["sfx_gain"] ?: props["volume"] ?: props["gain"])
+
+            fun emitSfx(
+                timeNs: Long,
+                kind: SfxKind,
+                durationNs: Long,
+                defaultGain: Float,
+                cmdVolume: Float? = null,
+                categoryOverride: NumericConstraint? = null,
+                sceneCategoryVolume: Float? = null,
+                customPath: String? = null
+            ) {
+                if (kind == SfxKind.NONE || kind == SfxKind.AUTO) return
+                val effectiveCatOverride = categoryOverride ?: when (kind) {
+                    SfxKind.SCRIBBLE, SfxKind.TICK -> overrideSpec.writeVolume
+                    SfxKind.ERASE -> overrideSpec.eraseVolume
+                    else -> null
+                }
+                val effectiveSceneCat = sceneCategoryVolume ?: when (kind) {
+                    SfxKind.SCRIBBLE, SfxKind.TICK -> sceneWriteVolume
+                    SfxKind.ERASE -> sceneEraseVolume
+                    else -> null
+                }
+                val base = cmdVolume ?: effectiveSceneCat ?: sceneSfxVolume ?: defaultGain
+                val finalGain = ((effectiveCatOverride ?: overrideSpec.sfxVolume)?.apply(base) ?: base).coerceIn(0f, 2.0f)
+                if (finalGain > 0.001f) {
+                    sfxEvents.add(SfxEvent(timeNs, kind, durationNs, gain = finalGain, customPath = customPath))
+                }
+            }
             val voiceText = scene.props["voice"]?.takeIf { it.isNotBlank() }
             val voiceFile = scene.props["voice_file"]?.takeIf { it.isNotBlank() }
             val musicPath = scene.props["music"]?.takeIf { it.isNotBlank() }
+            val sceneMusicVolume = parseVolumeGain(scene.props["music_volume"] ?: scene.props["music_gain"]) ?: 0.34f
+            val sceneVoiceVolume = parseVolumeGain(scene.props["voice_volume"] ?: scene.props["voice_gain"]) ?: 1.0f
             val isNotebookTheme = effectiveThemeName == "notebook_paper" || effectiveThemeName == "notebook_dark"
             val scenePattern = BoardPattern.fromDslOrNull(scene.props["pattern"])
                 ?: when (effectiveThemeName) {
                     "notebook_paper", "notebook_dark" -> BoardPattern.DOTS_DENSE
                     "blueprint" -> BoardPattern.CROSSHAIR
                     "chalkboard", "kraft_paper", "midnight_oled" -> BoardPattern.NONE
+                    "cyber_neon" -> BoardPattern.GRID
                     else -> BoardPattern.DOTS_SUBTLE
                 }
             val sceneGrain = scene.props["grain"]?.toFloatOrNull()?.coerceIn(0f, 1f)
@@ -172,21 +221,34 @@ object DslCompiler {
                         transitionKind = cmd.kind
                         val transDur = applyDurationConstraint(cmd.durationNs, minNs = 80_000_000L)
                         transitionDurationNs = transDur
-                        val effectiveSfx = overrideSpec.sfx ?: cmd.sfx
+                        val effectiveSfx = resolveEffectiveSfx(cmd.sfx)
                         if (cmd.kind != TransitionKind.NONE && effectiveSfx != SfxKind.NONE) {
                             val chosenSfx = if (effectiveSfx == SfxKind.AUTO) SfxKind.WHOOSH else effectiveSfx
                             val sceneEndGuess = sceneStartNs + max(sceneLocalCursorNs, localStart + transDur)
                             val transStart = (sceneEndGuess - transDur).coerceAtLeast(sceneStartNs)
-                            sfxEvents.add(SfxEvent(transStart, chosenSfx, transDur.coerceIn(180_000_000L, 650_000_000L), gain = 0.78f))
+                            emitSfx(
+                                transStart,
+                                chosenSfx,
+                                transDur.coerceIn(180_000_000L, 650_000_000L),
+                                defaultGain = 0.78f,
+                                cmdVolume = cmd.volume,
+                                categoryOverride = overrideSpec.transitionVolume,
+                                sceneCategoryVolume = sceneTransitionVolume
+                            )
                         }
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + transDur)
                     }
                     is CommandAst.Sfx -> {
-                        val chosen = overrideSpec.sfx ?: cmd.kind
-                        if (chosen != SfxKind.NONE && chosen != SfxKind.AUTO) {
-                            sfxEvents.add(SfxEvent(absStart, chosen, 380_000_000L, gain = 0.85f))
-                        }
+                        val chosen = resolveEffectiveSfx(cmd.kind)
+                        emitSfx(
+                            absStart,
+                            chosen,
+                            380_000_000L,
+                            defaultGain = 0.85f,
+                            cmdVolume = cmd.volume,
+                            customPath = if (chosen == SfxKind.CUSTOM) cmd.customPath else null
+                        )
                     }
                     is CommandAst.LayoutBlock -> {
                         val gap = cmd.props["gap"]?.toFloatOrNull() ?: 48f
@@ -233,7 +295,7 @@ object DslCompiler {
 
                         val dur = applyDurationConstraint(cmd.durationNs, minNs = 100_000_000L)
                         val title = cmd.props["title"]?.takeIf { it.isNotBlank() }
-                        val isDarkTheme = effectiveThemeName in listOf("notebook_dark", "dark_slate", "chalkboard", "blueprint", "midnight_oled")
+                        val isDarkTheme = effectiveThemeName in listOf("notebook_dark", "dark_slate", "chalkboard", "blueprint", "midnight_oled", "cyber_neon")
                         val isTransparent = cmd.props["transparent"]?.equals("true", ignoreCase = true) == true
                         val defaultFill = if (isTransparent) 0x00000000 else if (isDarkTheme) 0xFF1E293B.toInt() else 0xFFFBF8F1.toInt()
                         val fillArgb = if (isTransparent) 0x00000000 else parseColorOrDefault(cmd.props["fill"] ?: cmd.props["bg"], defaultFill)
@@ -244,7 +306,7 @@ object DslCompiler {
                         val headerDivider = cmd.props["divider"]?.equals("true", ignoreCase = true) == true
                         val hand = overrideSpec.hand ?: cmd.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: CursorStyle.NONE
                         val easing = overrideSpec.easing ?: EasingType.fromDsl(cmd.props["ease"])
-                        val sfxProp = overrideSpec.sfx ?: SfxKind.fromDsl(cmd.props["sfx"])
+                        val sfxProp = resolveEffectiveSfx(SfxKind.fromDsl(cmd.props["sfx"]))
                         val rawVs = parseVisualStyle(cmd.props)
                         val cardVs = if (isTransparent || cmd.props.containsKey("shadow")) rawVs else rawVs.copy(shadow = ShadowStyle.CARD)
 
@@ -275,9 +337,7 @@ object DslCompiler {
                         )
                         ops.add(cardOp)
                         opsById[opId] = cardOp
-                        if (sfxProp != SfxKind.NONE && sfxProp != SfxKind.AUTO) {
-                            sfxEvents.add(SfxEvent(absStart, sfxProp, 280_000_000L, gain = 0.65f))
-                        }
+                        emitSfx(absStart, sfxProp, 280_000_000L, defaultGain = 0.65f, cmdVolume = cmdVolumeProp(cmd.props))
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
 
@@ -363,7 +423,7 @@ object DslCompiler {
                         val natural = cmd.props["order"]?.equals("natural", ignoreCase = true) ?: true
                         val fillMode = overrideSpec.fillMode ?: SvgFillMode.fromDsl(cmd.props["outline"])
                         val easing = overrideSpec.easing ?: EasingType.fromDsl(cmd.props["ease"])
-                        val sfxProp = overrideSpec.sfx ?: SfxKind.fromDsl(cmd.props["sfx"])
+                        val sfxProp = resolveEffectiveSfx(SfxKind.fromDsl(cmd.props["sfx"]))
 
                         val shapeKind = (cmd.asset as? AssetRef.Shape)?.let { ShapeKind.fromDslOrNull(it.name) }
                         val payload: OpPayload = if (cmd.asset is AssetRef.Image) {
@@ -463,7 +523,13 @@ object DslCompiler {
                         }
                         if (drawSfx != SfxKind.NONE) {
                             val sfxDur = if (drawSfx == SfxKind.SCRIBBLE) dur else 300_000_000L
-                            sfxEvents.add(SfxEvent(absStart, drawSfx, sfxDur, gain = if (drawSfx == SfxKind.SCRIBBLE) 0.68f else 0.78f))
+                            emitSfx(
+                                absStart,
+                                drawSfx,
+                                sfxDur,
+                                defaultGain = if (drawSfx == SfxKind.SCRIBBLE) 0.68f else 0.78f,
+                                cmdVolume = cmdVolumeProp(cmd.props)
+                            )
                         }
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
@@ -499,7 +565,7 @@ object DslCompiler {
                         val accent = overrideSpec.accentArgb ?: parseColorOrDefault(cmd.props["accent"], theme.secondaryArgb)
                         val hand = overrideSpec.hand ?: cmd.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: sceneHand
                         val easing = overrideSpec.easing ?: EasingType.fromDsl(cmd.props["ease"])
-                        val sfxProp = overrideSpec.sfx ?: SfxKind.fromDsl(cmd.props["sfx"])
+                        val sfxProp = resolveEffectiveSfx(SfxKind.fromDsl(cmd.props["sfx"]))
 
                         val chartOp = TimelineOp(
                             opId = opId,
@@ -528,9 +594,7 @@ object DslCompiler {
                         ops.add(chartOp)
                         opsById[opId] = chartOp
                         val chartSfx = if (sfxProp == SfxKind.AUTO) SfxKind.SCRIBBLE else sfxProp
-                        if (chartSfx != SfxKind.NONE) {
-                            sfxEvents.add(SfxEvent(absStart, chartSfx, dur, gain = 0.66f))
-                        }
+                        emitSfx(absStart, chartSfx, dur, defaultGain = 0.66f, cmdVolume = cmdVolumeProp(cmd.props))
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
                     }
@@ -558,7 +622,7 @@ object DslCompiler {
                         val prefix = cmd.props["prefix"] ?: ""
                         val suffix = cmd.props["suffix"] ?: ""
                         val easing = overrideSpec.easing ?: EasingType.fromDsl(cmd.props["ease"])
-                        val sfxProp = overrideSpec.sfx ?: SfxKind.fromDsl(cmd.props["sfx"])
+                        val sfxProp = resolveEffectiveSfx(SfxKind.fromDsl(cmd.props["sfx"]))
 
                         val counterOp = TimelineOp(
                             opId = opId,
@@ -589,9 +653,10 @@ object DslCompiler {
                         opsById[opId] = counterOp
                         val counterSfx = if (sfxProp == SfxKind.AUTO) SfxKind.TICK else sfxProp
                         if (counterSfx != SfxKind.NONE) {
-                            sfxEvents.add(SfxEvent(absStart, counterSfx, (dur - 120_000_000L).coerceAtLeast(150_000_000L), gain = 0.65f))
+                            val cVol = cmdVolumeProp(cmd.props)
+                            emitSfx(absStart, counterSfx, (dur - 120_000_000L).coerceAtLeast(150_000_000L), defaultGain = 0.65f, cmdVolume = cVol)
                             if (sfxProp == SfxKind.AUTO) {
-                                sfxEvents.add(SfxEvent((absStart + dur - 120_000_000L).coerceAtLeast(absStart), SfxKind.CHIME, 320_000_000L, gain = 0.72f))
+                                emitSfx((absStart + dur - 120_000_000L).coerceAtLeast(absStart), SfxKind.CHIME, 320_000_000L, defaultGain = 0.72f, cmdVolume = cVol)
                             }
                         }
                         prevLocalStartNs = localStart
@@ -622,7 +687,7 @@ object DslCompiler {
                         val alignCenter = cmd.props["align"]?.lowercase() != "left"
                         val hand = overrideSpec.hand ?: cmd.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: sceneHand
                         val easing = overrideSpec.easing ?: EasingType.fromDsl(cmd.props["ease"])
-                        val sfxProp = overrideSpec.sfx ?: SfxKind.fromDsl(cmd.props["sfx"])
+                        val sfxProp = resolveEffectiveSfx(SfxKind.fromDsl(cmd.props["sfx"]))
 
                         val textOp = TimelineOp(
                             opId = opId,
@@ -663,7 +728,13 @@ object DslCompiler {
                         }
                         if (textSfx != SfxKind.NONE) {
                             val sfxDur = if (textSfx == SfxKind.SCRIBBLE || textSfx == SfxKind.TICK) dur else 280_000_000L
-                            sfxEvents.add(SfxEvent(absStart, textSfx, sfxDur, gain = if (textSfx == SfxKind.SCRIBBLE) 0.62f else 0.75f))
+                            emitSfx(
+                                absStart,
+                                textSfx,
+                                sfxDur,
+                                defaultGain = if (textSfx == SfxKind.SCRIBBLE) 0.62f else 0.75f,
+                                cmdVolume = cmdVolumeProp(cmd.props)
+                            )
                         }
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
@@ -749,7 +820,7 @@ object DslCompiler {
                         val color = overrideSpec.colorArgb ?: parseColorOrDefault(cmd.props["color"], theme.secondaryArgb)
                         val hand = overrideSpec.hand ?: cmd.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: sceneHand
                         val easing = overrideSpec.easing ?: EasingType.CUBIC_OUT
-                        val sfxProp = overrideSpec.sfx ?: SfxKind.fromDsl(cmd.props["sfx"])
+                        val sfxProp = resolveEffectiveSfx(SfxKind.fromDsl(cmd.props["sfx"]))
 
                         val calloutOp = TimelineOp(
                             opId = opId,
@@ -778,9 +849,7 @@ object DslCompiler {
                         ops.add(calloutOp)
                         opsById[opId] = calloutOp
                         val calloutSfx = if (sfxProp == SfxKind.AUTO) SfxKind.WHOOSH else sfxProp
-                        if (calloutSfx != SfxKind.NONE) {
-                            sfxEvents.add(SfxEvent(absStart, calloutSfx, dur.coerceAtMost(420_000_000L), gain = 0.75f))
-                        }
+                        emitSfx(absStart, calloutSfx, dur.coerceAtMost(420_000_000L), defaultGain = 0.75f, cmdVolume = cmdVolumeProp(cmd.props))
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
                     }
@@ -822,7 +891,7 @@ object DslCompiler {
                         val connLabel = cmd.props["label"]?.takeIf { it.isNotBlank() }
                         val hand = overrideSpec.hand ?: cmd.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: sceneHand
                         val easing = overrideSpec.easing ?: EasingType.CUBIC_IN_OUT
-                        val sfxProp = overrideSpec.sfx ?: SfxKind.fromDsl(cmd.props["sfx"])
+                        val sfxProp = resolveEffectiveSfx(SfxKind.fromDsl(cmd.props["sfx"]))
 
                         val connOp = TimelineOp(
                             opId = opId,
@@ -857,9 +926,7 @@ object DslCompiler {
                         ops.add(connOp)
                         opsById[opId] = connOp
                         val connSfx = if (sfxProp == SfxKind.AUTO) SfxKind.WHOOSH else sfxProp
-                        if (connSfx != SfxKind.NONE) {
-                            sfxEvents.add(SfxEvent(absStart, connSfx, dur.coerceAtMost(420_000_000L), gain = 0.68f))
-                        }
+                        emitSfx(absStart, connSfx, dur.coerceAtMost(420_000_000L), defaultGain = 0.68f, cmdVolume = cmdVolumeProp(cmd.props))
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
                     }
@@ -885,8 +952,18 @@ object DslCompiler {
                                 )
                             )
                         )
-                        if (overrideSpec.sfx != SfxKind.NONE) {
-                            sfxEvents.add(SfxEvent(absStart, SfxKind.ERASE, dur, gain = 0.70f))
+                        val eraseSfx = resolveEffectiveSfx(cmd.sfx)
+                        if (eraseSfx != SfxKind.NONE) {
+                            val chosenErase = if (eraseSfx == SfxKind.AUTO) SfxKind.ERASE else eraseSfx
+                            emitSfx(
+                                absStart,
+                                chosenErase,
+                                dur,
+                                defaultGain = 0.70f,
+                                cmdVolume = cmd.sfxVolume,
+                                categoryOverride = overrideSpec.eraseVolume,
+                                sceneCategoryVolume = sceneEraseVolume
+                            )
                         }
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
@@ -927,9 +1004,18 @@ object DslCompiler {
                                 )
                             )
                         )
-                        val camSfx = overrideSpec.sfx ?: SfxKind.WHOOSH
+                        val camSfx = resolveEffectiveSfx(cmd.sfx)
                         if (camSfx != SfxKind.NONE) {
-                            sfxEvents.add(SfxEvent(absStart, if (camSfx == SfxKind.AUTO) SfxKind.WHOOSH else camSfx, dur.coerceAtMost(450_000_000L), gain = 0.48f))
+                            val chosenCam = if (camSfx == SfxKind.AUTO) SfxKind.WHOOSH else camSfx
+                            emitSfx(
+                                absStart,
+                                chosenCam,
+                                dur.coerceAtMost(450_000_000L),
+                                defaultGain = 0.48f,
+                                cmdVolume = cmd.sfxVolume,
+                                categoryOverride = overrideSpec.cameraVolume,
+                                sceneCategoryVolume = sceneCameraVolume
+                            )
                         }
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
@@ -959,7 +1045,7 @@ object DslCompiler {
                         val style = overrideSpec.textStyle ?: TextAnimStyle.fromDsl(cmd.props["style"])
                         val hand = overrideSpec.hand ?: cmd.props["hand"]?.let { CursorStyle.fromDsl(it) } ?: sceneHand
                         val easing = overrideSpec.easing ?: EasingType.fromDsl(cmd.props["ease"])
-                        val sfxProp = overrideSpec.sfx ?: SfxKind.fromDsl(cmd.props["sfx"])
+                        val sfxProp = resolveEffectiveSfx(SfxKind.fromDsl(cmd.props["sfx"]))
 
                         val formulaOp = TimelineOp(
                             opId = opId,
@@ -988,9 +1074,7 @@ object DslCompiler {
                         ops.add(formulaOp)
                         opsById[opId] = formulaOp
                         val fSfx = if (sfxProp == SfxKind.AUTO && style == TextAnimStyle.POP) SfxKind.POP else sfxProp
-                        if (fSfx != SfxKind.NONE && fSfx != SfxKind.AUTO) {
-                            sfxEvents.add(SfxEvent(absStart, fSfx, 260_000_000L, gain = 0.65f))
-                        }
+                        emitSfx(absStart, fSfx, 260_000_000L, defaultGain = 0.65f, cmdVolume = cmdVolumeProp(cmd.props))
                         prevLocalStartNs = localStart
                         sceneLocalCursorNs = max(sceneLocalCursorNs, localStart + dur)
                     }
@@ -1094,7 +1178,9 @@ object DslCompiler {
                     pattern = scenePattern,
                     grain = sceneGrain,
                     vignette = sceneVignette,
-                    voiceFile = voiceFile
+                    voiceFile = voiceFile,
+                    musicVolume = sceneMusicVolume,
+                    voiceVolume = sceneVoiceVolume
                 )
             )
             timelineCursorNs = sceneEndNs
@@ -1343,7 +1429,7 @@ object DslCompiler {
         val bottom = cy + h / 2f
 
         return when (kind) {
-            ChartKind.BAR -> {
+            ChartKind.BAR, ChartKind.HISTOGRAM -> {
                 val baseY = bottom - effectiveH * 0.14f
                 val chartH = effectiveH * 0.74f
                 val step = w / entries.size
@@ -1356,7 +1442,7 @@ object DslCompiler {
                     AnchorBounds(barCx, barTopY + fullH / 2f, barW, fullH.coerceAtLeast(8f))
                 }
             }
-            ChartKind.LINE, ChartKind.AREA -> {
+            ChartKind.LINE, ChartKind.AREA, ChartKind.SCATTER, ChartKind.BOX_PLOT -> {
                 val baseY = bottom - effectiveH * 0.14f
                 val chartH = effectiveH * 0.72f
                 val step = w / (entries.size - 1).coerceAtLeast(1)
@@ -1712,6 +1798,54 @@ object DslCompiler {
             inkArgb = 0xFFF1F5F9.toInt(),
             accentArgb = 0xFF60A5FA.toInt(),
             secondaryArgb = 0xFFF59E0B.toInt()
+        )
+        "pastel_kids" -> ThemeDefaults(
+            bgArgb = 0xFFFFF5EE.toInt(),
+            inkArgb = 0xFF2D3142.toInt(),
+            accentArgb = 0xFFFF6B6B.toInt(),
+            secondaryArgb = 0xFF4ECDC4.toInt()
+        )
+        "bold_comic" -> ThemeDefaults(
+            bgArgb = 0xFFFFFFFF.toInt(),
+            inkArgb = 0xFF111111.toInt(),
+            accentArgb = 0xFFEF233C.toInt(),
+            secondaryArgb = 0xFF2563EB.toInt()
+        )
+        "minimal_corporate" -> ThemeDefaults(
+            bgArgb = 0xFFF8FAFC.toInt(),
+            inkArgb = 0xFF0F172A.toInt(),
+            accentArgb = 0xFF1D4ED8.toInt(),
+            secondaryArgb = 0xFF0F766E.toInt()
+        )
+        "cyber_neon" -> ThemeDefaults(
+            bgArgb = 0xFF0B0F1A.toInt(),
+            inkArgb = 0xFFF1F5F9.toInt(),
+            accentArgb = 0xFF22D3EE.toInt(),
+            secondaryArgb = 0xFFF43F5E.toInt()
+        )
+        "sepia_vintage" -> ThemeDefaults(
+            bgArgb = 0xFFF4ECD8.toInt(),
+            inkArgb = 0xFF3B2F2F.toInt(),
+            accentArgb = 0xFFB45309.toInt(),
+            secondaryArgb = 0xFF9A3412.toInt()
+        )
+        "mint_studio" -> ThemeDefaults(
+            bgArgb = 0xFFF0FDF4.toInt(),
+            inkArgb = 0xFF14532D.toInt(),
+            accentArgb = 0xFF059669.toInt(),
+            secondaryArgb = 0xFF0284C7.toInt()
+        )
+        "clinical_lab" -> ThemeDefaults(
+            bgArgb = 0xFFF8FAFC.toInt(),
+            inkArgb = 0xFF0F172A.toInt(),
+            accentArgb = 0xFF0891B2.toInt(),
+            secondaryArgb = 0xFF059669.toInt()
+        )
+        "nature_doc" -> ThemeDefaults(
+            bgArgb = 0xFF14261C.toInt(),
+            inkArgb = 0xFFF5F5F0.toInt(),
+            accentArgb = 0xFF4ADE80.toInt(),
+            secondaryArgb = 0xFFFBBF24.toInt()
         )
         else -> ThemeDefaults(
             bgArgb = 0xFFFAFAFA.toInt(),
